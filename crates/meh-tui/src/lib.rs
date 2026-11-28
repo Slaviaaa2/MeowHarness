@@ -18,7 +18,9 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use dashboard::DashboardAction;
-use meh_config::{global_meh_dir, AppConfig};
+#[cfg(not(test))]
+use meh_config::global_meh_dir;
+use meh_config::AppConfig;
 use meh_core::{
     format_model_ref, PermissionPolicy, ResetEvent, SecretDelivery, SecretMetadata, SecretScope,
     ThemePreset,
@@ -234,9 +236,21 @@ impl Drop for PendingSecretPrompt {
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
         let theme_slider = ThemeSliderState::new(config.theme.clone());
+        #[cfg(not(test))]
+        let config_path = global_meh_dir().join("config.toml");
+        #[cfg(test)]
+        let config_path = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            std::env::temp_dir().join(format!(
+                "meh-tui-test-config-{}-{}.toml",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+        };
         Self {
             config,
-            config_path: global_meh_dir().join("config.toml"),
+            config_path,
             working_directory: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             input: String::new(),
             timeline: Vec::new(),
