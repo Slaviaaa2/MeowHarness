@@ -5,49 +5,108 @@ use crate::{
         catalog_models_for_provider, eligible_tickets, login_model_suggestion, model_picker_rows,
         provider_status_label, selectable_model_indices, ModelPickerRow, FILTERS, TEMPLATES,
     },
-    theme::{preset_name, ThemeSliderState, UiPalette, PRESETS},
+    theme::{self, UiPalette},
     timeline::{terminal_text, TimelineView},
     ActiveModal, AppState, PendingSecretPrompt, ToastNotification,
 };
 use meh_core::{
-    format_context_window, format_model_ref, format_usd_rate, is_plan_covered_kind,
-    PermissionDecision, PermissionMode, PermissionPolicy, ToolPermissionOverride, MANAGED_TOOLS,
+    format_context_window, format_model_ref, format_usd_rate, is_plan_covered_kind, BorderStyle,
+    HeaderStyle, PermissionDecision, PermissionMode, PermissionPolicy, ThemeConfig,
+    ToolPermissionOverride, UiDensity, MANAGED_TOOLS,
 };
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
+use serde_json::Value;
+use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 
 fn composer_height(state: &AppState) -> u16 {
     let lines = state.input.split('\n').count().clamp(1, 6);
-    lines as u16 + 2
+    // `Minimal` draws only the top border, so it needs one row less.
+    let borders = if state.config.theme.border_style == BorderStyle::Minimal {
+        1
+    } else {
+        2
+    };
+    lines as u16 + borders
 }
 
 fn activity_height(state: &AppState) -> u16 {
-    if state.agent_busy || !state.queued_prompts.is_empty() {
-        1
-    } else {
-        0
-    }
+    u16::from(state.agent_busy)
 }
 
-fn shell_layout(area: Rect, composer_h: u16, activity_h: u16) -> [Rect; 5] {
+fn shell_layout(area: Rect, state: &AppState) -> [Rect; 6] {
+    let header = match state.config.theme.header_style {
+        HeaderStyle::Full => 2,
+        HeaderStyle::Minimal => 1,
+        HeaderStyle::Hidden => 0,
+    };
     Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(header),
         Constraint::Min(0),
-        Constraint::Length(activity_h),
-        Constraint::Length(composer_h),
-        Constraint::Length(2),
+        Constraint::Length(activity_height(state)),
+        Constraint::Length(u16::from(!state.queued_prompts.is_empty())),
+        Constraint::Length(composer_height(state)),
+        Constraint::Length(1),
     ])
     .areas(area)
 }
 
+/// Split the region between header and activity bar into the timeline and the docked approval
+/// card. The card is as tall as its wrapped preview plus borders and options, within
+/// `[7, 45% of the screen]`.
+fn split_approval(area: Rect, screen_height: u16, state: &AppState) -> (Rect, Rect) {
+    let height = state.pending_approval.as_ref().map_or(0, |approval| {
+        let width = border_block(&state.config.theme).inner(area).width;
+        let preview = approval_preview(&approval.name, &approval.arguments, &state.palette());
+        let max = (u32::from(screen_height) * 45 / 100) as u16;
+        wrapped_rows(preview, width)
+            .saturating_add(5)
+            .min(max)
+            .max(7)
+    });
+    let [timeline, approval] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+    (timeline, approval)
+}
+
+/// Largest useful preview scroll for the pending approval card on a `viewport`-sized screen.
+pub(crate) fn approval_max_scroll(viewport: Rect, state: &AppState) -> u16 {
+    let Some(approval) = &state.pending_approval else {
+        return 0;
+    };
+    let card = split_approval(shell_layout(viewport, state)[1], viewport.height, state).1;
+    let inner = border_block(&state.config.theme).inner(card);
+    let preview_height = inner.height.saturating_sub(3);
+    let lines = approval_preview(&approval.name, &approval.arguments, &state.palette());
+    wrapped_rows(lines, inner.width).saturating_sub(preview_height)
+}
+
+/// Rows `lines` occupy once wrapped to `width` columns.
+fn wrapped_rows(lines: Vec<Line<'_>>, width: u16) -> u16 {
+    Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+        .min(usize::from(u16::MAX)) as u16
+}
+
 pub(crate) fn timeline_area(area: Rect, state: &AppState) -> Rect {
-    Block::bordered().inner(shell_layout(area, composer_height(state), activity_height(state))[1])
+    let timeline = split_approval(shell_layout(area, state)[1], area.height, state).0;
+    let padding = if state.config.theme.density == UiDensity::Spacious {
+        2
+    } else {
+        1
+    };
+    Rect {
+        x: timeline.x.saturating_add(padding.min(timeline.width / 2)),
+        width: timeline.width.saturating_sub(padding * 2),
+        ..timeline
+    }
 }
 
 /// Compute a vertical scroll offset that always keeps `selected` comfortably visible inside a
@@ -81,8 +140,8 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
         area,
     );
 
-    let [header, timeline, activity, composer, footer] =
-        shell_layout(area, composer_height(state), activity_height(state));
+    let [header, timeline, activity, queued, composer, footer] = shell_layout(area, state);
+    let (_, approval_area) = split_approval(timeline, area.height, state);
     let provider_model = match state.config.active_model_ref() {
         Some(active) => format!(
             "{}:{}",
@@ -108,90 +167,44 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
         },
     };
     let mode = terminal_text(&state.config.effective_permissions().display_badge());
-    let header_lines = vec![
-        Line::from(vec![
-            Span::styled(
-                " (=^･ω･^=) Meow Harness ",
-                Style::default()
-                    .fg(palette.accent_glow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {provider_model}"),
-                Style::default().fg(palette.text_primary),
-            ),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!(" {mode} "),
-                Style::default()
-                    .fg(palette.surface)
-                    .bg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  Providers: {}", state.config.providers.len()),
-                Style::default().fg(palette.text_muted),
-            ),
-            Span::styled(
-                format!("  {}", startup_summary(state)),
-                Style::default().fg(palette.accent_soft),
-            ),
-        ]),
-    ];
-    frame.render_widget(
-        Paragraph::new(header_lines).block(panel("", &palette)),
-        header,
-    );
+    draw_header(frame, state, header, &provider_model, &mode, &palette);
 
-    let block = panel(" Session Timeline ", &palette);
-    let inner = block.inner(timeline);
-    frame.render_widget(block, timeline);
-    let view = TimelineView::new(&state.timeline, inner.width, &palette);
+    let inner = timeline_area(area, state);
+    let view = TimelineView::new(
+        &state.timeline,
+        inner.width,
+        &palette,
+        &state.timeline_style(),
+    );
     let offset = state.scroll_offset.min(view.max_offset(inner.height));
-    view.draw(frame, inner, offset);
+    if state.timeline.is_empty() {
+        draw_welcome(frame, state, inner, &provider_model, &mode, &palette);
+    } else {
+        view.draw(frame, inner, offset);
+    }
 
     if activity.height > 0 {
         draw_activity_bar(frame, state, activity, &palette);
     }
 
+    draw_queue_strip(frame, state, queued, &palette);
     draw_composer(frame, state, composer, &palette);
-
-    let config = &state.config.theme;
-    let position = if offset == 0 {
-        "Latest".into()
-    } else {
-        format!("↑ {offset} rows")
-    };
-    let newline_label = format_chord_label(&state.config.keybindings.newline);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    format!(
-                        " {} · H{}° S{}% L{}%",
-                        preset_name(config.preset),
-                        config.hue,
-                        config.saturation,
-                        config.lightness
-                    ),
-                    Style::default().fg(palette.accent_soft),
-                ),
-                Span::raw(format!("  │  {provider_model}")),
-            ]),
-            Line::raw(format!(
-                " {position}  │  PgUp/PgDn scroll  ·  {newline_label} newline  ·  Tab/Enter complete  ·  /model  ·  /permissions  ·  /help"
-            )),
-        ])
-        .style(Style::default().fg(palette.text_muted)),
+    draw_status_bar(
+        frame,
+        state,
         footer,
+        &format!("{provider_model} · {mode}"),
+        offset,
+        &palette,
     );
 
+    // With a modal open (or no room in the timeline) the toast uses the header, or the status
+    // bar when the header is hidden.
+    let fallback = if header.height > 0 { header } else { footer };
     let toast_area = if state.modal == ActiveModal::None {
         let mut free = inner;
         if let Some(popup) = &state.completion.popup {
-            draw_completion(frame, popup, inner, &palette);
+            draw_completion(frame, &state.config.theme, popup, inner, &palette);
             free.height = inner
                 .height
                 .saturating_sub(completion_height(popup, inner.height));
@@ -199,44 +212,22 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
         if free.height >= 3 {
             free
         } else {
-            header
+            fallback
         }
     } else {
-        header
+        fallback
     };
     if let Some(toast) = state.active_toast() {
-        draw_toast(frame, toast, toast_area, &palette);
+        draw_toast(frame, &state.config.theme, toast, toast_area, &palette);
     }
     if state.modal != ActiveModal::None {
         draw_modal(frame, state, &palette);
     }
-    if let Some(approval) = &state.pending_approval {
-        let area = centered(100, 24, frame.area());
-        frame.render_widget(Clear, area);
-        let block = popup_panel(
-            " Tool approval: Y approve · N/Esc deny · ↑↓ scroll ",
-            &palette,
-        );
-        let content = format!(
-            "Tool: {}\n\n{}",
-            terminal_text(&approval.name),
-            approval
-                .arguments
-                .lines()
-                .map(terminal_text)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        frame.render_widget(
-            Paragraph::new(content)
-                .block(block)
-                .wrap(Wrap { trim: false })
-                .scroll((approval.scroll, 0)),
-            area,
-        );
+    if state.pending_approval.is_some() {
+        draw_approval_card(frame, state, approval_area, &palette);
     }
     if let Some(secret) = &state.pending_secret {
-        draw_secret_prompt(frame, secret, &palette);
+        draw_secret_prompt(frame, &state.config.theme, secret, &palette);
     }
 }
 
@@ -281,14 +272,436 @@ fn startup_summary(state: &AppState) -> String {
         .join(" · ")
 }
 
-fn panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
-    Block::bordered()
+/// `~`-abbreviated display form of `path`.
+fn shorten_home(path: &Path, home: Option<&Path>) -> String {
+    let relative = home
+        .filter(|home| !home.as_os_str().is_empty())
+        .and_then(|home| path.strip_prefix(home).ok());
+    terminal_text(&match relative {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    })
+}
+
+fn display_cwd(state: &AppState) -> String {
+    let home = std::env::var_os("HOME");
+    shorten_home(&state.working_directory, home.as_deref().map(Path::new))
+}
+
+/// Cut `text` to at most `width` terminal cells, marking a cut with `…`.
+/// `keep_end` drops the start instead (for paths).
+fn truncate_to_width(text: &str, width: usize, keep_end: bool) -> String {
+    if Line::raw(text).width() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut used = 1; // the ellipsis
+    let mut kept: Vec<&str> = Vec::new();
+    let mut graphemes: Vec<&str> = text.graphemes(true).collect();
+    if keep_end {
+        graphemes.reverse();
+    }
+    for grapheme in graphemes {
+        used += Line::raw(grapheme).width();
+        if used > width {
+            break;
+        }
+        kept.push(grapheme);
+    }
+    if keep_end {
+        kept.reverse();
+        format!("…{}", kept.concat())
+    } else {
+        format!("{}…", kept.concat())
+    }
+}
+
+fn draw_header(
+    frame: &mut Frame,
+    state: &AppState,
+    area: Rect,
+    provider_model: &str,
+    mode: &str,
+    palette: &UiPalette,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let title = Span::styled(
+        " (=^･ω･^=) Meow Harness",
+        Style::default()
+            .fg(palette.accent_glow)
+            .add_modifier(Modifier::BOLD),
+    );
+    let model = Style::default().fg(palette.text_primary);
+    let badge = Span::styled(
+        format!(" {mode} "),
+        Style::default()
+            .fg(palette.surface)
+            .bg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    if state.config.theme.header_style == HeaderStyle::Minimal {
+        let separator = Span::styled(" · ", Style::default().fg(palette.text_muted));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                title,
+                separator.clone(),
+                Span::styled(provider_model.to_string(), model),
+                separator,
+                badge,
+            ])),
+            area,
+        );
+        return;
+    }
+
+    let first = Line::from(vec![
+        title,
+        Span::styled(format!("  {provider_model}"), model),
+    ]);
+    // Two cells of gap before the cwd and one of margin after it.
+    let room = usize::from(area.width).saturating_sub(first.width() + 3);
+    let second = Line::from(vec![
+        Span::raw(" "),
+        badge,
+        Span::styled(
+            format!("  Providers: {}", state.config.providers.len()),
+            Style::default().fg(palette.text_muted),
+        ),
+        Span::styled(
+            format!("  {}", startup_summary(state)),
+            Style::default().fg(palette.accent_soft),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(vec![first, second]), area);
+    if room >= 4 {
+        let cwd = format!("{} ", truncate_to_width(&display_cwd(state), room, true));
+        let width = Line::raw(cwd.as_str()).width() as u16;
+        frame.render_widget(
+            Paragraph::new(cwd)
+                .alignment(Alignment::Right)
+                .style(Style::default().fg(palette.text_muted)),
+            Rect::new(area.right().saturating_sub(width), area.y, width, 1),
+        );
+    }
+}
+
+fn draw_welcome(
+    frame: &mut Frame,
+    state: &AppState,
+    area: Rect,
+    provider_model: &str,
+    mode: &str,
+    palette: &UiPalette,
+) {
+    let muted = Style::default().fg(palette.text_muted);
+    let field = |label: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(label, muted),
+            Span::styled(value, Style::default().fg(palette.text_primary)),
+        ])
+    };
+    let lines = vec![
+        Line::styled(
+            "✻ Welcome to Meow Harness",
+            Style::default()
+                .fg(palette.accent_glow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        field("cwd: ", display_cwd(state)),
+        field("model: ", provider_model.to_string()),
+        field("mode: ", mode.to_string()),
+        Line::styled(
+            "Shift+Tab cycle permissions · /model switch model · /config settings · /theme style · /help",
+            muted,
+        ),
+    ];
+    let block = border_block(&state.config.theme).border_style(Style::default().fg(palette.border));
+    let inner = block.inner(area);
+    let chrome = area.height.saturating_sub(inner.height);
+    let height = wrapped_rows(lines.clone(), inner.width)
+        .saturating_add(chrome)
+        .min(area.height);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        Rect { height, ..area },
+    );
+}
+
+fn draw_queue_strip(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPalette) {
+    let Some(next) = state.queued_prompts.front() else {
+        return;
+    };
+    let prefix = format!("↳ Queued ({}): ", state.queued_prompts.len());
+    let suffix = " · Esc edits";
+    let room = usize::from(area.width)
+        .saturating_sub(Line::raw(prefix.as_str()).width() + Line::raw(suffix).width());
+    let first = terminal_text(next.lines().next().unwrap_or(""));
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{prefix}{}{suffix}",
+            truncate_to_width(&first, room, false)
+        ))
+        .style(Style::default().fg(palette.accent_soft)),
+        area,
+    );
+}
+
+fn compact_count(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1_000..=999_999 => format!("{:.1}k", count as f64 / 1_000.0),
+        _ => format!("{:.1}M", count as f64 / 1_000_000.0),
+    }
+}
+
+fn draw_status_bar(
+    frame: &mut Frame,
+    state: &AppState,
+    area: Rect,
+    identity: &str,
+    offset: usize,
+    palette: &UiPalette,
+) {
+    let theme = &state.config.theme;
+    let mut left = if offset == 0 {
+        format!("{identity} · Latest")
+    } else {
+        format!("{identity} · ↑ {offset} rows")
+    };
+    let tokens = state.dashboard.history.total_tokens.total();
+    if theme.show_token_bar && tokens > 0 {
+        left.push_str(&format!(" · tokens: {} total", compact_count(tokens)));
+    }
+    let style = Style::default().fg(palette.text_muted);
+    let left_width = Line::raw(left.as_str()).width();
+    frame.render_widget(Paragraph::new(left).style(style), area);
+
+    let room = usize::from(area.width).saturating_sub(left_width + 2);
+    if !theme.show_footer_hints || room < 8 {
+        return;
+    }
+    let hints = format!(
+        "shift+tab mode · ctrl+o tools · pgup/pgdn scroll · {} newline · /help",
+        format_chord_label(&state.config.keybindings.newline)
+    );
+    let hints = truncate_to_width(&hints, room, false);
+    let width = Line::raw(hints.as_str()).width() as u16;
+    frame.render_widget(
+        Paragraph::new(hints).style(style),
+        Rect::new(
+            area.right().saturating_sub(width),
+            area.y,
+            width,
+            area.height,
+        ),
+    );
+}
+
+fn draw_approval_card(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPalette) {
+    let Some(approval) = &state.pending_approval else {
+        return;
+    };
+    let block = border_block(&state.config.theme)
+        .title(Line::styled(
+            format!(" ⚠ Allow {}? ", approval_display(&approval.name)),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Line::styled(
+            "↑↓ select · Enter confirm · 1/2/3 · y/a/n · Esc deny · PgUp/PgDn scroll",
+            Style::default().fg(palette.text_muted),
+        ))
+        .border_style(Style::default().fg(palette.warning));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [preview, menu] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(inner);
+
+    let lines = approval_preview(&approval.name, &approval.arguments, palette);
+    let max_scroll = wrapped_rows(lines.clone(), preview.width).saturating_sub(preview.height);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((approval.scroll.min(max_scroll), 0)),
+        preview,
+    );
+
+    let options = [
+        "Yes, allow once".to_string(),
+        format!(
+            "Yes, allow {} for this session",
+            terminal_text(&approval.name)
+        ),
+        "No, deny (Esc)".to_string(),
+    ];
+    let lines: Vec<Line> = options
+        .into_iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let selected = index == approval.selected;
+            Line::styled(
+                format!(
+                    "{} {}. {option}",
+                    if selected { "❯" } else { " " },
+                    index + 1
+                ),
+                if selected {
+                    Style::default()
+                        .fg(palette.surface)
+                        .bg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.text_primary)
+                },
+            )
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), menu);
+}
+
+/// Themed bordered block shared by panels, popups, the composer and the approval card.
+fn border_block(theme: &ThemeConfig) -> Block<'static> {
+    match theme.border_style {
+        BorderStyle::Rounded => Block::bordered().border_type(BorderType::Rounded),
+        BorderStyle::Plain => Block::bordered().border_type(BorderType::Plain),
+        BorderStyle::Double => Block::bordered().border_type(BorderType::Double),
+        BorderStyle::Thick => Block::bordered().border_type(BorderType::Thick),
+        BorderStyle::Minimal => Block::new()
+            .borders(Borders::TOP)
+            .border_type(BorderType::Plain),
+    }
+}
+
+fn approval_display(name: &str) -> String {
+    terminal_text(match name {
+        "shell" => "Shell",
+        "edit_file" => "Edit",
+        "write_file" => "Write",
+        "read_file" => "Read",
+        _ => name,
+    })
+}
+
+/// Maximum diff or content lines shown per side of a file preview.
+const PREVIEW_LINES: usize = 8;
+
+/// Append up to `limit` sanitized lines of `text`, each behind `prefix`, noting any remainder.
+fn push_preview_block(
+    out: &mut Vec<Line<'static>>,
+    text: &str,
+    prefix: &str,
+    style: Style,
+    limit: usize,
+) {
+    out.extend(
+        text.lines()
+            .take(limit)
+            .map(|line| Line::styled(format!("{prefix}{}", terminal_text(line)), style)),
+    );
+    let hidden = text.lines().count().saturating_sub(limit);
+    if hidden > 0 {
+        out.push(Line::styled(format!("… {hidden} more lines"), style));
+    }
+}
+
+/// `key: value` lines: strings unquoted (continuation lines indented), other JSON compact.
+fn push_argument(out: &mut Vec<Line<'static>>, key: &str, value: &Value, style: Style) {
+    let value = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let mut lines = value.lines();
+    out.push(Line::styled(
+        format!(
+            "{}: {}",
+            terminal_text(key),
+            terminal_text(lines.next().unwrap_or(""))
+        ),
+        style,
+    ));
+    out.extend(lines.map(|line| Line::styled(format!("  {}", terminal_text(line)), style)));
+}
+
+/// Human-readable preview of a tool call's JSON arguments for the approval card.
+///
+/// Arguments a tool-specific layout does not consume are still listed, so nothing that
+/// affects the call is silently left out. Unparsable input is shown as is.
+fn approval_preview(name: &str, arguments: &str, palette: &UiPalette) -> Vec<Line<'static>> {
+    let plain = Style::default().fg(palette.text_primary);
+    let Ok(Value::Object(args)) = serde_json::from_str::<Value>(arguments) else {
+        return arguments
+            .lines()
+            .map(|line| Line::styled(terminal_text(line), plain))
+            .collect();
+    };
+    let string = |key: &str| args.get(key).and_then(Value::as_str);
+    let heading = plain.add_modifier(Modifier::BOLD);
+    let mut out = Vec::new();
+    let consumed: &[&str] = match name {
+        "shell" => match string("command") {
+            Some(command) => {
+                let style = Style::default().fg(palette.accent);
+                out.extend(command.lines().enumerate().map(|(index, line)| {
+                    let prefix = if index == 0 { "$ " } else { "  " };
+                    Line::styled(format!("{prefix}{}", terminal_text(line)), style)
+                }));
+                &["command"]
+            }
+            None => &[],
+        },
+        "edit_file" => match (string("path"), string("old"), string("new")) {
+            (Some(path), Some(old), Some(new)) => {
+                out.push(Line::styled(terminal_text(path), heading));
+                let removed = Style::default().fg(palette.error);
+                let added = Style::default().fg(palette.success);
+                push_preview_block(&mut out, old, "- ", removed, PREVIEW_LINES);
+                push_preview_block(&mut out, new, "+ ", added, PREVIEW_LINES);
+                &["path", "old", "new"]
+            }
+            _ => &[],
+        },
+        "write_file" => match (string("path"), string("content")) {
+            (Some(path), Some(content)) => {
+                out.push(Line::styled(terminal_text(path), heading));
+                out.push(Line::styled(
+                    format!("{} lines", content.lines().count()),
+                    Style::default().fg(palette.text_muted),
+                ));
+                push_preview_block(&mut out, content, "", plain, PREVIEW_LINES);
+                &["path", "content"]
+            }
+            _ => &[],
+        },
+        _ => &[],
+    };
+    for (key, value) in &args {
+        if !consumed.contains(&key.as_str()) {
+            push_argument(&mut out, key, value, plain);
+        }
+    }
+    out
+}
+
+fn panel<'a>(theme: &ThemeConfig, title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
+    border_block(theme)
         .title(title)
         .border_style(Style::default().fg(palette.border))
 }
 
-pub(crate) fn popup_panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
-    panel(title, palette)
+pub(crate) fn popup_panel<'a>(
+    theme: &ThemeConfig,
+    title: impl Into<Line<'a>>,
+    palette: &UiPalette,
+) -> Block<'a> {
+    panel(theme, title, palette)
         .style(
             Style::default()
                 .fg(palette.text_primary)
@@ -310,7 +723,6 @@ fn format_chord_label(spec: &str) -> &'static str {
 }
 
 fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPalette) {
-    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const CAT_MOODS: [&str; 4] = [
         "(=^･ω･^=) Thinking…",
         "(=^･ｪ･^=) Purring over context…",
@@ -321,7 +733,10 @@ fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &
         .agent_started_at
         .map(|t| t.elapsed())
         .unwrap_or_default();
-    let frame_idx = ((elapsed.as_millis() / 100) as usize) % SPINNER.len();
+    let spinner = theme::spinner_frame(
+        state.config.theme.spinner_style,
+        (elapsed.as_millis() / 100) as usize,
+    );
     let mood_idx = ((elapsed.as_secs() / 3) as usize) % CAT_MOODS.len();
     let steer_label = format_chord_label(&state.config.keybindings.steer_send);
 
@@ -334,7 +749,7 @@ fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &
                 format!("(=^･ω･^=) {}", terminal_text(&state.agent_status))
             };
         spans.push(Span::styled(
-            format!(" {} ", SPINNER[frame_idx]),
+            format!(" {spinner} "),
             Style::default()
                 .fg(palette.accent_glow)
                 .add_modifier(Modifier::BOLD),
@@ -349,27 +764,9 @@ fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &
             format!("  {:.1}s", elapsed.as_secs_f32()),
             Style::default().fg(palette.text_muted),
         ));
-        if !state.queued_prompts.is_empty() {
-            spans.push(Span::styled(
-                format!("  │  Queued: {}", state.queued_prompts.len()),
-                Style::default()
-                    .fg(palette.warning)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
         spans.push(Span::styled(
             format!("  │  Esc interrupt · Enter queue · {steer_label} steer"),
             Style::default().fg(palette.text_muted),
-        ));
-    } else if let Some(next) = state.queued_prompts.front() {
-        let preview: String = next.lines().next().unwrap_or("").chars().take(48).collect();
-        spans.push(Span::styled(
-            format!(
-                " Queued ({}): {}",
-                state.queued_prompts.len(),
-                terminal_text(&preview)
-            ),
-            Style::default().fg(palette.accent_soft),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -384,18 +781,22 @@ fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPa
     } else {
         " Composer ".to_string()
     };
-    let block = panel(title, palette).border_style(Style::default().fg(palette.accent));
+    let block = border_block(&state.config.theme)
+        .title(title)
+        .border_style(Style::default().fg(palette.accent));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 3 || inner.height == 0 {
         return;
     }
 
+    let marker = format!("{} ", terminal_text(&state.config.theme.prompt_symbol));
+    let marker_width = Line::raw(marker.as_str()).width().max(2);
     if state.input.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    "> ",
+                    marker.clone(),
                     Style::default()
                         .fg(palette.accent)
                         .add_modifier(Modifier::BOLD),
@@ -415,7 +816,7 @@ fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPa
             && state.pending_approval.is_none()
             && state.pending_secret.is_none()
         {
-            frame.set_cursor_position((inner.x + 2, inner.y));
+            frame.set_cursor_position((inner.x + marker_width as u16, inner.y));
         }
         return;
     }
@@ -453,7 +854,7 @@ fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPa
             let mut cells = 0usize;
             for (index, symbol) in slice[..rel_cursor].grapheme_indices(true).rev() {
                 let width = Line::raw(symbol).width();
-                if cells + width >= usize::from(inner.width - 2) {
+                if cells + width >= usize::from(inner.width).saturating_sub(marker_width) {
                     break;
                 }
                 cells += width;
@@ -461,15 +862,22 @@ fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPa
             }
             cursor_cells = cells;
             let marker = if hstart > 0 {
-                "‹ "
+                format!("‹{}", " ".repeat(marker_width.saturating_sub(1)))
             } else if row_idx == 0 {
-                "> "
+                marker.clone()
             } else {
-                "· "
+                format!("·{}", " ".repeat(marker_width.saturating_sub(1)))
             };
             (&slice[hstart..], marker)
         } else {
-            (slice, if row_idx == 0 { "> " } else { "· " })
+            (
+                slice,
+                if row_idx == 0 {
+                    marker.clone()
+                } else {
+                    format!("·{}", " ".repeat(marker_width.saturating_sub(1)))
+                },
+            )
         };
         rendered.push(Line::from(vec![
             Span::styled(
@@ -488,7 +896,7 @@ fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPa
         && state.pending_secret.is_none()
     {
         let cy = inner.y + cursor_line.saturating_sub(scroll_row) as u16;
-        frame.set_cursor_position((inner.x + 2 + cursor_cells as u16, cy));
+        frame.set_cursor_position((inner.x + marker_width as u16 + cursor_cells as u16, cy));
     }
 }
 
@@ -496,7 +904,13 @@ fn completion_height(popup: &Completion, available: u16) -> u16 {
     (popup.suggestions.len().min(8) as u16 + 2).min(available)
 }
 
-fn draw_completion(frame: &mut Frame, popup: &Completion, area: Rect, palette: &UiPalette) {
+fn draw_completion(
+    frame: &mut Frame,
+    theme: &ThemeConfig,
+    popup: &Completion,
+    area: Rect,
+    palette: &UiPalette,
+) {
     let height = completion_height(popup, area.height);
     if height < 3 {
         return;
@@ -551,24 +965,26 @@ fn draw_completion(frame: &mut Frame, popup: &Completion, area: Rect, palette: &
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
-        Paragraph::new(lines).block(popup_panel(title, palette)),
+        Paragraph::new(lines).block(popup_panel(theme, title, palette)),
         rect,
     );
 }
 
-fn draw_toast(frame: &mut Frame, toast: &ToastNotification, area: Rect, palette: &UiPalette) {
-    if area.height < 3 || area.width < 4 {
+fn draw_toast(
+    frame: &mut Frame,
+    theme: &ThemeConfig,
+    toast: &ToastNotification,
+    area: Rect,
+    palette: &UiPalette,
+) {
+    if area.is_empty() || area.width < 4 {
         return;
     }
     let width = area.width.min(70);
     let rect = Rect::new(area.right() - width, area.y, width, area.height.min(4));
-    let block = panel(" Esc dismiss ", palette)
-        .style(
-            Style::default()
-                .bg(palette.recovery_bg)
-                .fg(palette.text_primary),
-        )
-        .border_style(Style::default().fg(palette.accent));
+    let style = Style::default()
+        .bg(palette.recovery_bg)
+        .fg(palette.text_primary);
     let title = Line::styled(
         terminal_text(&toast.title),
         Style::default()
@@ -576,22 +992,39 @@ fn draw_toast(frame: &mut Frame, toast: &ToastNotification, area: Rect, palette:
             .add_modifier(Modifier::BOLD),
     );
     let body = Line::raw(terminal_text(&toast.body));
-    let lines = if rect.height >= 4 {
-        vec![title, body]
-    } else {
+    let joined = |title: Line<'static>, body: Line<'static>| {
         let mut spans = title.spans;
         spans.push(Span::raw("  "));
         spans.extend(body.spans);
-        vec![Line::from(spans)]
+        Line::from(spans)
     };
     frame.render_widget(Clear, rect);
+    // Too short for a box (header or status bar): one unframed line.
+    if rect.height < 3 {
+        frame.render_widget(Paragraph::new(joined(title, body)).style(style), rect);
+        return;
+    }
+    let block = panel(theme, " Esc dismiss ", palette)
+        .style(style)
+        .border_style(Style::default().fg(palette.accent));
+    let lines = if rect.height >= 4 {
+        vec![title, body]
+    } else {
+        vec![joined(title, body)]
+    };
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-fn draw_secret_prompt(frame: &mut Frame, prompt: &PendingSecretPrompt, palette: &UiPalette) {
+fn draw_secret_prompt(
+    frame: &mut Frame,
+    theme: &ThemeConfig,
+    prompt: &PendingSecretPrompt,
+    palette: &UiPalette,
+) {
     let area = centered(86, 17, frame.area());
     frame.render_widget(Clear, area);
     let block = popup_panel(
+        theme,
         " Secret Request (hidden from agent) · Enter approve · Esc decline ",
         palette,
     );
@@ -719,7 +1152,7 @@ fn draw_models_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
         },
         selectable.len()
     );
-    let block = popup_panel(title, palette);
+    let block = popup_panel(&state.config.theme, title, palette);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -760,7 +1193,7 @@ fn draw_models_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
     };
 
     // Left / top pane: categorized model list with auto-follow scrolling.
-    let list_block = panel(" Providers & Models ", palette);
+    let list_block = panel(&state.config.theme, " Providers & Models ", palette);
     let list_inner = list_block.inner(list_area);
     let mut rendered_lines: Vec<Line> = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
@@ -1003,7 +1436,7 @@ fn draw_models_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
 
     frame.render_widget(
         Paragraph::new(details)
-            .block(panel(" Model Info ", palette))
+            .block(panel(&state.config.theme, " Model Info ", palette))
             .wrap(Wrap { trim: false }),
         detail_area,
     );
@@ -1018,7 +1451,7 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
     let d = &state.dashboard;
     let draft = &d.permissions_draft;
     let overrides = draft.override_count();
-    let block = popup_panel(" Permissions (/permissions) ", palette);
+    let block = popup_panel(&state.config.theme, " Permissions (/permissions) ", palette);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1314,7 +1747,11 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
         }
         frame.render_widget(
             Paragraph::new(lines)
-                .block(popup_panel(" Add Secret (/secrets) ", palette))
+                .block(popup_panel(
+                    &state.config.theme,
+                    " Add Secret (/secrets) ",
+                    palette,
+                ))
                 .wrap(Wrap { trim: false }),
             area,
         );
@@ -1322,6 +1759,7 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
     }
 
     let block = popup_panel(
+        &state.config.theme,
         " Secrets Vault (/secrets) · a add · d delete · r refresh · Esc close ",
         palette,
     );
@@ -1419,7 +1857,7 @@ fn draw_help_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
         selected + 1,
         commands::BUILTIN_COMMANDS.len()
     );
-    let block = popup_panel(title, palette);
+    let block = popup_panel(&state.config.theme, title, palette);
     let inner = block.inner(area);
     let lines: Vec<Line> = commands::BUILTIN_COMMANDS
         .iter()
@@ -1449,114 +1887,7 @@ fn draw_help_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
 }
 
 fn draw_theme_modal(frame: &mut Frame, state: &AppState) {
-    let config = &state.theme_slider.config;
-    let palette = UiPalette::for_config(config, state.light_terminal);
-    let narrow = frame.area().width < 56;
-    let area = centered(82, if narrow { 19 } else { 16 }, frame.area());
-    let block = popup_panel(" Theme Customizer (/theme) ", &palette);
-    let body = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-
-    let [presets, sliders, preview, hints, status] = Layout::vertical([
-        Constraint::Length(if narrow { 4 } else { 2 }),
-        Constraint::Length(4),
-        Constraint::Length(if narrow { 4 } else { 3 }),
-        Constraint::Length(3),
-        Constraint::Min(0),
-    ])
-    .areas(body);
-
-    let mut chips = Vec::new();
-    for (i, preset) in PRESETS.iter().enumerate() {
-        let mut style = Style::default().fg(palette.accent_soft);
-        if *preset == config.preset {
-            style = Style::default()
-                .fg(palette.surface)
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD);
-        }
-        chips.push(Span::styled(
-            format!(" [{}] {} ", i + 1, preset_name(*preset)),
-            style,
-        ));
-    }
-    frame.render_widget(
-        Paragraph::new(
-            chips
-                .chunks(if narrow { 1 } else { 2 })
-                .map(|pair| Line::from(pair.to_vec()))
-                .collect::<Vec<_>>(),
-        ),
-        presets,
-    );
-
-    let rows = [
-        ("Hue", config.hue, 360, "°"),
-        ("Saturation", u16::from(config.saturation), 100, "%"),
-        ("Lightness", u16::from(config.lightness), 100, "%"),
-        ("Contrast", u16::from(config.contrast_boost), 50, "%"),
-    ];
-    let bar_width = usize::from(sliders.width.saturating_sub(23)).min(36);
-    let rows = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, (name, value, max, unit))| {
-            let selected = i == state.theme_slider.selected_slider;
-            let marker = if selected { "›" } else { " " };
-            let style = if selected {
-                Style::default()
-                    .fg(palette.accent_glow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette.text_primary)
-            };
-            let bar = ThemeSliderState::render_bar(value, max, bar_width);
-            Line::from(vec![
-                Span::styled(format!("{marker} {name:<10} "), style),
-                Span::styled(format!("[{bar}]"), Style::default().fg(palette.accent)),
-                Span::styled(format!(" {value:>3}{unit}"), style),
-            ])
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(rows), sliders);
-
-    let brand = Span::styled(
-        " Meow Harness ",
-        Style::default()
-            .fg(palette.accent_glow)
-            .add_modifier(Modifier::BOLD),
-    );
-    let ready = Span::styled(" ● Ready ", Style::default().fg(palette.success));
-    let reset = Span::styled(
-        " Reset Occurred! ",
-        Style::default()
-            .fg(palette.accent_glow)
-            .bg(palette.recovery_bg),
-    );
-    let sample = if narrow {
-        vec![Line::from(brand), Line::from(vec![ready, reset])]
-    } else {
-        vec![Line::from(vec![brand, ready, reset])]
-    };
-    frame.render_widget(
-        Paragraph::new(sample).block(panel(" Live Preview ", &palette)),
-        preview,
-    );
-    frame.render_widget(
-        Paragraph::new(
-            " ↑/↓ select · ←/→ ±1 · Shift+←/→ ±10\n 1–4 preset · r reset · Enter save · Esc cancel",
-        )
-        .style(Style::default().fg(palette.text_muted))
-        .wrap(Wrap { trim: false }),
-        hints,
-    );
-    if let Some(error) = &state.theme_error {
-        frame.render_widget(
-            Paragraph::new(terminal_text(error)).style(Style::default().fg(palette.error)),
-            status,
-        );
-    }
+    crate::theme_modal::draw(frame, state);
 }
 
 pub(crate) fn centered(width: u16, height: u16, area: Rect) -> Rect {
@@ -1581,6 +1912,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
     match state.modal {
         ActiveModal::Providers => {
             let block = popup_panel(
+                &state.config.theme,
                 " Providers · ←/→ or Tab pane · ↑/↓ navigate · Enter select · Esc back ",
                 palette,
             );
@@ -1594,13 +1926,13 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                     .areas(inner)
             };
 
-            let left_block = panel(" Providers ", palette).border_style(Style::default().fg(
-                if !d.providers_focus_models {
+            let left_block = panel(&state.config.theme, " Providers ", palette).border_style(
+                Style::default().fg(if !d.providers_focus_models {
                     palette.border_focused
                 } else {
                     palette.border
-                },
-            ));
+                }),
+            );
             let left_inner = left_block.inner(left);
             let lines: Vec<Line> = state
                 .config
@@ -1639,13 +1971,12 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 left,
             );
 
-            let right_block = panel(" Details & Models ", palette).border_style(
-                Style::default().fg(if d.providers_focus_models {
+            let right_block = panel(&state.config.theme, " Details & Models ", palette)
+                .border_style(Style::default().fg(if d.providers_focus_models {
                     palette.border_focused
                 } else {
                     palette.border
-                }),
-            );
+                }));
             let right_inner = right_block.inner(right);
             frame.render_widget(right_block, right);
 
@@ -1766,8 +2097,11 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 };
                 frame.render_widget(Clear, overlay);
                 frame.render_widget(
-                    Paragraph::new(lines)
-                        .block(panel(" Edit provider · Enter save · Esc cancel ", palette)),
+                    Paragraph::new(lines).block(panel(
+                        &state.config.theme,
+                        " Edit provider · Enter save · Esc cancel ",
+                        palette,
+                    )),
                     overlay,
                 );
             }
@@ -1884,7 +2218,8 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                         Style::default().fg(palette.error),
                     ));
                 }
-                let block = popup_panel(" Login · Provider settings ", palette);
+                let block =
+                    popup_panel(&state.config.theme, " Login · Provider settings ", palette);
                 let inner_h = usize::from(block.inner(area).height);
                 let scroll = scroll_window(d.login_field, lines.len(), inner_h);
                 frame.render_widget(
@@ -1896,7 +2231,11 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 );
                 return;
             }
-            let block = popup_panel(" Login · Select provider template ", palette);
+            let block = popup_panel(
+                &state.config.theme,
+                " Login · Select provider template ",
+                palette,
+            );
             let inner_h = usize::from(block.inner(area).height);
             let lines: Vec<Line> = TEMPLATES
                 .iter()
@@ -1922,7 +2261,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
             frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
         }
         ActiveModal::Usage => {
-            let block = popup_panel(" Usage ", palette);
+            let block = popup_panel(&state.config.theme, " Usage ", palette);
             let inner_h = usize::from(block.inner(area).height);
             let mut lines = vec![Line::styled(
                 if d.usage_tab == 0 {
@@ -2081,14 +2420,18 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
             }
             frame.render_widget(
                 Paragraph::new(lines)
-                    .block(popup_panel(" History (PgUp/PgDn scroll) ", palette))
+                    .block(popup_panel(
+                        &state.config.theme,
+                        " History (PgUp/PgDn scroll) ",
+                        palette,
+                    ))
                     .scroll((d.history_scroll, 0))
                     .wrap(Wrap { trim: false }),
                 area,
             );
         }
         ActiveModal::Sessions => {
-            let block = popup_panel(" Sessions ", palette);
+            let block = popup_panel(&state.config.theme, " Sessions ", palette);
             let inner_h = usize::from(block.inner(area).height);
             let mut lines = vec![Line::raw(
                 "↑/↓ select · Enter message · r refresh · Esc close",

@@ -312,28 +312,48 @@ fn argument_suggestions(
             ),
             ("resume".into(), "Resume a saved goal by UUID".into(), true),
         ],
-        ("/theme", []) => vec![
-            (
-                "sakura-blush".into(),
-                "Sakura Blush (default light pink)".into(),
-                false,
-            ),
-            (
-                "rose-quartz".into(),
-                "Rose Quartz (deep dusty rose)".into(),
-                false,
-            ),
-            (
-                "peach-milk".into(),
-                "Peach Milk (warm pastel coral)".into(),
-                false,
-            ),
-            (
-                "midnight-sakura".into(),
-                "Midnight Sakura (deep plum dark theme)".into(),
-                false,
-            ),
-        ],
+        ("/theme", []) => meh_core::ThemePreset::all_named()
+            .iter()
+            .map(|p| (p.slug().to_string(), p.label().to_string(), false))
+            .chain([
+                ("set".into(), "Set a theme field".into(), true),
+                ("reset".into(), "Reset theme".into(), false),
+            ])
+            .collect(),
+        ("/theme", ["set"]) => meh_core::ThemeConfig::FIELD_NAMES
+            .iter()
+            .map(|field| ((*field).into(), "Theme field".into(), true))
+            .collect(),
+        ("/theme", ["set", field]) => {
+            let values: Vec<&str> = match *field {
+                "appearance" => meh_core::ThemeAppearance::ALL
+                    .iter()
+                    .map(|v| v.label())
+                    .collect(),
+                "border_style" => meh_core::BorderStyle::ALL
+                    .iter()
+                    .map(|v| v.label())
+                    .collect(),
+                "density" => meh_core::UiDensity::ALL.iter().map(|v| v.label()).collect(),
+                "header_style" => meh_core::HeaderStyle::ALL
+                    .iter()
+                    .map(|v| v.label())
+                    .collect(),
+                "spinner_style" => meh_core::SpinnerStyle::ALL
+                    .iter()
+                    .map(|v| v.label())
+                    .collect(),
+                "show_footer_hints" | "show_timestamps" | "show_token_bar" => vec!["true", "false"],
+                field if meh_core::ThemeConfig::HEX_FIELDS.contains(&field) => {
+                    vec!["none", "#FFB7C5"]
+                }
+                _ => vec![],
+            };
+            values
+                .into_iter()
+                .map(|v| (v.into(), "Theme value".into(), false))
+                .collect()
+        }
         _ => return None,
     };
 

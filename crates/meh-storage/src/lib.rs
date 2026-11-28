@@ -5,7 +5,7 @@ mod sqlite;
 
 pub use sqlite::{
     DailyUsagePoint, HistoryFilter, ModelStats, ProviderStatusSnapshot, SessionRecord,
-    SqliteHistoryStore, TokenUsageEvent, UsageTotals,
+    SessionUsageSummary, SqliteHistoryStore, TokenUsageEvent, UsageTotals,
 };
 
 use meh_core::{HistorySummary, ResetEvent, ResetEventKind, Result, TokenUsage};

@@ -835,7 +835,7 @@ fn apply_permissions_policy(app: &mut AppState, policy: PermissionPolicy, close_
     app.config.set_permissions(policy.clone());
     app.dashboard
         .actions
-        .push_back(DashboardAction::SetPermissionPolicy(policy));
+        .push_back(DashboardAction::SetPermissionPolicy(app.runtime_policy()));
     let message = match save_note {
         Some(note) => format!("Permissions set to {badge} {note}"),
         None => format!("Permissions set to {badge}."),

@@ -29,7 +29,7 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 
 ### Configuration
 All `meh config` keys accept either a dotted key (`keybindings.newline`) or a unique bare field name (`newline`). Secrets are never stored in or exposed via `config.toml` (use `/secrets`).
-- `meh config list [--json]` — List all 26 registered settings with their effective values and source layer (`project`, `global`, or `default`).
+- `meh config list [--json]` — List all 27 registered settings with their effective values and source layer (`project`, `global`, or `default`).
 - `meh config get <KEY>` — Print the effective value of a setting.
 - `meh config set <KEY> <VALUE> [--project]` — Validate and write a setting to `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`). Booleans accept `true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`; optional strings clear on `""`, `none`, or `unset`.
 - `meh config reset <KEY> [--project]` — Remove a setting override from `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`) so the default or other scope takes effect.
@@ -40,6 +40,7 @@ All `meh config` keys accept either a dotted key (`keybindings.newline`) or a un
 meh config list
 meh config set keybindings.newline ctrl+j
 meh config set general.startup_usage_check false --project
+meh config set general.show_exit_summary false
 meh config reset startup_usage_check --project
 meh providers set openai --display-name "OpenAI Prod" --default-model gpt-4.1
 meh providers disable openai
@@ -77,7 +78,7 @@ meh providers disable openai
 | `/usage` | `/u`, `/limits` | View quota windows, reset tickets (`[r]` to redeem), and reset logs |
 | `/usage record-ticket <provider> <label> [note]` | — | Log an externally used reset ticket locally |
 | `/history` | `/stats`, `/tokens` | View token totals, provider/model breakdowns, and past sessions |
-| `/theme [preset]` | `/color` | Open live HSL slider-bar theme customizer or apply a named preset |
+| `/theme [<preset>\|set <field> <value>\|reset]` | `/color` | Open the 3-tab theme & style customizer (`Presets` \| `Colors (HSL)` \| `Style & Layout`), apply a preset, set a field, or reset |
 | `/goal <objective> --verify <cmd>` | `/g` | Start an autonomous verified goal loop |
 | `/goal resume <id>` / `/goal status` | `/g ...` | Resume or list saved project goals |
 | `/sessions` | `/sess` | Inspect live `meh` sessions and send messages (warns on same-repo conflict) |
@@ -115,10 +116,28 @@ meh providers disable openai
 ### Composer & Running-Agent Controls
 - **Submit / Queue**: `Enter` sends your prompt when idle, or queues a follow-up prompt when the agent is busy (auto-dispatched once the current turn finishes).
 - **Force-send (Steer)**: `Ctrl+S` (configurable via `[keybindings].steer_send`) interrupts an in-flight turn and immediately sends the composer text.
-- **Interrupt**: `Esc` interrupts a running agent turn (and restores any queued follow-up text into the composer); when idle, `Esc` closes the active modal or autocomplete popup.
+- **Interrupt / Edit Queue**: `Esc` when busy with queued prompts and an empty composer pulls all queued prompts back into the composer for editing and clears the queue (without interrupting). Otherwise `Esc` interrupts a running agent turn, or when idle closes the active modal, popup, or toast.
+- **Quick Permission Cycle**: `Shift+Tab` (when idle on the main screen with no modal, approval, or completion open) cycles permission mode `Ask Me` → `Auto Approve` → `Full Access` → `Ask Me` and persists the selection.
+- **Tool Cards Expand/Collapse**: `Ctrl+O` toggles compact (1–3 line summary) vs. expanded view live across all tool cards in the timeline.
+- **Timeline Scrolling**: `Alt+↑` / `Alt+↓` scroll the timeline by 3 rows without leaving the composer; `PgUp` / `PgDn` scroll by page.
 - **Newline (Multiline Composer)**: `Alt+Enter` by default (configurable via `[keybindings].newline`: `alt+enter`, `shift+enter`, `ctrl+enter`, `ctrl+j`), plus `Shift+Enter`, `Ctrl+J`, trailing `\` + `Enter`, and bracketed paste. The input box auto-expands up to 8 rows.
 - **Input History & Readline Shortcuts**: `↑` / `↓` move between lines inside multiline text and browse prior prompts at the top/bottom boundary; `Ctrl+A` / `Ctrl+E` (line start/end), `Ctrl+U` / `Ctrl+K` (kill before/after cursor), `Ctrl+W` (delete word), `Ctrl+L` (clear timeline), `Ctrl+C` (clears input → interrupts busy agent → exits when idle & empty).
-- **Consistent 2-Step Modal Navigation**: In tabbed or multi-pane modals (`/config`, `/permissions`, `/providers`), `←` / `→` / `Tab` always navigate between tabs/panes, `↑` / `↓` move inside the focused list, `Enter` enters edit/selection mode and confirms, and `Esc` discards only the current edit or steps back one level.
+- **Consistent 2-Step Modal Navigation**: In tabbed or multi-pane modals (`/config`, `/permissions`, `/providers`, `/theme`), `←` / `→` / `Tab` always navigate between tabs/panes, `↑` / `↓` move inside the focused list, `Enter` enters edit/selection mode and confirms, and `Esc` discards only the current edit or steps back one level.
+
+### Docked Tool Approval Card
+When a tool requires approval, a compact card docks directly above the composer (keeping the timeline visible above) with a structured preview (`$ <command>`, compact diff for `edit_file`/`write_file`, or key-value arguments) and three choices:
+1. `Yes, allow once` (default selected)
+2. `Yes, allow <tool> for this session` (grants a session-only `Allow` override without writing to `config.toml`)
+3. `No, deny`
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓`, `←` / `→`, `k` / `j`, `Tab` / `BackTab` | Move selection |
+| `Enter` | Confirm selected option |
+| `1` / `y` | Allow once |
+| `2` / `a` | Allow `<tool>` for this session |
+| `3` / `n` / `Esc` | Deny |
+| `PgUp` / `PgDn` | Scroll long tool preview |
 
 ### Modal Keybindings (`/config` & `/providers`)
 Edits made in `/config` and `/providers` sync immediately to the running session (permission policy, config watcher interval, and provider adapters are rebuilt without losing conversation history). Secrets are never exposed via `/config` or `meh config` (use `/secrets`).
@@ -151,6 +170,7 @@ Every key below is editable via `meh config set <KEY> <VALUE>` or `/config` (uni
 | `general.live_recovery_polling_secs` | Integer `1..=3600` | `30` | Live recovery polling interval (seconds) |
 | `general.config_watch_interval_secs` | Integer `0..=3600` | `15` | Config watch interval in seconds (`0` disables) |
 | `general.auto_reload_config` | Bool (`true` / `false`) | `true` | Reload valid configuration changes automatically |
+| `general.show_exit_summary` | Bool (`true` / `false`) | `true` | Print a session summary to stdout after quitting the TUI |
 | `keybindings.newline` | Enum: `alt+enter`, `shift+enter`, `ctrl+enter`, `ctrl+j` | `alt+enter` | Composer newline binding |
 | `keybindings.steer_send` | Enum: `ctrl+s`, `ctrl+enter`, `alt+s`, `shift+enter` | `ctrl+s` | Force-send (steer) binding |
 | `skills.load_global_agents_dir` | Bool (`true` / `false`) | `true` | Load global `~/.agents/` directory |
@@ -163,6 +183,45 @@ Every key below is editable via `meh config set <KEY> <VALUE>` or `/config` (uni
 | `orchestration.auto_failover_on_rate_limit` | Bool (`true` / `false`) | `true` | Fail over on rate limit |
 | `orchestration.auto_resume_on_reset` | Bool (`true` / `false`) | `true` | Resume on rate-limit reset |
 | `web_search.*` | See [Web Search settings](#web-search-settings-web_search) | — | Built-in web search backends and defaults |
+
+### Theme & UI Styling (`/theme` & `update_ui_style`)
+
+- `/theme` — Opens the 3-tab modal (**Presets** | **Colors (HSL)** | **Style & Layout**) using the 2-step browse/edit UX:
+  - **Browse mode**: `←` / `→` / `Tab` switch tabs; `↑` / `↓` (`k` / `j`) select a row; `Enter` enters edit mode (or applies the selected preset); `r` resets the selected row to its default (or resets the whole theme on the Presets tab); `Esc` closes the modal and reverts any unsaved live preview.
+  - **Edit mode**: `←` / `→` adjust HSL sliders by `±1` (`Shift+←`/`Shift+→` by `±10`) or cycle enum/bool choices with live preview, or type `#RRGGBB` / text; `Enter` confirms and persists to `config.toml`; `Esc` discards the edit and reverts the live preview.
+- `/theme <preset>` — Apply a named preset's HSL colors while keeping current style settings and hex overrides. Presets (with short aliases): `sakura-blush` (`sakura`), `rose-quartz` (`rose`), `peach-milk` (`peach`), `midnight-sakura` (`midnight`), `matcha-cream` (`matcha`), `lavender-mist` (`lavender`), `ocean-breeze` (`ocean`), `amber-warm` (`amber`), `monochrome` (`mono`), plus `custom`.
+- `/theme set <field> <value>` — Validate and set any `[theme]` field directly (persists to `config.toml`; changing an HSL slider sets `preset` to `custom`).
+- `/theme reset` — Reset `[theme]` to `ThemeConfig::default()` (`sakura-blush` and default style settings) and persist.
+
+| Field | Allowed Values / Range | Default | Description |
+| --- | --- | --- | --- |
+| `preset` | Preset slug/alias (`sakura-blush`, `rose-quartz`, `peach-milk`, `midnight-sakura`, `matcha-cream`, `lavender-mist`, `ocean-breeze`, `amber-warm`, `monochrome`, `custom`) | `sakura-blush` | Named color preset |
+| `hue` | Integer `0..=360` | `342` | HSL hue in degrees |
+| `saturation` | Integer `0..=100` | `68` | HSL saturation percentage |
+| `lightness` | Integer `0..=100` | `78` | HSL lightness percentage |
+| `contrast_boost` | Integer `0..=50` (alias `contrast`) | `10` | Contrast boost percentage |
+| `appearance` | Enum: `auto`, `dark`, `light` | `auto` | Light/dark mode (`auto` follows terminal `COLORFGBG`) |
+| `border_style` | Enum: `rounded`, `plain`, `double`, `thick`, `minimal` (alias `border`) | `rounded` | Panel, composer, and modal border style |
+| `density` | Enum: `compact`, `comfortable`, `spacious` | `comfortable` | Vertical spacing between timeline entries |
+| `header_style` | Enum: `full`, `minimal`, `hidden` (alias `header`) | `full` | Top bar height (`2` rows, `1` row, or `0` rows) |
+| `spinner_style` | Enum: `braille`, `dots`, `sakura`, `cat`, `minimal` (alias `spinner`) | `braille` | Busy activity spinner animation |
+| `prompt_symbol` | Text `1..=8` chars (no control chars) | `❯` | Composer prompt prefix |
+| `user_label` | Text `1..=24` chars (no control chars) | `You` | Timeline label for user turns |
+| `assistant_label` | Text `1..=24` chars (no control chars) | `Meow` | Timeline label for assistant turns |
+| `show_footer_hints` | Bool (`true` / `false`) | `true` | Show keybinding hints in the status bar |
+| `show_timestamps` | Bool (`true` / `false`) | `false` | Reserved for timeline entry timestamps (stored and validated; not rendered yet) |
+| `show_token_bar` | Bool (`true` / `false`) | `true` | Show session token/cost summary in the status bar |
+| `accent_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override accent color |
+| `surface_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override modal/surface background |
+| `text_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override primary text color |
+| `muted_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override muted/hint text color |
+| `border_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override border color |
+| `success_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override success status color |
+| `warning_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override warning/approval color |
+| `error_hex` | `#RRGGBB` / `RRGGBB`, or `none`/`default`/`""` to clear | `none` | Override error/rate-limit color |
+
+#### Built-in Agent Tool (`update_ui_style`)
+Agents can also update the theme and UI style from natural-language requests using the built-in `update_ui_style` tool. It accepts a partial JSON patch containing any `ThemeConfig` field above (plus `"reset": true` to restore defaults first), validates and persists the change to `config.toml`, and updates the live TUI immediately. Its permission key is `update_ui_style` (**Read** access — allowed by default, overridable in `/permissions`).
 
 ---
 

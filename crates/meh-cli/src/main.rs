@@ -2,11 +2,13 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use meh_config::AppConfig;
 mod config_commands;
+mod exit_summary;
 mod ipc_runtime;
 mod oauth_login;
 mod runtime;
 mod search_commands;
 mod session_history;
+mod ui_style_sink;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PermissionMode {

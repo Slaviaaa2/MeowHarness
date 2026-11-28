@@ -1,4 +1,7 @@
-use meh_core::{theme::hsl_to_rgb, RgbColor, ThemeConfig, ThemePalette, ThemePreset};
+use meh_core::{
+    theme::hsl_to_rgb, RgbColor, SpinnerStyle, ThemeAppearance, ThemeConfig, ThemePalette,
+    ThemePreset,
+};
 use ratatui::style::Color;
 
 /// Ratatui color wrapper converted from `meh_core::ThemePalette`.
@@ -21,7 +24,7 @@ pub struct UiPalette {
 
 impl From<ThemePalette> for UiPalette {
     fn from(p: ThemePalette) -> Self {
-        let c = |rgb: RgbColor| Color::Rgb(rgb.r, rgb.g, rgb.b);
+        let c = rgb_color;
         Self {
             accent: c(p.accent),
             accent_soft: c(p.accent_soft),
@@ -41,14 +44,21 @@ impl From<ThemePalette> for UiPalette {
 }
 
 impl UiPalette {
+    /// Palette for `config`, honoring `appearance` (`auto` follows `light_terminal`) and the
+    /// optional `*_hex` overrides, which win in both light and dark modes.
     pub fn for_config(config: &ThemeConfig, light_terminal: bool) -> Self {
+        let light = match config.appearance {
+            ThemeAppearance::Auto => light_terminal,
+            ThemeAppearance::Dark => false,
+            ThemeAppearance::Light => true,
+        };
         let mut palette = config.to_palette();
         let hue = f32::from(config.hue % 360);
         let saturation = f32::from(config.saturation.min(100)) / 100.0;
         let lightness = f32::from(config.lightness.min(100)) / 100.0;
         let contrast = f32::from(config.contrast_boost.min(50)) / 100.0;
         let tint = |s: f32, l| hsl_to_rgb(hue, s.clamp(0.0, 1.0), l);
-        let (surface, code_bg) = if light_terminal {
+        let (surface, code_bg) = if light {
             let lightness = 0.21 + lightness * 0.30 - contrast * 0.10;
             palette.accent = tint(saturation, lightness);
             palette.accent_soft = tint(saturation * 0.70, lightness * 0.87);
@@ -65,6 +75,12 @@ impl UiPalette {
         } else {
             (tint(saturation * 0.25, 0.11), tint(saturation * 0.40, 0.16))
         };
+        // Light-mode adjustments above rewrite derived colors, so re-apply explicit overrides.
+        config.apply_overrides(&mut palette);
+        let (surface, code_bg) = match palette.surface {
+            Some(custom) => (custom, shift_towards_contrast(custom)),
+            None => (surface, code_bg),
+        };
         let mut ui = Self::from(palette);
         ui.surface = Color::Rgb(surface.r, surface.g, surface.b);
         ui.code_bg = Color::Rgb(code_bg.r, code_bg.g, code_bg.b);
@@ -72,26 +88,36 @@ impl UiPalette {
     }
 }
 
+/// A slightly lighter (on dark) or darker (on light) variant used for code blocks.
+fn shift_towards_contrast(color: RgbColor) -> RgbColor {
+    let luma = 30 * u32::from(color.r) + 59 * u32::from(color.g) + 11 * u32::from(color.b);
+    let adjust = |c: u8| {
+        if luma >= 12_750 {
+            c.saturating_sub(14)
+        } else {
+            c.saturating_add(14)
+        }
+    };
+    RgbColor::new(adjust(color.r), adjust(color.g), adjust(color.b))
+}
+
 fn shade(color: RgbColor, scale: f32) -> RgbColor {
     let channel = |channel: u8| (f32::from(channel) * scale).round() as u8;
     RgbColor::new(channel(color.r), channel(color.g), channel(color.b))
 }
 
-pub(crate) const PRESETS: [ThemePreset; 4] = [
-    ThemePreset::SakuraBlush,
-    ThemePreset::RoseQuartz,
-    ThemePreset::PeachMilk,
-    ThemePreset::MidnightSakura,
-];
+/// Named presets in display order (`Custom` excluded).
+pub(crate) const PRESETS: &[ThemePreset] = ThemePreset::all_named();
 
-pub(crate) fn preset_name(preset: ThemePreset) -> &'static str {
-    match preset {
-        ThemePreset::SakuraBlush => "Sakura Blush",
-        ThemePreset::RoseQuartz => "Rose Quartz",
-        ThemePreset::PeachMilk => "Peach Milk",
-        ThemePreset::MidnightSakura => "Midnight Sakura",
-        ThemePreset::Custom => "Custom",
-    }
+/// Ratatui color for a plain RGB value, e.g. a `/theme` hex swatch.
+pub(crate) fn rgb_color(color: RgbColor) -> Color {
+    Color::Rgb(color.r, color.g, color.b)
+}
+
+/// Current frame of the configured activity spinner.
+pub(crate) fn spinner_frame(style: SpinnerStyle, tick: usize) -> &'static str {
+    let frames = style.frames();
+    frames[tick % frames.len()]
 }
 
 pub(crate) fn light_background(colorfgbg: &str) -> bool {
@@ -124,13 +150,21 @@ pub(crate) fn light_background(colorfgbg: &str) -> bool {
 pub struct ThemeSliderState {
     pub config: ThemeConfig,
     pub selected_slider: usize,
+    pub tab: usize,
+    pub original: ThemeConfig,
+    pub edit_original: Option<ThemeConfig>,
+    pub buffer: String,
 }
 
 impl ThemeSliderState {
     pub fn new(config: ThemeConfig) -> Self {
         Self {
+            original: config.clone(),
             config,
             selected_slider: 0,
+            tab: 0,
+            edit_original: None,
+            buffer: String::new(),
         }
     }
 
@@ -168,7 +202,7 @@ impl ThemeSliderState {
     }
 
     pub fn apply_preset(&mut self, preset: ThemePreset) {
-        self.config = ThemeConfig::from_preset(preset);
+        self.config.apply_preset_colors(preset);
     }
 
     /// Render a slider bar of `width` cells.
@@ -218,5 +252,39 @@ mod tests {
         assert!(light_background("0;231"));
         assert!(!light_background("0;232"));
         assert!(!light_background("unknown"));
+    }
+
+    #[test]
+    fn appearance_overrides_terminal_detection() {
+        let mut config = ThemeConfig::default();
+        let auto_light = UiPalette::for_config(&config, true);
+        let auto_dark = UiPalette::for_config(&config, false);
+        config.appearance = ThemeAppearance::Dark;
+        assert_eq!(
+            UiPalette::for_config(&config, true).surface,
+            auto_dark.surface
+        );
+        config.appearance = ThemeAppearance::Light;
+        assert_eq!(
+            UiPalette::for_config(&config, false).surface,
+            auto_light.surface
+        );
+    }
+
+    #[test]
+    fn hex_overrides_win_in_light_and_dark() {
+        let mut config = ThemeConfig::default();
+        config.set_field("accent_hex", "#112233").unwrap();
+        config.set_field("surface_hex", "#FAFAFA").unwrap();
+        config.set_field("text_hex", "#010101").unwrap();
+        for light in [false, true] {
+            let ui = UiPalette::for_config(&config, light);
+            assert_eq!(ui.accent, Color::Rgb(0x11, 0x22, 0x33));
+            assert_eq!(ui.surface, Color::Rgb(0xFA, 0xFA, 0xFA));
+            assert_eq!(ui.text_primary, Color::Rgb(1, 1, 1));
+            assert_ne!(ui.code_bg, ui.surface);
+        }
+        assert_eq!(PRESETS.len(), 9);
+        assert_eq!(spinner_frame(SpinnerStyle::Minimal, 5), "\\");
     }
 }

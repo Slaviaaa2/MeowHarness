@@ -31,7 +31,10 @@ pub use secrets::{
 };
 pub use skills::{InstructionDoc, SkillMetadata, SkillSource};
 pub use stats::{HistorySummary, ProviderStats, SessionSummary, TokenUsage};
-pub use theme::{RgbColor, ThemeConfig, ThemePalette, ThemePreset};
+pub use theme::{
+    parse_hex_rgb, BorderStyle, HeaderStyle, RgbColor, SpinnerStyle, ThemeAppearance, ThemeConfig,
+    ThemePalette, ThemePreset, UiDensity,
+};
 pub use usage::{
     QuotaWindow, QuotaWindowKind, ResetEvent, ResetEventKind, ResetTicket, UsageSnapshot,
 };

@@ -225,6 +225,12 @@ pub const MANAGED_TOOLS: &[ManagedToolSpec] = &[
         description: "Respond to tool permission requests from ACP agents",
         base_access: ToolAccess::Shell,
     },
+    ManagedToolSpec {
+        key: "update_ui_style",
+        display_name: "update_ui_style",
+        description: "Change Meow Harness TUI theme & layout style",
+        base_access: ToolAccess::Read,
+    },
 ];
 
 /// Complete permission policy combining a Standard base mode with Advanced per-tool overrides.
@@ -328,7 +334,7 @@ impl PermissionPolicy {
 
     pub fn decision_for_tool(&self, name: &str) -> Option<PermissionDecision> {
         let access = match name {
-            "read_file" | "glob" | "grep" | "web_search" => ToolAccess::Read,
+            "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" => ToolAccess::Read,
             "write_file" | "edit_file" => ToolAccess::Edit,
             "shell" => ToolAccess::Shell,
             _ => return None,
@@ -437,6 +443,25 @@ mod tests {
         assert_eq!(policy.display_badge(), "Auto Approve");
         assert_eq!(
             policy.decision_for_tool("shell"),
+            Some(PermissionDecision::Ask)
+        );
+    }
+
+    #[test]
+    fn update_ui_style_is_a_managed_read_tool_allowed_by_default() {
+        let spec = MANAGED_TOOLS
+            .iter()
+            .find(|tool| tool.key == "update_ui_style")
+            .expect("update_ui_style must be a managed tool");
+        assert_eq!(spec.base_access, ToolAccess::Read);
+        let mut policy = PermissionPolicy::from_mode(PermissionMode::Ask);
+        assert_eq!(
+            policy.decision_for_tool("update_ui_style"),
+            Some(PermissionDecision::Allow)
+        );
+        policy.set_override_for_key("update_ui_style", ToolPermissionOverride::Ask);
+        assert_eq!(
+            policy.decision_for_tool("update_ui_style"),
             Some(PermissionDecision::Ask)
         );
     }

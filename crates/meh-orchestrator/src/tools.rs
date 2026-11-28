@@ -25,6 +25,7 @@ pub struct ToolEngine {
     web_search: meh_config::WebSearchConfig,
     web_search_store: Option<std::sync::Arc<dyn meh_config::credentials::CredentialStore>>,
     web_search_endpoints: Option<crate::web_search::WebSearchEndpoints>,
+    ui_style_sink: Option<std::sync::Arc<dyn crate::ui_style::UiStyleSink>>,
     /// Tests ignore real environment variables so a developer's keys/URLs never leak in.
     #[cfg(test)]
     pub(crate) web_search_ignore_env: bool,
@@ -66,6 +67,31 @@ impl ToolEngine {
     /// Override backend endpoints (tests and self-hosted proxies).
     pub fn set_web_search_endpoints(&mut self, endpoints: crate::web_search::WebSearchEndpoints) {
         self.web_search_endpoints = Some(endpoints);
+    }
+    /// Install the host sink behind `update_ui_style`; without one the tool reports itself unavailable.
+    pub fn set_ui_style_sink(&mut self, sink: std::sync::Arc<dyn crate::ui_style::UiStyleSink>) {
+        self.ui_style_sink = Some(sink);
+    }
+    /// Permission-gated live theme update: patch the sink's current theme and persist the result.
+    fn update_ui_style(&self, args: &serde_json::Value, approved: bool) -> io::Result<String> {
+        self.authorize_tool("update_ui_style", approved)?;
+        let sink = self.ui_style_sink.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UI style changes are unavailable in this session",
+            )
+        })?;
+        let (theme, changes) = crate::ui_style::apply_ui_style_patch(&sink.current(), args)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let preset = theme.preset.label();
+        sink.apply(theme)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let summary = if changes.is_empty() {
+            "no changes (values already set)".to_string()
+        } else {
+            changes.join(", ")
+        };
+        Ok(format!("Updated UI style: {summary}. Preset: {preset}."))
     }
     /// Permission-gated web search returning redacted, size-capped text for the model.
     pub fn web_search(
@@ -152,6 +178,7 @@ impl ToolEngine {
             web_search: meh_config::WebSearchConfig::default(),
             web_search_store: None,
             web_search_endpoints: None,
+            ui_style_sink: None,
             #[cfg(test)]
             web_search_ignore_env: true,
         })
@@ -496,6 +523,7 @@ impl ToolEngine {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 self.web_search(&request, approved)
             }
+            "update_ui_style" => self.update_ui_style(args, approved),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),
         }
     }
@@ -541,6 +569,11 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         }),
     });
     defs.push(meh_providers::ToolDefinition {
+        name: "update_ui_style".into(),
+        description: "Change the Meow Harness terminal UI theme/style live (colors, presets, borders, density, header, spinner, labels, footer flags). Use when the user asks to change how the TUI looks. Partial updates; unspecified fields keep their current values.".into(),
+        input_schema: update_ui_style_schema(),
+    });
+    defs.push(meh_providers::ToolDefinition {
         name: "request_secret".into(),
         description: "Request a sensitive credential (e.g. sudo password, token, PIN) from the user without exposing the value to the assistant. Returns only the env var name injected into subsequent shell commands (MEH_SECRET_<NAME> for delivery='env', or MEH_SECRET_FILE_<NAME> pointing to a 0600 temp file for delivery='file', usable e.g. as `sudo -S -p '' <cmd> < \"$MEH_SECRET_FILE_SUDO_PASSWORD\"`).".into(),
         input_schema: json!({
@@ -556,6 +589,91 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         }),
     });
     defs
+}
+
+/// Input schema for `update_ui_style`; every enum comes from the `meh-core` theme types.
+fn update_ui_style_schema() -> serde_json::Value {
+    use meh_core::theme::MAX_LABEL_CHARS;
+    use meh_core::{
+        BorderStyle, HeaderStyle, SpinnerStyle, ThemeAppearance, ThemeConfig, ThemePreset,
+        UiDensity,
+    };
+    use serde_json::{json, Map, Value};
+
+    fn choice<T: Copy>(values: &[T], label: fn(T) -> &'static str) -> Value {
+        let labels: Vec<&str> = values.iter().map(|value| label(*value)).collect();
+        json!({"type": "string", "enum": labels})
+    }
+    let presets: Vec<&str> = ThemePreset::all_named()
+        .iter()
+        .map(|preset| preset.slug())
+        .chain(std::iter::once(ThemePreset::Custom.slug()))
+        .collect();
+    let slider = |max: u16, description: &str| json!({"type": "integer", "minimum": 0, "maximum": max, "description": description});
+    let mut properties = Map::new();
+    properties.insert(
+        "reset".into(),
+        json!({"type": "boolean", "description": "Start from the default theme before applying the other fields"}),
+    );
+    properties.insert(
+        "preset".into(),
+        json!({"type": "string", "enum": presets, "description": "Named color preset; its colors apply before explicit hue/saturation/lightness"}),
+    );
+    properties.insert("hue".into(), slider(360, "Hue in degrees"));
+    properties.insert("saturation".into(), slider(100, "Saturation percentage"));
+    properties.insert("lightness".into(), slider(100, "Lightness percentage"));
+    properties.insert(
+        "contrast_boost".into(),
+        slider(50, "Contrast boost percentage"),
+    );
+    properties.insert(
+        "appearance".into(),
+        choice(ThemeAppearance::ALL, ThemeAppearance::label),
+    );
+    properties.insert(
+        "border_style".into(),
+        choice(BorderStyle::ALL, BorderStyle::label),
+    );
+    properties.insert("density".into(), choice(UiDensity::ALL, UiDensity::label));
+    properties.insert(
+        "header_style".into(),
+        choice(HeaderStyle::ALL, HeaderStyle::label),
+    );
+    properties.insert(
+        "spinner_style".into(),
+        choice(SpinnerStyle::ALL, SpinnerStyle::label),
+    );
+    properties.insert(
+        "prompt_symbol".into(),
+        json!({"type": "string", "minLength": 1, "maxLength": meh_core::theme::MAX_PROMPT_SYMBOL_CHARS}),
+    );
+    properties.insert(
+        "user_label".into(),
+        json!({"type": "string", "minLength": 1, "maxLength": MAX_LABEL_CHARS}),
+    );
+    properties.insert(
+        "assistant_label".into(),
+        json!({"type": "string", "minLength": 1, "maxLength": MAX_LABEL_CHARS}),
+    );
+    for field in ["show_footer_hints", "show_timestamps", "show_token_bar"] {
+        properties.insert(field.into(), json!({"type": "boolean"}));
+    }
+    for field in ThemeConfig::HEX_FIELDS {
+        properties.insert(
+            (*field).into(),
+            json!({
+                "type": ["string", "null"],
+                "pattern": "^#?[0-9A-Fa-f]{6}$|^none$",
+                "description": "#RRGGBB color; null or \"none\" clears the override"
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false,
+        "description": "Partial theme update; omit fields to keep their current values."
+    })
 }
 
 #[cfg(test)]
@@ -825,5 +943,83 @@ pub(crate) mod tests {
             .expect("web_search tool definition");
         assert_eq!(def.input_schema["required"], serde_json::json!(["query"]));
         assert_eq!(def.input_schema["properties"]["max_results"]["maximum"], 20);
+    }
+
+    #[test]
+    fn update_ui_style_schema_covers_every_theme_field() {
+        let def = definitions()
+            .into_iter()
+            .find(|d| d.name == "update_ui_style")
+            .expect("update_ui_style tool definition");
+        let schema = &def.input_schema;
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema.get("required").is_none());
+        let properties = schema["properties"].as_object().unwrap();
+        for field in meh_core::ThemeConfig::FIELD_NAMES {
+            assert!(properties.contains_key(*field), "missing {field}");
+        }
+        assert!(properties.contains_key("reset"));
+        assert_eq!(
+            properties.len(),
+            meh_core::ThemeConfig::FIELD_NAMES.len() + 1
+        );
+        assert_eq!(properties["hue"]["maximum"], 360);
+        assert_eq!(properties["contrast_boost"]["maximum"], 50);
+        assert!(properties["preset"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("custom")));
+        assert!(properties["border_style"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("double")));
+        assert_eq!(
+            properties["accent_hex"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+    }
+
+    #[test]
+    fn update_ui_style_requires_sink_and_respects_permissions() {
+        use crate::ui_style::{MemoryUiStyleSink, UiStyleSink};
+        use meh_core::{BorderStyle, ThemeConfig, ToolPermissionOverride};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("meh-style-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let args = serde_json::json!({"border_style": "double"});
+
+        // Without a sink the tool is reported as unavailable, even when authorized.
+        let mut engine = ToolEngine::new(&root, PermissionMode::Ask).unwrap();
+        let err = engine.execute("update_ui_style", &args, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        // Read access is allowed in Ask mode without approval.
+        let sink = Arc::new(MemoryUiStyleSink::new(ThemeConfig::default()));
+        engine.set_ui_style_sink(sink.clone());
+        let text = engine.execute("update_ui_style", &args, false).unwrap();
+        assert_eq!(
+            text,
+            "Updated UI style: border_style: rounded → double. Preset: Sakura Blush."
+        );
+        assert_eq!(sink.applied().len(), 1);
+        assert_eq!(sink.current().border_style, BorderStyle::Double);
+
+        // Invalid patches never reach the sink.
+        let err = engine
+            .execute("update_ui_style", &serde_json::json!({"hue": 999}), true)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(sink.applied().len(), 1);
+
+        // A Deny override blocks the change even with approval.
+        let mut policy = PermissionPolicy::from_mode(PermissionMode::Ask);
+        policy.set_override_for_key("update_ui_style", ToolPermissionOverride::Deny);
+        let mut denied = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        denied.set_ui_style_sink(sink.clone());
+        let err = denied.execute("update_ui_style", &args, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sink.applied().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

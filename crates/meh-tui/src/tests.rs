@@ -1,5 +1,5 @@
 use super::*;
-use meh_core::{AuthMethod, ProviderConfig, ProviderKind, ResetEventKind, ThemePreset};
+use meh_core::{AuthMethod, ProviderConfig, ProviderKind, ResetEventKind};
 use ratatui::{
     backend::{Backend, TestBackend},
     buffer::{Buffer, Cell},
@@ -87,16 +87,18 @@ fn main_layout_shows_provider_model_mode_and_theme() {
         "Meow Harness",
         "Providers: 1",
         "Auto Approve",
-        "Session Timeline",
+        "✻ Welcome to Meow Harness",
         "Composer",
         "Type a message",
-        "Sakura Blush · H342° S68% L78%",
+        "/theme style",
         "Latest",
-        "PgUp/PgDn scroll",
+        "pgup/pgdn scroll",
     ] {
-        assert!(buffer.contains(label), "missing {label:?}");
+        assert!(buffer.contains(label), "missing {label:?}:\n{buffer}");
     }
-    assert_eq!(buffer.matches("local:test-model").count(), 2);
+    assert!(!buffer.contains("Session Timeline"), "{buffer}");
+    // Header, welcome box, and status bar.
+    assert_eq!(buffer.matches("local:test-model").count(), 3, "{buffer}");
 }
 
 #[test]
@@ -137,7 +139,7 @@ fn page_keys_scroll_wrapped_markdown_and_tool_cards() {
         "Bold and inline",
         "rust",
         "    let answer = 42;",
-        "Tool · Read",
+        "⏺ Read(src/lib.rs)",
         "src/lib.rs",
         "↑",
     ] {
@@ -227,7 +229,8 @@ fn composer_edits_graphemes_and_displays_the_cursor_in_terminal_cells() {
     key(&mut state, KeyCode::Right);
     draw(&mut terminal, &state);
     let cursor = terminal.backend_mut().get_cursor_position().unwrap();
-    assert_eq!(cursor, Position::new(5, 22));
+    // Left border + "❯ " + one wide grapheme; the row above the bottom border and status bar.
+    assert_eq!(cursor, Position::new(5, 23));
     key(&mut state, KeyCode::End);
     type_text(&mut state, "!");
     assert_eq!(state.input, "界z!");
@@ -275,45 +278,24 @@ fn recovery_banner_stays_visible_then_expires_and_promotes_queued_toasts() {
 fn theme_slider_updates_preview_rgb_and_persists_when_enter_is_pressed() {
     let dir = tempdir().unwrap();
     let mut state = app(AppConfig::default());
-    state.config_path = dir.path().join("settings").join("config.toml");
-    state.config.general.default_permission_mode = "plan".into();
-    let mut terminal = terminal();
-
-    type_text(&mut state, "/color");
+    state.config_path = dir.path().join("config.toml");
+    type_text(&mut state, "/theme");
     key(&mut state, KeyCode::Enter);
-    // `/color` completes to `/theme` first on Enter; a second Enter opens the modal.
-    assert_eq!(state.input, "/theme");
+    let initial = state.config.theme.clone();
+    key(&mut state, KeyCode::Down);
+    assert_ne!(state.config.theme.preset, initial.preset);
     key(&mut state, KeyCode::Enter);
-    let original = state.config.theme.clone();
-    let initial = draw(&mut terminal, &state);
-    assert!(text(initial).contains("[4] Midnight Sakura"));
-    assert!(text(initial).contains("Live Preview"));
-    let initial_color = cell(initial, "Reset Occurred!").fg;
-
-    state.handle_key(KeyCode::Left, KeyModifiers::SHIFT, VIEWPORT);
-    key(&mut state, KeyCode::Char('l'));
-    assert_eq!(state.theme_slider.config.hue, original.hue - 9);
-    assert_eq!(state.theme_slider.config.preset, ThemePreset::Custom);
-    assert_ne!(
-        state.theme_slider.config.to_palette().accent,
-        original.to_palette().accent
-    );
-    let preview_color = cell(draw(&mut terminal, &state), "Reset Occurred!").fg;
     assert_eq!(
-        preview_color,
-        UiPalette::from(state.theme_slider.config.to_palette()).accent_glow
+        AppConfig::load_from_path(&state.config_path).unwrap().theme,
+        state.config.theme
     );
-    assert_ne!(preview_color, initial_color);
-    assert_eq!(state.config.theme, original);
-    assert!(!state.config_path.exists());
-
+    key(&mut state, KeyCode::Tab);
     key(&mut state, KeyCode::Enter);
-    assert_eq!(state.modal, ActiveModal::None);
-    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
-    assert_eq!(saved.theme, state.theme_slider.config);
-    assert_eq!(saved.theme, state.config.theme);
-    assert_eq!(saved.general.default_permission_mode, "plan");
-    assert!(text(draw(&mut terminal, &state)).contains("Custom · H333°"));
+    let hue = state.config.theme.hue;
+    key(&mut state, KeyCode::Right);
+    assert_ne!(state.config.theme.hue, hue);
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.config.theme.hue, hue);
 }
 
 #[test]
@@ -321,17 +303,15 @@ fn theme_save_failure_keeps_the_editor_open_and_esc_cancels() {
     let dir = tempdir().unwrap();
     let mut state = app(AppConfig::default());
     state.config_path = dir.path().into();
+    let original = state.config.theme.clone();
     type_text(&mut state, "/theme");
     key(&mut state, KeyCode::Enter);
-    key(&mut state, KeyCode::Char('3'));
+    key(&mut state, KeyCode::Down);
     key(&mut state, KeyCode::Enter);
     assert_eq!(state.modal, ActiveModal::ThemeSlider);
-    assert!(text(draw(&mut terminal(), &state)).contains("Could not save theme"));
-    assert_eq!(state.theme_slider.config.preset, ThemePreset::PeachMilk);
-    assert_eq!(state.config.theme.preset, ThemePreset::SakuraBlush);
+    assert!(state.theme_error.is_some());
     key(&mut state, KeyCode::Esc);
-    assert_eq!(state.modal, ActiveModal::None);
-    assert_eq!(state.theme_slider.config, state.config.theme);
+    assert_eq!(state.config.theme, original);
 }
 
 #[test]
@@ -494,12 +474,30 @@ fn tool_approval_shows_arguments_and_requires_explicit_answer() {
         reply: tx,
     });
     let display = text(draw(&mut terminal(), &state));
-    assert!(display.contains("Tool: shell"), "{display}");
-    assert!(display.contains("echo hello"), "{display}");
-    key(&mut state, KeyCode::Enter);
+    assert!(display.contains("Allow Shell?"), "{display}");
+    assert!(display.contains("$ echo hello"), "{display}");
+    assert!(display.contains("1. Yes, allow once"), "{display}");
+    // Navigation and unrelated keys never answer on their own.
+    for code in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Char('x'),
+    ] {
+        key(&mut state, code);
+    }
     assert!(rx.try_recv().is_err());
     key(&mut state, KeyCode::Char('y'));
     assert!(rx.recv().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_event(TuiEvent::ToolApproval {
+        name: "shell".into(),
+        arguments: "{}".into(),
+        reply: tx,
+    });
+    key(&mut state, KeyCode::Char('n'));
+    assert!(!rx.recv().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     state.handle_event(TuiEvent::ToolApproval {
         name: "write_file".into(),
@@ -1367,8 +1365,14 @@ fn busy_agent_supports_queueing_steer_interrupt_activity_bar_and_smart_ctrl_c() 
         }]
     );
 
-    // Queue another prompt, then press Esc to interrupt and restore queued text to composer.
+    // Queue another prompt: the first Esc pulls it back into the composer without
+    // interrupting, the next one interrupts and keeps the restored text.
     submit(&mut state, "restore me");
+    key(&mut state, KeyCode::Esc);
+    assert!(state.agent_busy);
+    assert!(state.queued_prompts.is_empty());
+    assert_eq!(state.input, "restore me");
+    assert!(queued(&mut state).is_empty());
     key(&mut state, KeyCode::Esc);
     assert!(!state.agent_busy);
     assert_eq!(state.input, "restore me");
@@ -1549,8 +1553,8 @@ fn config_set_get_reset_persist_one_key_and_report_errors_without_changes() {
 
     run_command(&mut state, "/config list");
     let listing = last_system(&state);
-    assert_eq!(meh_config::setting_specs().len(), 26);
-    assert_eq!(listing.lines().count(), 26, "{listing}");
+    assert_eq!(meh_config::setting_specs().len(), 27);
+    assert_eq!(listing.lines().count(), 27, "{listing}");
     for spec in meh_config::setting_specs() {
         assert!(listing.contains(spec.key), "missing {}", spec.key);
     }

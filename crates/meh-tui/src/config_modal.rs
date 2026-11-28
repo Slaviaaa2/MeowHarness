@@ -132,7 +132,7 @@ pub(crate) fn draw(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
         frame.area(),
     );
     frame.render_widget(Clear, area);
-    let block = view::popup_panel(" Config ", palette);
+    let block = view::popup_panel(&state.config.theme, " Config ", palette);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

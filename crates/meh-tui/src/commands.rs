@@ -131,7 +131,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef {
         name: "/theme",
         aliases: &["/color"],
-        summary: "Customize theme colors with interactive HSL slider bars (default: Sakura Pink)",
+        summary: "Customize theme presets, colors, and layout",
     },
     SlashCommandDef {
         name: "/goal",

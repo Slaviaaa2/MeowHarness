@@ -100,6 +100,9 @@ pub struct GeneralConfig {
     /// Automatically apply validated config changes detected on disk during a live session.
     #[serde(default = "default_true")]
     pub auto_reload_config: bool,
+    /// Print a session summary to stdout after the interactive TUI exits.
+    #[serde(default = "default_true")]
+    pub show_exit_summary: bool,
 }
 
 impl Default for GeneralConfig {
@@ -112,6 +115,7 @@ impl Default for GeneralConfig {
             live_recovery_polling_secs: default_poll_secs(),
             config_watch_interval_secs: default_config_watch_secs(),
             auto_reload_config: true,
+            show_exit_summary: true,
         }
     }
 }
@@ -424,6 +428,9 @@ impl AppConfig {
     /// Validate structural and semantic invariants without mutating state.
     pub fn validate(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+        for issue in self.theme.validation_issues() {
+            issues.push(ConfigIssue::error(issue));
+        }
         let ws = &self.web_search;
         if !matches!(
             ws.provider.as_str(),
@@ -857,6 +864,51 @@ kind = "custom_cli"
         let invalid = toml::from_str("[general]\nstartup_usage_check = 42").unwrap();
         assert!(config.merge_from(invalid).is_err());
         assert!(config.general.startup_usage_check);
+    }
+
+    #[test]
+    fn old_theme_section_loads_with_new_style_defaults() {
+        let raw = r#"
+[general]
+default_permission_mode = "ask"
+
+[theme]
+preset = "rose_quartz"
+hue = 350
+saturation = 56
+lightness = 74
+contrast_boost = 12
+"#;
+        let config: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(config.theme.preset, ThemePreset::RoseQuartz);
+        assert_eq!(config.theme.hue, 350);
+        assert_eq!(config.theme.prompt_symbol, "❯");
+        assert_eq!(config.theme.border_style, meh_core::BorderStyle::Rounded);
+        assert!(config.theme.show_footer_hints);
+        assert_eq!(config.theme.accent_hex, None);
+        assert!(config.general.show_exit_summary);
+        let saved = toml::to_string(&config).unwrap();
+        assert!(!saved.contains("accent_hex"));
+        let partial: AppConfig = toml::from_str("[theme]\nborder_style = \"double\"\n").unwrap();
+        assert_eq!(partial.theme.hue, 342);
+        assert_eq!(partial.theme.border_style, meh_core::BorderStyle::Double);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_theme_hex_overrides() {
+        let mut config = AppConfig::default();
+        config.theme.accent_hex = Some("#12345".into());
+        config.theme.text_hex = Some("#ABCDEF".into());
+        let issues = config.validate();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(format!("{issues:?}").contains("theme.accent_hex"));
+        config.general.show_exit_summary = false;
+        assert!(
+            !toml::from_str::<AppConfig>(&toml::to_string(&config).unwrap())
+                .unwrap()
+                .general
+                .show_exit_summary
+        );
     }
 
     #[test]

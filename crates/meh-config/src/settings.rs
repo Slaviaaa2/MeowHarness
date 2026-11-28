@@ -218,6 +218,12 @@ static SPECS: &[SettingSpec] = &[
         "Reload configuration automatically"
     ),
     spec!(
+        "general.show_exit_summary",
+        General,
+        Bool,
+        "Print a session summary after quitting the TUI"
+    ),
+    spec!(
         "keybindings.newline",
         Keybindings,
         Enum(&["alt+enter", "shift+enter", "ctrl+enter", "ctrl+j"]),
@@ -889,7 +895,7 @@ mod tests {
     use super::*;
     #[test]
     fn registry_validation_and_sparse_persistence() {
-        assert_eq!(setting_specs().len(), 26);
+        assert_eq!(setting_specs().len(), 27);
         assert_eq!(
             find_setting(" NEWLINE ").unwrap().key,
             "keybindings.newline"
@@ -1001,13 +1007,13 @@ mod tests {
     #[test]
     fn registry_has_18_unique_keys_in_category_order() {
         let specs = setting_specs();
-        assert_eq!(specs.len(), 26);
-        assert_eq!(AppConfig::setting_specs().len(), 26);
+        assert_eq!(specs.len(), 27);
+        assert_eq!(AppConfig::setting_specs().len(), 27);
 
         let mut keys: Vec<_> = specs.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 26, "keys must be unique");
+        assert_eq!(keys.len(), 27, "keys must be unique");
 
         let mut runs = Vec::new();
         for s in specs {
@@ -1021,7 +1027,7 @@ mod tests {
             .iter()
             .map(|c| specs.iter().filter(|s| s.category == *c).count())
             .collect();
-        assert_eq!(counts, [7, 2, 4, 2, 3, 8]);
+        assert_eq!(counts, [8, 2, 4, 2, 3, 8]);
 
         for s in specs {
             assert_eq!(s.key.split_once('.').unwrap().0, s.category.section());

@@ -5,6 +5,9 @@ mod completion;
 mod config_modal;
 pub mod dashboard;
 pub mod theme;
+mod theme_modal;
+#[cfg(test)]
+mod theme_tests;
 mod timeline;
 mod view;
 
@@ -39,7 +42,7 @@ use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
-use theme::{ThemeSliderState, UiPalette, PRESETS};
+use theme::{ThemeSliderState, UiPalette};
 use timeline::TimelineView;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroize;
@@ -151,6 +154,8 @@ impl Drop for SecretPromptResponse {
 const TOAST_DURATION: Duration = Duration::from_secs(6);
 
 /// Updates the terminal shell can receive from a running session.
+// Events are moved through an mpsc channel one at a time; boxing `AppConfig` would only churn senders.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum TuiEvent {
     WebSearchResult {
@@ -175,6 +180,8 @@ pub enum TuiEvent {
     Sessions(Vec<dashboard::SessionInfo>),
     Secrets(Vec<SecretMetadata>),
     ConfigReloaded(AppConfig),
+    /// Theme pushed live by the agent tool/runtime (already persisted by the sender).
+    ThemeUpdated(Box<meh_core::ThemeConfig>),
     ConfigValidationAlert(String),
     Activity(String),
     TurnFinished {
@@ -231,6 +238,9 @@ pub struct AppState {
     history_draft: String,
     last_ctrl_c: Option<Instant>,
     pending_approval: Option<ToolApproval>,
+    /// Ctrl+O toggles full tool-card details for every card.
+    pub tools_expanded: bool,
+    session_allowed_tools: std::collections::BTreeSet<String>,
     pending_secret: Option<PendingSecretPrompt>,
     pub(crate) input_cursor: usize,
     completion: CompletionState,
@@ -245,6 +255,7 @@ struct ToolApproval {
     arguments: String,
     reply: std::sync::mpsc::Sender<bool>,
     scroll: u16,
+    selected: usize,
 }
 
 pub(crate) struct PendingSecretPrompt {
@@ -306,6 +317,8 @@ impl AppState {
             history_draft: String::new(),
             last_ctrl_c: None,
             pending_approval: None,
+            tools_expanded: false,
+            session_allowed_tools: std::collections::BTreeSet::new(),
             pending_secret: None,
             input_cursor: 0,
             completion: CompletionState::default(),
@@ -638,26 +651,41 @@ impl AppState {
             self.modal = ActiveModal::ThemeSlider;
             return;
         }
-        let preset = match args.trim().to_ascii_lowercase().as_str() {
-            "sakura-blush" | "sakura_blush" | "sakura" => Some(ThemePreset::SakuraBlush),
-            "rose-quartz" | "rose_quartz" | "rose" => Some(ThemePreset::RoseQuartz),
-            "peach-milk" | "peach_milk" | "peach" => Some(ThemePreset::PeachMilk),
-            "midnight-sakura" | "midnight_sakura" | "midnight" => Some(ThemePreset::MidnightSakura),
-            _ => None,
-        };
-        let Some(preset) = preset else {
-            self.push_usage("/theme [sakura-blush|rose-quartz|peach-milk|midnight-sakura]");
+        let mut candidate = self.config.theme.clone();
+        let note = if args == "reset" {
+            candidate = meh_core::ThemeConfig::default();
+            "Theme reset to default".to_string()
+        } else if let Some(rest) = args.strip_prefix("set ") {
+            let Some((field, value)) = rest.trim().split_once(char::is_whitespace) else {
+                self.push_usage("/theme [<preset>|set <field> <value>|reset]");
+                return;
+            };
+            let value = value.trim();
+            if let Err(error) = candidate.set_field(field, value) {
+                self.timeline.push(TimelineEntry::Error(error));
+                return;
+            }
+            format!("Theme: {field} = {value}")
+        } else if let Some(preset) = ThemePreset::parse(args).filter(|p| *p != ThemePreset::Custom)
+        {
+            candidate.apply_preset_colors(preset);
+            format!("Theme set to {}.", preset.label())
+        } else {
+            self.push_usage("/theme [<preset>|set <field> <value>|reset]");
             return;
         };
-        let mut slider = ThemeSliderState::new(self.config.theme.clone());
-        slider.apply_preset(preset);
-        self.config.theme = slider.config.clone();
-        self.theme_slider = slider;
-        let _ = self.config.save_to_path(&self.config_path);
-        self.timeline.push(TimelineEntry::System(format!(
-            "Theme set to {}.",
-            theme::preset_name(preset)
-        )));
+        let mut updated = self.config.clone();
+        updated.theme = candidate;
+        match updated.save_to_path(&self.config_path) {
+            Ok(()) => {
+                self.config = updated;
+                self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
+                self.timeline.push(TimelineEntry::System(note));
+            }
+            Err(error) => self.timeline.push(TimelineEntry::Error(format!(
+                "Could not save theme: {error}"
+            ))),
+        }
     }
 
     fn run_goal(&mut self, raw: &str, args: &str) {
@@ -785,6 +813,24 @@ impl AppState {
         }
     }
 
+    pub(crate) fn timeline_style(&self) -> timeline::TimelineStyle {
+        let theme = &self.config.theme;
+        timeline::TimelineStyle {
+            density: theme.density,
+            user_label: theme.user_label.clone(),
+            assistant_label: theme.assistant_label.clone(),
+            tools_expanded: self.tools_expanded,
+        }
+    }
+
+    pub(crate) fn runtime_policy(&self) -> PermissionPolicy {
+        let mut policy = self.config.effective_permissions();
+        for tool in &self.session_allowed_tools {
+            policy.set_override_for_key(tool, meh_core::ToolPermissionOverride::Allow);
+        }
+        policy
+    }
+
     fn run_permissions(&mut self, raw: &str, args: &str) {
         if args.is_empty() {
             dashboard::init_permissions_modal(self);
@@ -805,7 +851,10 @@ impl AppState {
                 let badge = policy.display_badge();
                 self.config.set_permissions(policy.clone());
                 let _ = self.config.save_to_path(&self.config_path);
-                self.queue_action(raw, DashboardAction::SetPermissionPolicy(policy));
+                self.queue_action(
+                    raw,
+                    DashboardAction::SetPermissionPolicy(self.runtime_policy()),
+                );
                 self.timeline.push(TimelineEntry::System(format!(
                     "Permissions set to {badge}."
                 )));
@@ -936,7 +985,9 @@ impl AppState {
                 arguments,
                 reply,
             } => {
-                if self.pending_approval.is_some() {
+                if self.session_allowed_tools.contains(&name) {
+                    let _ = reply.send(true);
+                } else if self.pending_approval.is_some() {
                     let _ = reply.send(false);
                 } else {
                     self.pending_approval = Some(ToolApproval {
@@ -944,6 +995,7 @@ impl AppState {
                         arguments,
                         reply,
                         scroll: 0,
+                        selected: 0,
                     });
                 }
             }
@@ -1048,6 +1100,20 @@ impl AppState {
                         self.config.providers.len(),
                         self.config.effective_permissions().display_badge()
                     ),
+                });
+            }
+            TuiEvent::ThemeUpdated(theme) => {
+                let body = format!(
+                    "{} · {} · {} borders",
+                    theme.preset.label(),
+                    theme.appearance.label(),
+                    theme.border_style.label()
+                );
+                self.config.theme = (*theme).clone();
+                self.theme_slider = ThemeSliderState::new(*theme);
+                self.notify(ToastNotification {
+                    title: "Theme updated".into(),
+                    body,
                 });
             }
             TuiEvent::ConfigValidationAlert(message) => {
@@ -1391,30 +1457,53 @@ impl AppState {
             return;
         }
 
+        let approval_max_scroll = view::approval_max_scroll(viewport, self);
         if let Some(approval) = &mut self.pending_approval {
-            match code {
-                KeyCode::Char('y' | 'Y') => {
-                    if let Some(item) = self.pending_approval.take() {
-                        let _ = item.reply.send(true);
-                    }
+            // Small steps so short previews never skip rows before the user approves.
+            const APPROVAL_SCROLL_STEP: u16 = 2;
+            let choice = match code {
+                KeyCode::Up | KeyCode::Left | KeyCode::BackTab | KeyCode::Char('k') => {
+                    approval.selected = (approval.selected + 2) % 3;
+                    None
                 }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    if let Some(item) = self.pending_approval.take() {
-                        let _ = item.reply.send(false);
-                    }
+                KeyCode::Down | KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') => {
+                    approval.selected = (approval.selected + 1) % 3;
+                    None
                 }
-                KeyCode::Down | KeyCode::PageDown => {
+                KeyCode::PageUp => {
                     approval.scroll = approval
                         .scroll
-                        .saturating_add(if code == KeyCode::PageDown { 8 } else { 1 })
+                        .min(approval_max_scroll)
+                        .saturating_sub(APPROVAL_SCROLL_STEP);
+                    None
                 }
-                KeyCode::Up | KeyCode::PageUp => {
-                    approval.scroll =
-                        approval
-                            .scroll
-                            .saturating_sub(if code == KeyCode::PageUp { 8 } else { 1 })
+                KeyCode::PageDown => {
+                    approval.scroll = approval
+                        .scroll
+                        .saturating_add(APPROVAL_SCROLL_STEP)
+                        .min(approval_max_scroll);
+                    None
                 }
-                _ => {}
+                KeyCode::Enter => Some(approval.selected),
+                KeyCode::Char('1' | 'y' | 'Y') => Some(0),
+                KeyCode::Char('2' | 'a' | 'A') => Some(1),
+                KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => Some(2),
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                if let Some(item) = self.pending_approval.take() {
+                    if choice == 1 {
+                        self.session_allowed_tools.insert(item.name.clone());
+                        self.dashboard
+                            .actions
+                            .push_back(DashboardAction::SetPermissionPolicy(self.runtime_policy()));
+                        self.timeline.push(TimelineEntry::System(format!(
+                            "Allowed {} for this session.",
+                            item.name
+                        )));
+                    }
+                    let _ = item.reply.send(choice != 2);
+                }
             }
             return;
         }
@@ -1441,6 +1530,12 @@ impl AppState {
                 dashboard::handle_key(self, code);
                 return;
             }
+        }
+
+        // Ctrl+O toggles expanded tool cards; it never reaches the composer and works while busy.
+        if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('o' | 'O')) {
+            self.tools_expanded = !self.tools_expanded;
+            return;
         }
 
         let is_newline = self.is_newline_key(code, modifiers);
@@ -1473,6 +1568,51 @@ impl AppState {
             }
         }
 
+        if self.completion.popup.is_none()
+            && (code == KeyCode::BackTab
+                || (code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            let mut policy = self.config.effective_permissions();
+            policy.mode = if policy == PermissionPolicy::read_only_plan() {
+                meh_core::PermissionMode::Ask
+            } else {
+                match policy.mode {
+                    meh_core::PermissionMode::Ask => meh_core::PermissionMode::AutoApprove,
+                    meh_core::PermissionMode::AutoApprove => meh_core::PermissionMode::FullAccess,
+                    meh_core::PermissionMode::FullAccess => meh_core::PermissionMode::Ask,
+                }
+            };
+            if policy == PermissionPolicy::read_only_plan() {
+                policy = PermissionPolicy::from_mode(meh_core::PermissionMode::Ask);
+            }
+            let badge = policy.display_badge();
+            self.config.set_permissions(policy);
+            let _ = self.config.save_to_path(&self.config_path);
+            self.dashboard
+                .actions
+                .push_back(DashboardAction::SetPermissionPolicy(self.runtime_policy()));
+            self.notify(ToastNotification {
+                title: "Permission mode".into(),
+                body: badge,
+            });
+            return;
+        }
+        if modifiers.contains(KeyModifiers::ALT) && matches!(code, KeyCode::Up | KeyCode::Down) {
+            let area = view::timeline_area(viewport, self);
+            let view = TimelineView::new(
+                &self.timeline,
+                area.width,
+                &self.palette(),
+                &self.timeline_style(),
+            );
+            let max = view.max_offset(area.height);
+            self.scroll_offset = if code == KeyCode::Up {
+                self.scroll_offset.saturating_add(3).min(max)
+            } else {
+                self.scroll_offset.min(max).saturating_sub(3)
+            };
+            return;
+        }
         let cursor = self.cursor();
         // Force-send (steer) while the agent is busy: interrupts active turn and sends immediately.
         if self.agent_busy && !self.input.trim().is_empty() && is_steer {
@@ -1573,7 +1713,12 @@ impl AppState {
             }
             KeyCode::PageUp | KeyCode::PageDown => {
                 let area = view::timeline_area(viewport, self);
-                let view = TimelineView::new(&self.timeline, area.width, &self.palette());
+                let view = TimelineView::new(
+                    &self.timeline,
+                    area.width,
+                    &self.palette(),
+                    &self.timeline_style(),
+                );
                 let max = view.max_offset(area.height);
                 let page = usize::from(area.height.saturating_sub(1).max(1));
                 self.scroll_offset = if code == KeyCode::PageUp {
@@ -1584,7 +1729,10 @@ impl AppState {
                 return;
             }
             KeyCode::Esc => {
-                if self.agent_busy {
+                if self.input.is_empty() && !self.queued_prompts.is_empty() {
+                    self.input = self.queued_prompts.drain(..).collect::<Vec<_>>().join("\n");
+                    self.input_cursor = self.input.len();
+                } else if self.agent_busy {
                     self.interrupt_agent();
                 } else {
                     self.dismiss_toast(Instant::now());
@@ -1621,42 +1769,7 @@ impl AppState {
     }
 
     fn handle_theme_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        let step = if modifiers.contains(KeyModifiers::SHIFT) {
-            10
-        } else {
-            1
-        };
-        match code {
-            KeyCode::Esc => {
-                self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
-                self.theme_error = None;
-                self.modal = ActiveModal::None;
-            }
-            KeyCode::Up | KeyCode::Char('k') => self.theme_slider.select_prev(),
-            KeyCode::Down | KeyCode::Char('j') => self.theme_slider.select_next(),
-            KeyCode::Left | KeyCode::Char('h' | 'H') => self.theme_slider.adjust(-step),
-            KeyCode::Right | KeyCode::Char('l' | 'L') => self.theme_slider.adjust(step),
-            KeyCode::Char('r') => self.theme_slider.apply_preset(PRESETS[0]),
-            KeyCode::Char(ch @ '1'..='4') => {
-                self.theme_slider
-                    .apply_preset(PRESETS[ch as usize - '1' as usize]);
-            }
-            KeyCode::Enter => {
-                let mut updated = self.config.clone();
-                updated.theme = self.theme_slider.config.clone();
-                match updated.save_to_path(&self.config_path) {
-                    Ok(()) => {
-                        self.config = updated;
-                        self.theme_error = None;
-                        self.modal = ActiveModal::None;
-                    }
-                    Err(error) => {
-                        self.theme_error = Some(format!("Could not save theme — {error}"))
-                    }
-                }
-            }
-            _ => {}
-        }
+        theme_modal::handle_key(self, code, modifiers);
     }
 }
 
@@ -1782,6 +1895,10 @@ fn run(
 }
 
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod search_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timeline_tests;

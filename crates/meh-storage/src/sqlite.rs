@@ -31,6 +31,15 @@ pub struct SessionRecord {
     pub title: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsageSummary {
+    pub session: SessionRecord,
+    pub requests: u64,
+    pub totals: UsageTotals,
+    pub by_model: Vec<ModelStats>,
+    pub reset_events: u64,
+}
+
 /// Usage and billing details recorded for a single request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsageEvent {
@@ -149,6 +158,76 @@ impl SqliteHistoryStore {
             )
             .optional()
             .map_err(storage_error)
+    }
+
+    /// Summarize token usage, model breakdown, and reset events for one session.
+    ///
+    /// Returns `Ok(None)` when the session does not exist.
+    pub fn session_usage_summary(&self, session_id: &str) -> Result<Option<SessionUsageSummary>> {
+        let connection = self.connection()?;
+        let Some(session) = connection
+            .query_row(
+                "SELECT id, started_at, ended_at, cwd, default_provider, default_model, title
+                 FROM sessions WHERE id = ?1",
+                [session_id],
+                session_from_row,
+            )
+            .optional()
+            .map_err(storage_error)?
+        else {
+            return Ok(None);
+        };
+
+        let totals = connection
+            .query_row(
+                &format!(
+                    "SELECT {TOKEN_TOTALS}, {BILLING_TOTALS}
+                     FROM token_usage_events WHERE session_id = ?1"
+                ),
+                [session_id],
+                |row| totals_from_row(row, 0),
+            )
+            .map_err(storage_error)?;
+
+        let by_model = {
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT provider_id, model_id, {TOKEN_TOTALS}, {BILLING_TOTALS}
+                     FROM token_usage_events WHERE session_id = ?1
+                     GROUP BY provider_id, model_id
+                     ORDER BY provider_id, model_id"
+                ))
+                .map_err(storage_error)?;
+            let rows = statement
+                .query_map([session_id], |row| {
+                    Ok(ModelStats {
+                        provider_id: row.get(0)?,
+                        model_id: row.get(1)?,
+                        usage: totals_from_row(row, 2)?,
+                    })
+                })
+                .map_err(storage_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_error)?
+        };
+
+        let window_end = session.ended_at_unix.unwrap_or_else(now_unix);
+        let reset_events = connection
+            .query_row(
+                "SELECT COUNT(*) FROM reset_events
+                 WHERE occurred_at >= ?1 AND occurred_at <= ?2",
+                params![session.started_at_unix, window_end],
+                |row| row.get::<_, u64>(0),
+            )
+            .map_err(storage_error)?;
+
+        Ok(Some(SessionUsageSummary {
+            session,
+            requests: totals.requests,
+            totals,
+            by_model,
+            reset_events,
+        }))
     }
 
     pub fn list_sessions(&self, limit: usize, offset: usize) -> Result<Vec<SessionRecord>> {
@@ -630,6 +709,13 @@ fn json_from_row<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite:
     serde_json::from_str(&row.get::<_, String>(column)?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
     })
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn page_value(value: usize) -> i64 {

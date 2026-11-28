@@ -890,4 +890,138 @@ mod external_tests {
         assert!(server.join().unwrap().contains("max_results=1"));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// Calls `update_ui_style` once, then echoes the tool result back as its final text.
+    struct StyleProvider(ProviderConfig);
+    impl ProviderAdapter for StyleProvider {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        fn health_check(&self) -> Result<ProviderStatus> {
+            Ok(ProviderStatus::Ready)
+        }
+        fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        fn complete(
+            &self,
+            _: meh_providers::CompletionRequest,
+        ) -> Result<meh_providers::CompletionResponse> {
+            unreachable!()
+        }
+        fn complete_conversation(
+            &self,
+            req: ConversationRequest,
+            tools: &[meh_providers::ToolDefinition],
+        ) -> Result<meh_providers::CompletionResponse> {
+            assert!(tools.iter().any(|t| t.name == "update_ui_style"));
+            let (text, tool_calls) = match req.messages.last() {
+                Some(ConversationMessage::ToolResult { content, .. }) => (content.clone(), vec![]),
+                _ => (
+                    String::new(),
+                    vec![ToolCall {
+                        id: "style".into(),
+                        name: "update_ui_style".into(),
+                        arguments: r#"{"border_style":"double"}"#.into(),
+                    }],
+                ),
+            };
+            Ok(meh_providers::CompletionResponse {
+                text,
+                usage: TokenUsage::default(),
+                provider_items: vec![],
+                tool_calls,
+            })
+        }
+    }
+
+    fn style_provider() -> StyleProvider {
+        StyleProvider(ProviderConfig {
+            id: "mock".into(),
+            display_name: "mock".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: AuthMethod::None,
+            reset_ticket_supported: false,
+        })
+    }
+
+    fn style_request() -> ConversationRequest {
+        ConversationRequest {
+            model: "model".into(),
+            system_prompt: None,
+            messages: vec![ConversationMessage::User {
+                text: "use a double border".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn ui_style_tool_applies_theme_without_prompt_in_ask_mode() {
+        let root = std::env::temp_dir().join(format!("meh-loop-style-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let sink = std::sync::Arc::new(crate::ui_style::MemoryUiStyleSink::new(
+            meh_core::ThemeConfig::default(),
+        ));
+        let mut engine = ToolEngine::new(&root, crate::PermissionMode::Ask).unwrap();
+        engine.set_ui_style_sink(sink.clone());
+        let mut prompts = 0;
+        let result = run(
+            &style_provider(),
+            style_request(),
+            &mut engine,
+            3,
+            |_, _| {
+                prompts += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 0, "read-access update_ui_style needs no approval");
+        assert_eq!(
+            result.text,
+            "Updated UI style: border_style: rounded → double. Preset: Sakura Blush."
+        );
+        let applied = sink.applied();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].border_style, meh_core::BorderStyle::Double);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ui_style_tool_with_deny_override_never_reaches_sink() {
+        let root = std::env::temp_dir().join(format!("meh-loop-style-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let sink = std::sync::Arc::new(crate::ui_style::MemoryUiStyleSink::new(
+            meh_core::ThemeConfig::default(),
+        ));
+        let mut policy = crate::PermissionPolicy::from_mode(crate::PermissionMode::Ask);
+        policy.set_override_for_key("update_ui_style", crate::ToolPermissionOverride::Deny);
+        let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        engine.set_ui_style_sink(sink.clone());
+        let mut prompts = 0;
+        let result = run(
+            &style_provider(),
+            style_request(),
+            &mut engine,
+            3,
+            |_, _| {
+                prompts += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 0, "Deny never asks for approval");
+        assert_eq!(result.text, "tool operation not permitted");
+        assert!(sink.applied().is_empty());
+        assert!(matches!(
+            &result.messages[2],
+            ConversationMessage::ToolResult { is_error: true, .. }
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

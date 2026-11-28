@@ -358,3 +358,101 @@ fn provider_status_upsert_keeps_latest_capture() {
         ]
     );
 }
+
+#[test]
+fn session_usage_summary_breaks_down_models_and_counts_resets() {
+    let store = SqliteHistoryStore::open_in_memory().unwrap();
+    assert!(store.session_usage_summary("missing").unwrap().is_none());
+
+    let mut mine = session("mine", 100);
+    store.create_session(&mine).unwrap();
+    store.create_session(&session("other", 100)).unwrap();
+    store.end_session("mine", 500).unwrap();
+    mine.ended_at_unix = Some(500);
+
+    let usage = TokenUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 2,
+        cache_write_tokens: 1,
+        reasoning_tokens: 3,
+    };
+    for (session_id, provider_id, model_id, cost, covered) in [
+        ("mine", "openai", "gpt-5", 0.25, false),
+        ("mine", "openai", "gpt-5", 0.5, true),
+        ("mine", "anthropic", "claude-x", 1.0, true),
+        ("other", "openai", "gpt-5", 100.0, false),
+    ] {
+        store
+            .record_token_event(&TokenUsageEvent {
+                session_id: session_id.into(),
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+                usage,
+                estimated_cost_usd: cost,
+                covered_by_plan: covered,
+                recorded_at_unix: 200,
+            })
+            .unwrap();
+    }
+    // Resets inside the session window count; ones outside do not.
+    for (occurred_at, provider) in [
+        (99, "openai"),
+        (100, "openai"),
+        (300, "anthropic"),
+        (501, "openai"),
+    ] {
+        store
+            .record_reset_event(ResetEvent::new(
+                provider,
+                ResetEventKind::Scheduled5h,
+                "5h",
+                "window expired",
+                occurred_at,
+            ))
+            .unwrap();
+    }
+
+    let summary = store.session_usage_summary("mine").unwrap().unwrap();
+    assert_eq!(summary.session, mine);
+    assert_eq!(summary.requests, 3);
+    assert_eq!(summary.totals.requests, 3);
+    assert_eq!(summary.totals.tokens.input_tokens, 30);
+    assert_eq!(summary.totals.tokens.reasoning_tokens, 9);
+    assert!((summary.totals.estimated_cost_usd - 1.75).abs() < 1e-9);
+    assert_eq!(summary.totals.plan_covered_requests, 2);
+
+    assert_eq!(summary.by_model.len(), 2);
+    let anthropic = &summary.by_model[0];
+    assert_eq!(anthropic.provider_id, "anthropic");
+    assert_eq!(anthropic.model_id, "claude-x");
+    assert_eq!(anthropic.usage.requests, 1);
+    assert_eq!(anthropic.usage.plan_covered_requests, 1);
+    let openai = &summary.by_model[1];
+    assert_eq!(openai.provider_id, "openai");
+    assert_eq!(openai.model_id, "gpt-5");
+    assert_eq!(openai.usage.requests, 2);
+    assert_eq!(openai.usage.tokens.input_tokens, 20);
+    assert!((openai.usage.estimated_cost_usd - 0.75).abs() < 1e-9);
+
+    // Window is [100, 500]: the events at 100 and 300 count, 99 and 501 do not.
+    assert_eq!(summary.reset_events, 2);
+
+    // An open session counts resets up to now.
+    store.create_session(&session("open", 100)).unwrap();
+    store
+        .record_reset_event(ResetEvent::new(
+            "openai",
+            ResetEventKind::ManualTicket,
+            "manual",
+            "ticket",
+            now_unix() + 3_600,
+        ))
+        .unwrap();
+    let open = store.session_usage_summary("open").unwrap().unwrap();
+    assert_eq!(open.requests, 0);
+    assert_eq!(open.totals, UsageTotals::default());
+    assert!(open.by_model.is_empty());
+    // Window is [100, now]: the 100, 300 and 501 resets count; the future one does not.
+    assert_eq!(open.reset_events, 3);
+}

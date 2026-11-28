@@ -497,11 +497,21 @@ fn compact_tool_detail(tool_name: &str, raw_args: &str) -> String {
         return "secret request (masked)".into();
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
-        for key in ["path", "command", "pattern", "directory"] {
-            if let Some(val) = v[key].as_str() {
-                return val.chars().take(120).collect();
-            }
-        }
+        let summary = ["path", "command", "pattern", "directory"]
+            .iter()
+            .find_map(|key| v[*key].as_str())
+            .unwrap_or(raw_args);
+        let summary: String = summary.chars().take(120).collect();
+        let pretty = serde_json::to_string_pretty(&v).unwrap_or_default();
+        let detail: String = pretty
+            .lines()
+            .take(60)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .take(4000)
+            .collect();
+        return format!("{summary}\n{detail}");
     }
     raw_args.chars().take(120).collect()
 }
@@ -684,16 +694,21 @@ fn start_oauth_worker(
 }
 
 pub fn run_tui(config: AppConfig) -> anyhow::Result<()> {
+    let show_summary = config.general.show_exit_summary;
     let active = config.active_model_ref();
+    let active_model = active
+        .as_ref()
+        .map(|a| meh_core::format_model_ref(&a.provider_id, &a.model_id));
     let provider = active
         .as_ref()
         .map(|a| a.provider_id.as_str())
         .or(config.general.default_provider.as_deref())
         .unwrap_or("");
     let model = active.as_ref().map(|a| a.model_id.as_str()).unwrap_or("");
+    let cwd = std::env::current_dir()?;
     let history = crate::session_history::SessionHistory::start(
         &meh_config::global_meh_dir().join("history.db"),
-        &std::env::current_dir()?,
+        &cwd,
         provider,
         model,
         "Interactive session",
@@ -714,12 +729,32 @@ pub fn run_tui(config: AppConfig) -> anyhow::Result<()> {
             report(&events_tx, format!("Dashboard service: {e}"));
         }
     });
+    let started = std::time::Instant::now();
     let result = meh_tui::run_tui_with_dashboard(config, events_rx, actions_tx);
+    let duration = started.elapsed();
     let finish = history.finish();
     result?;
     finish?;
+    if show_summary {
+        // Usage lookup failures are non-fatal: print the summary without numbers.
+        let summary = store(&meh_config::global_meh_dir().join("history.db"))
+            .and_then(|db| db.session_usage_summary(&session_id.to_string()))
+            .ok()
+            .flatten();
+        let input = crate::exit_summary::ExitSummaryInput {
+            session_id: session_id.to_string(),
+            cwd: cwd.display().to_string(),
+            active_model,
+            duration,
+            summary,
+            checkpoints: None,
+        };
+        println!();
+        print!("{}", crate::exit_summary::format_exit_summary(&input));
+    }
     Ok(())
 }
+
 fn dashboard_worker(
     mut config: AppConfig,
     tx: Sender<TuiEvent>,
@@ -738,6 +773,14 @@ fn dashboard_worker(
     let conversation = Arc::new(std::sync::Mutex::new(ConversationRunner::new(
         &config, &cwd,
     )?));
+    conversation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("conversation lock poisoned"))?
+        .engine
+        .set_ui_style_sink(Arc::new(crate::ui_style_sink::ConfigFileUiStyleSink::new(
+            meh_config::global_meh_dir().join("config.toml"),
+            Some(tx.clone()),
+        )));
     let mut oauth_pending = false;
     let mut permission_policy = config.effective_permissions();
     while let Some(updated) = dashboard_run(
