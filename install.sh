@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO="Slaviaaa2/MeowHarness"
 VERSION=latest
+NIGHTLY=0
 INSTALL_DIR="${MEH_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
 UNINSTALL=0
@@ -11,8 +12,9 @@ usage() {
   cat <<'EOF'
 Install or update meh.
 
-Usage: install.sh [--version <vX.Y.Z|latest>] [--prefix <DIR>] [--from-source] [--uninstall] [--help]
-  --version VERSION  Install a release (default: latest)
+Usage: install.sh [--nightly] [--version <vX.Y.Z|nightly|latest>] [--prefix <DIR>] [--from-source] [--uninstall] [--help]
+  --nightly          Install or update to the rolling nightly build from main
+  --version VERSION  Install a specific release tag (default: latest)
   --prefix DIR       Install directory (default: $HOME/.local/bin)
   --from-source      Build from the Git repository with cargo
   --uninstall        Remove the installed meh binary
@@ -20,7 +22,8 @@ EOF
 }
 while (($#)); do
   case "$1" in
-    --version) [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }; VERSION=$2; shift 2 ;;
+    --nightly) NIGHTLY=1; VERSION=nightly; shift ;;
+    --version) [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }; VERSION=$2; [[ $VERSION == nightly ]] && NIGHTLY=1 || NIGHTLY=0; shift 2 ;;
     --prefix) [[ $# -ge 2 ]] || { echo "--prefix needs a directory" >&2; exit 2; }; INSTALL_DIR=$2; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -58,7 +61,11 @@ asset_url() {
 }
 
 TAG=""
-if [[ $VERSION != latest ]]; then TAG="v${VERSION#v}"; fi
+if ((NIGHTLY)); then
+  TAG="nightly"
+elif [[ $VERSION != latest ]]; then
+  TAG="v${VERSION#v}"
+fi
 USE_SOURCE=$FROM_SOURCE
 if ((!FROM_SOURCE)); then
   API="https://api.github.com/repos/$REPO/releases"
@@ -86,7 +93,11 @@ fi
 if ((USE_SOURCE)); then
   command -v cargo >/dev/null 2>&1 || { echo "cargo is required for source installation. Install Rust from https://rustup.rs" >&2; exit 1; }
   args=(install --git "https://github.com/$REPO.git" meh-cli --locked --root "$TMP/cargo-root" --force)
-  if [[ -n $TAG ]]; then args+=(--tag "$TAG"); fi
+  if ((NIGHTLY)); then
+    args+=(--branch main)
+  elif [[ -n $TAG ]]; then
+    args+=(--tag "$TAG")
+  fi
   cargo "${args[@]}"
   cp "$TMP/cargo-root/bin/meh" "$BIN"
 fi

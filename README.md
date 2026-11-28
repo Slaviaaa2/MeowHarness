@@ -7,19 +7,32 @@ A lightweight, Rust-based AI coding & agent harness CLI with a **Sakura Blush (è
 ## Install & Update
 
 ```bash
+# Latest stable release (also updates an existing install)
 curl -fsSL https://raw.githubusercontent.com/Slaviaaa2/MeowHarness/main/install.sh | bash
+
+# Rolling nightly build from main
+curl -fsSL https://raw.githubusercontent.com/Slaviaaa2/MeowHarness/main/install.sh | bash -s -- --nightly
 ```
 
-Running the same command updates an existing installation. Options can be passed via `bash -s --`:
+Options via `bash -s --`:
 
 | Option | Effect |
 | --- | --- |
+| `--nightly` | Install or update to the rolling `nightly` build from `main` |
 | `--version vX.Y.Z` | Install a specific release tag (default: `latest`) |
 | `--prefix DIR` | Install directory (default: `~/.local/bin`, or `MEH_INSTALL_DIR`) |
 | `--from-source` | Build from Git via `cargo install --locked` |
 | `--uninstall` | Remove the installed `meh` binary |
 
-Or install directly with Cargo:
+Build & deploy directly from a local checkout:
+
+```bash
+./scripts/install-local.sh            # release build -> ~/.local/bin/meh
+./scripts/install-local.sh --pull     # git pull --ff-only, then build & deploy
+./scripts/install-local.sh --symlink  # symlink ~/.local/bin/meh -> target/release/meh
+```
+
+Or install with Cargo:
 
 ```bash
 cargo install --git https://github.com/Slaviaaa2/MeowHarness.git --locked meh-cli
