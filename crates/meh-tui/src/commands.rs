@@ -148,6 +148,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         aliases: &["/subagents"],
         summary: "Manage cross-provider subagents and multi-agent pipelines",
     },
+    SlashCommandDef { name: "/shells", aliases: &["/sh", "/bg", "/tasks"], summary: "Inspect and manage background shell tasks" },
     SlashCommandDef {
         name: "/skills",
         aliases: &["/sk"],

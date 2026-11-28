@@ -68,6 +68,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// List or run subagents
+    Agents {
+        #[command(subcommand)]
+        command: Option<AgentsCommand>,
+    },
     /// Register or authenticate a provider (/login)
     Login {
         /// Optional provider kind (openai_compat, anthropic_compat, claude_cli, chatgpt_oauth, etc.)
@@ -146,6 +151,22 @@ enum Commands {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentsCommand {
+    /// List enabled providers
+    List,
+    /// Run a subagent once
+    Run {
+        target: String,
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        #[arg(long, default_value = "worker")]
+        role: String,
+        #[arg(long)]
+        worktree: bool,
     },
 }
 
@@ -266,6 +287,27 @@ mod usage_args_tests {
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("meh").chain(args.iter().copied()))
     }
+    #[test]
+    fn agents_arguments_parse() {
+        for args in [
+            vec!["meh", "agents"],
+            vec!["meh", "agents", "list"],
+            vec![
+                "meh",
+                "agents",
+                "run",
+                "openrouter:gpt-4o",
+                "hello",
+                "world",
+                "--role",
+                "reviewer",
+                "--worktree",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+    }
+
     #[test]
     fn use_ticket_requires_confirmation_and_ticket_id_and_conflicts() {
         assert!(parse(&["usage", "--use-ticket", "p", "--ticket-id", "t", "--yes"]).is_ok());
@@ -479,6 +521,23 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
+        Some(Commands::Agents { command }) => match command {
+            None | Some(AgentsCommand::List) => {
+                for p in config.providers.iter().filter(|p| p.enabled) {
+                    println!(
+                        "{}\t{}",
+                        p.id,
+                        p.default_model.as_deref().unwrap_or("(no default model)")
+                    );
+                }
+            }
+            Some(AgentsCommand::Run {
+                target,
+                prompt,
+                role,
+                worktree,
+            }) => runtime::run_agent(&config, &cwd, &target, prompt.join(" "), role, worktree)?,
+        },
         Some(Commands::Login { kind }) => match kind.as_deref() {
             Some("chatgpt") | Some("chatgpt_oauth") => oauth_login::login()?,
             _ => println!(

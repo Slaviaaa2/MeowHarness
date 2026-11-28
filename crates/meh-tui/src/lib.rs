@@ -1,9 +1,11 @@
 //! Sakura Blush TUI shell and interactive modals for Meow Harness (`meh`).
 
+mod agents_modal;
 pub mod commands;
 mod completion;
 mod config_modal;
 pub mod dashboard;
+mod shells_modal;
 pub mod theme;
 mod theme_modal;
 #[cfg(test)]
@@ -62,6 +64,8 @@ pub enum ActiveModal {
     History,
     ThemeSlider,
     Help,
+    Agents,
+    Shells,
 }
 
 enum CommandAction {
@@ -184,6 +188,10 @@ pub enum TuiEvent {
     ThemeUpdated(Box<meh_core::ThemeConfig>),
     ConfigValidationAlert(String),
     Activity(String),
+    /// Full snapshot of background shells (`/shells`), already secret-redacted.
+    ShellsUpdated(Vec<meh_core::ShellTaskInfo>),
+    /// Full snapshot of live/finished subagent runs (`/agents`).
+    SubagentsUpdated(Vec<meh_core::SubagentRunInfo>),
     TurnFinished {
         interrupted: bool,
     },
@@ -229,6 +237,10 @@ pub struct AppState {
     pub dashboard: dashboard::DashboardState,
     /// True while a background model/tool turn is actively running.
     pub agent_busy: bool,
+    pub shells: Vec<meh_core::ShellTaskInfo>,
+    pub subagents: Vec<meh_core::SubagentRunInfo>,
+    pub(crate) agents_ui: agents_modal::AgentsModalState,
+    pub(crate) shells_ui: shells_modal::ShellsModalState,
     pub(crate) agent_started_at: Option<Instant>,
     pub(crate) agent_status: String,
     /// Prompts queued by pressing Enter while the agent is busy.
@@ -277,6 +289,11 @@ impl Drop for PendingSecretPrompt {
 }
 
 impl AppState {
+    fn has_active_background_tasks(&self) -> bool {
+        self.subagents.iter().any(|a| a.status.is_active())
+            || self.shells.iter().any(|s| s.status.is_active())
+    }
+
     pub fn new(config: AppConfig) -> Self {
         let theme_slider = ThemeSliderState::new(config.theme.clone());
         #[cfg(not(test))]
@@ -309,6 +326,10 @@ impl AppState {
             should_quit: false,
             dashboard: dashboard::DashboardState::default(),
             agent_busy: false,
+            shells: Vec::new(),
+            subagents: Vec::new(),
+            agents_ui: agents_modal::AgentsModalState::default(),
+            shells_ui: shells_modal::ShellsModalState::default(),
             agent_started_at: None,
             agent_status: String::new(),
             queued_prompts: VecDeque::new(),
@@ -336,6 +357,8 @@ impl AppState {
             config: &self.config,
             models: &self.dashboard.models,
             cwd: &self.working_directory,
+            subagents: &self.subagents,
+            shells: &self.shells,
         };
         self.completion.refresh(&self.input, self.input_cursor, ctx);
     }
@@ -357,6 +380,20 @@ impl AppState {
         self.history_draft.clear();
         self.completion.close();
         if raw.is_empty() {
+            return;
+        }
+        if let Some(command) = raw.strip_prefix('!') {
+            let command = command.trim();
+            if command.is_empty() {
+                self.push_usage("Usage: !<command>");
+            } else {
+                self.dashboard.actions.push_back(DashboardAction::RunShell {
+                    command: command.into(),
+                });
+                self.timeline.push(TimelineEntry::System(format!(
+                    "Running background shell: {command} (/shells)"
+                )));
+            }
             return;
         }
         if self.input_history.last().map(String::as_str) != Some(raw) {
@@ -442,6 +479,7 @@ impl AppState {
             "/usage" if args.is_empty() => self.open_command(command),
             "/usage" => self.run_record_ticket(raw, args),
             "/agents" => self.run_agents(raw, args),
+            "/shells" => self.run_shells(raw, args),
             "/model" => self.run_model(raw, args),
             "/permissions" => self.run_permissions(raw, args),
             "/reload" => self.run_reload(raw, args),
@@ -752,32 +790,97 @@ impl AppState {
 
     fn run_agents(&mut self, raw: &str, args: &str) {
         if args.is_empty() {
-            self.queue_action(raw, DashboardAction::ShowAgents);
+            self.modal = ActiveModal::Agents;
+            self.dashboard
+                .actions
+                .push_back(DashboardAction::RefreshSubagents);
             return;
         }
+        const USAGE: &str =
+            "/agents [list | run <provider>[:<model>] <prompt> | cancel <id> | show <id>]";
         let (verb, rest) = Self::split_first_word(args);
-        let (target, prompt) = Self::split_first_word(rest);
-        // Only the first `:` separates provider from model, so `p:m:v` keeps `m:v` as the model.
-        let (provider_id, model_id) = match target.split_once(':') {
-            Some((provider, model)) => (provider, Some(model)),
-            None => (target, None),
-        };
-        if !verb.eq_ignore_ascii_case("run")
-            || provider_id.is_empty()
-            || prompt.is_empty()
-            || model_id.is_some_and(str::is_empty)
-        {
-            self.push_usage("/agents run <provider-id>[:<model>] <prompt>");
+        let (target, tail) = Self::split_first_word(rest);
+        let verb = verb.to_ascii_lowercase();
+        match (verb.as_str(), target, tail) {
+            ("list", "", "") => self.queue_action(raw, DashboardAction::ShowAgents),
+            ("cancel", id, "") if !id.is_empty() => {
+                self.queue_action(raw, DashboardAction::CancelSubagent { id: id.into() })
+            }
+            ("show", id, "") if !id.is_empty() => {
+                let text = self
+                    .subagents
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| format!("{s:#?}"))
+                    .unwrap_or_else(|| format!("Subagent {id} not found."));
+                self.timeline.push(TimelineEntry::System(text));
+            }
+            ("run", target, prompt) if !target.is_empty() && !prompt.is_empty() => {
+                let (provider, model) = target
+                    .split_once(':')
+                    .map_or((target, None), |(p, m)| (p, Some(m)));
+                if provider.is_empty() || model.is_some_and(str::is_empty) {
+                    self.push_usage(USAGE);
+                    return;
+                }
+                self.queue_action(
+                    raw,
+                    DashboardAction::RunSubagent {
+                        provider_id: provider.into(),
+                        model_id: model.map(str::to_string),
+                        prompt: prompt.into(),
+                        role: None,
+                        worktree: false,
+                    },
+                );
+            }
+            _ => self.push_usage(USAGE),
+        }
+    }
+
+    fn run_shells(&mut self, raw: &str, args: &str) {
+        if args.is_empty() {
+            self.modal = ActiveModal::Shells;
+            self.dashboard
+                .actions
+                .push_back(DashboardAction::RefreshShells);
             return;
         }
-        self.queue_action(
-            raw,
-            DashboardAction::RunSubagent {
-                provider_id: provider_id.into(),
-                model_id: model_id.map(str::to_string),
-                prompt: prompt.into(),
-            },
-        );
+        const USAGE: &str = "/shells [list | run <cmd> | input <id> <text> | kill <id>]";
+        let (verb, rest) = Self::split_first_word(args);
+        let (id, tail) = Self::split_first_word(rest);
+        let verb = verb.to_ascii_lowercase();
+        match (verb.as_str(), id, tail) {
+            ("list", "", "") => {
+                self.timeline
+                    .push(TimelineEntry::System(if self.shells.is_empty() {
+                        "No background shells.".into()
+                    } else {
+                        self.shells
+                            .iter()
+                            .map(|s| format!("{} · {} · {}", s.id, s.status.label(), s.command))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }))
+            }
+            ("run", command, _) if !command.is_empty() => self.queue_action(
+                raw,
+                DashboardAction::RunShell {
+                    command: rest.into(),
+                },
+            ),
+            ("input", id, input) if !id.is_empty() && !input.is_empty() => self.queue_action(
+                raw,
+                DashboardAction::ShellInput {
+                    id: id.into(),
+                    input: input.into(),
+                },
+            ),
+            ("kill", id, "") if !id.is_empty() => {
+                self.queue_action(raw, DashboardAction::KillShell { id: id.into() })
+            }
+            _ => self.push_usage(USAGE),
+        }
     }
 
     fn run_skills(&mut self, raw: &str, args: &str) {
@@ -1115,6 +1218,50 @@ impl AppState {
                     title: "Theme updated".into(),
                     body,
                 });
+            }
+            TuiEvent::ShellsUpdated(items) => {
+                for item in &items {
+                    if self.shells.iter().any(|old| {
+                        old.id == item.id && old.status == meh_core::ShellStatus::Running
+                    }) {
+                        let body = match item.status {
+                            meh_core::ShellStatus::Waiting => {
+                                Some(format!("Shell {} waiting for input · /shells", item.id))
+                            }
+                            meh_core::ShellStatus::Exited(code) => {
+                                Some(format!("Shell {} exited ({code})", item.id))
+                            }
+                            _ => None,
+                        };
+                        if let Some(body) = body {
+                            self.notify(ToastNotification {
+                                title: "Shell update".into(),
+                                body,
+                            });
+                        }
+                    }
+                }
+                self.shells = items;
+            }
+            TuiEvent::SubagentsUpdated(items) => {
+                for item in &items {
+                    if self
+                        .subagents
+                        .iter()
+                        .any(|old| old.id == item.id && old.status.is_active())
+                        && matches!(
+                            item.status,
+                            meh_core::SubagentStatus::Completed
+                                | meh_core::SubagentStatus::Failed(_)
+                        )
+                    {
+                        self.notify(ToastNotification {
+                            title: "Subagent update".into(),
+                            body: format!("Subagent {} {} · /agents", item.id, item.status.label()),
+                        });
+                    }
+                }
+                self.subagents = items;
             }
             TuiEvent::ConfigValidationAlert(message) => {
                 self.notify(ToastNotification {
@@ -1517,6 +1664,14 @@ impl AppState {
                 self.handle_theme_key(code, modifiers);
                 return;
             }
+            ActiveModal::Agents => {
+                agents_modal::handle_key(self, code);
+                return;
+            }
+            ActiveModal::Shells => {
+                shells_modal::handle_key(self, code);
+                return;
+            }
             ActiveModal::None => {}
             ActiveModal::Providers
             | ActiveModal::Models
@@ -1861,7 +2016,7 @@ fn run(
             }
         }
         dirty |= state.update_toasts(Instant::now());
-        if state.agent_busy {
+        if state.agent_busy || state.has_active_background_tasks() {
             dirty = true;
         }
         if dirty {
@@ -1898,6 +2053,8 @@ fn run(
 mod layout_tests;
 #[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod tasks_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

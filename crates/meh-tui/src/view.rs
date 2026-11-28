@@ -37,7 +37,11 @@ fn composer_height(state: &AppState) -> u16 {
 }
 
 fn activity_height(state: &AppState) -> u16 {
-    u16::from(state.agent_busy)
+    u16::from(
+        state.agent_busy
+            || state.subagents.iter().any(|a| a.status.is_active())
+            || state.shells.iter().any(|s| s.status.is_active()),
+    )
 }
 
 fn shell_layout(area: Rect, state: &AppState) -> [Rect; 6] {
@@ -319,6 +323,28 @@ fn truncate_to_width(text: &str, width: usize, keep_end: bool) -> String {
     }
 }
 
+fn background_pills(state: &AppState) -> String {
+    let agents = state
+        .subagents
+        .iter()
+        .filter(|a| a.status.is_active())
+        .count();
+    let shells = state.shells.iter().filter(|s| s.status.is_active()).count();
+    let waiting = state
+        .shells
+        .iter()
+        .filter(|s| s.status == meh_core::ShellStatus::Waiting)
+        .count();
+    let mut parts = Vec::new();
+    if agents > 0 {
+        parts.push(format!("● {agents} agents · /agents"));
+    }
+    if shells > 0 {
+        parts.push(format!("● {shells} shells ({waiting} waiting) · /shells"));
+    }
+    parts.join("  ")
+}
+
 fn draw_header(
     frame: &mut Frame,
     state: &AppState,
@@ -353,6 +379,10 @@ fn draw_header(
                 Span::styled(provider_model.to_string(), model),
                 separator,
                 badge,
+                Span::styled(
+                    format!("  {}", background_pills(state)),
+                    Style::default().fg(palette.accent),
+                ),
             ])),
             area,
         );
@@ -373,7 +403,7 @@ fn draw_header(
             Style::default().fg(palette.text_muted),
         ),
         Span::styled(
-            format!("  {}", startup_summary(state)),
+            format!("  {}  {}", startup_summary(state), background_pills(state)),
             Style::default().fg(palette.accent_soft),
         ),
     ]);
@@ -769,6 +799,10 @@ fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &
             Style::default().fg(palette.text_muted),
         ));
     }
+    spans.push(Span::styled(
+        format!("  {}", background_pills(state)),
+        Style::default().fg(palette.accent),
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -1117,6 +1151,8 @@ fn draw_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
         ActiveModal::None => {}
         ActiveModal::Config => crate::config_modal::draw(frame, state, palette),
         ActiveModal::ThemeSlider => draw_theme_modal(frame, state),
+        ActiveModal::Agents => crate::agents_modal::draw(frame, state, palette),
+        ActiveModal::Shells => crate::shells_modal::draw(frame, state, palette),
         ActiveModal::Models => draw_models_modal(frame, state, palette),
         ActiveModal::Permissions => draw_permissions_modal(frame, state, palette),
         ActiveModal::Secrets => draw_secrets_modal(frame, state, palette),

@@ -63,6 +63,8 @@ meh providers disable openai
 - `meh sessions [list]` — List live local `meh` sessions discovered via IPC.
 - `meh sessions send <ID> <TEXT>...` — Send a message to a running session.
 - `meh sessions handoff <ID> --summary <TEXT> [--file <PATH>]...` — Send a structured handoff packet (paths are references only).
+- `meh agents [list] [--json]` — List enabled providers usable as subagents with their default models (`--json` for machine output).
+- `meh agents run <PROVIDER>[:<MODEL>] <PROMPT>... [--role <ROLE>] [--worktree]` — Run one subagent synchronously (optionally in an isolated git worktree under `.meh/worktrees/`), print output and token usage/cost, and record usage to SQLite history.
 - `meh mcp list` — List merged MCP servers from `~/.meh/mcp.json`, `.mcp.json`, and `.meh/mcp.json` with secrets redacted.
 - `meh mcp serve [--http [--bind <ADDR>]] [--allow-spawn] [--allow-session-send]` — Serve MCP over stdio (default) or loopback Streamable HTTP (`127.0.0.1:3000`; legacy SSE unsupported). Read-only by default; `--allow-spawn` and `--allow-session-send` opt in to mutations for the server's lifetime.
 
@@ -82,7 +84,8 @@ meh providers disable openai
 | `/goal <objective> --verify <cmd>` | `/g` | Start an autonomous verified goal loop |
 | `/goal resume <id>` / `/goal status` | `/g ...` | Resume or list saved project goals |
 | `/sessions` | `/sess` | Inspect live `meh` sessions and send messages (warns on same-repo conflict) |
-| `/agents [run <provider>[:<model>] <prompt>]` | `/subagents` | List subagent providers or run a background subagent |
+| `/agents [list\|run [--role <role>] [--worktree] <provider>[:<model>] <prompt>\|cancel <id>\|show <id>]` | `/subagents` | Open the live Subagents modal, or list/run/cancel/inspect subagent runs |
+| `/shells [list\|run <cmd>\|input <id> <text>\|kill <id>\|show <id>]` | `/sh`, `/bg`, `/tasks` | Open the live Background Shells modal, or list/run/send stdin/kill/inspect background shells |
 | `/skills [reload]` | `/sk` | List or reload skills from `~/.agents/`, `~/.meh/`, and `.meh/` |
 | `/search [options] <query...>` | `/web`, `/ws` | Search the web in the background and show results in the timeline (see [Web Search](#5-web-search)) |
 | `/mcp` | — | List configured MCP servers (secrets redacted) and connected tools |
@@ -115,6 +118,7 @@ meh providers disable openai
 
 ### Composer & Running-Agent Controls
 - **Submit / Queue**: `Enter` sends your prompt when idle, or queues a follow-up prompt when the agent is busy (auto-dispatched once the current turn finishes).
+- **Background Shell Shortcut (`!<command>`)**: Typing `!<command>` (e.g., `!cargo test`) in the main composer launches it as a background shell instead of sending a prompt.
 - **Force-send (Steer)**: `Ctrl+S` (configurable via `[keybindings].steer_send`) interrupts an in-flight turn and immediately sends the composer text.
 - **Interrupt / Edit Queue**: `Esc` when busy with queued prompts and an empty composer pulls all queued prompts back into the composer for editing and clears the queue (without interrupting). Otherwise `Esc` interrupts a running agent turn, or when idle closes the active modal, popup, or toast.
 - **Quick Permission Cycle**: `Shift+Tab` (when idle on the main screen with no modal, approval, or completion open) cycles permission mode `Ask Me` → `Auto Approve` → `Full Access` → `Ask Me` and persists the selection.
@@ -179,7 +183,7 @@ Every key below is editable via `meh config set <KEY> <VALUE>` or `/config` (uni
 | `skills.load_compat_files` | Bool (`true` / `false`) | `true` | Load compatibility files (`AGENTS.md`, `CLAUDE.md`, etc.) |
 | `sessions.enable_cross_session_ipc` | Bool (`true` / `false`) | `true` | Enable cross-session IPC |
 | `sessions.heartbeat_interval_secs` | Integer `1..=300` | `5` | Session heartbeat interval (seconds) |
-| `orchestration.max_parallel_subagents` | Integer `1..=64` | `4` | Maximum parallel subagents |
+| `orchestration.max_parallel_subagents` | Integer `1..=64` | `8` | Maximum parallel subagents |
 | `orchestration.auto_failover_on_rate_limit` | Bool (`true` / `false`) | `true` | Fail over on rate limit |
 | `orchestration.auto_resume_on_reset` | Bool (`true` / `false`) | `true` | Resume on rate-limit reset |
 | `web_search.*` | See [Web Search settings](#web-search-settings-web_search) | — | Built-in web search backends and defaults |
@@ -342,3 +346,38 @@ meh config set web_search.rustxng_url http://127.0.0.1:29483
 - **An explicit provider** never falls back: if it is unconfigured or fails, the search fails.
 - **RustXNG** is the preferred, self-hosted backend: [github.com/sahenjp/RustXNG](https://github.com/sahenjp/RustXNG) (mirror: [gitlab.com/sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)).
 - **DuckDuckGo** is a zero-key, best-effort fallback: it reads the HTML results, then tries the Instant Answer API. It never attempts to bypass bot challenges or CAPTCHAs, so it can come back empty; configure RustXNG or an API backend for reliable results.
+
+---
+
+## 6. Background Shells & Live Subagents
+
+### Background Shells (`!<command>`, `/shells`, `shell`, `manage_shell`)
+
+Background shells run via `sh -c` (Unix) or `cmd /C` (Windows) with piped stdin/stdout/stderr and IDs `sh-1`, `sh-2`, …. Active secrets (from `/secrets` or `request_secret`) are injected identically to foreground `shell`, and all output is scrubbed of secret values before it is stored or shown. Output is kept in a bounded **64 KiB** buffer (oldest output dropped and marked truncated). Killing a shell terminates its entire process group, and all background shells are killed when `meh` exits.
+
+- **Statuses**: `⠋ Running`, `⏳ Waiting` (alive with no output for ≥3s, or a prompt-like trailing line without a newline after ~0.5s idle — e.g. awaiting stdin or an idle server), `✓ Exited(0)`, `✗ Exited(n)`, `⊘ Killed`.
+- **Slash shortcuts** (aliases: `/sh`, `/bg`, `/tasks`):
+  - `/shells` — Open the 2-pane Background Shells modal (see [TUI Design](./TUI_DESIGN.md#36-shells--background-shells-2-pane-modal)).
+  - `/shells list` — List background shells.
+  - `/shells run <cmd>` — Launch `<cmd>` in the background.
+  - `/shells input <id> <text>` — Send stdin input to a running/waiting shell.
+  - `/shells kill <id>` — Terminate a background shell's process group.
+  - `/shells show <id>` — Inspect a background shell's status and output.
+- **Composer shortcut**: `!<command>` (e.g., `!cargo test`) runs `<command>` directly as a background shell without sending a prompt.
+- **Agent tools & permissions**:
+  - `shell` accepts optional `background: true`, returning `{id, pid, status, command}` immediately. Background shells follow the `shell` permission rule.
+  - `manage_shell` manages background shells with `action: list | status | send_input | kill`, `id`, `input`, and `tail_bytes`. It has its own managed tool key `manage_shell` in `/permissions` → **Advanced** (Shell class: **Ask** under *Ask Me* / *Auto Approve*, **Allow** under *Full Access*). Its read-only `list` and `status` actions never prompt (only an explicit **Deny** blocks them); legacy `plan` mode denies it.
+
+### Live Subagents (`meh agents`, `/agents`, `spawn_subagent`)
+
+Live subagent runs are tracked with IDs `sa-1`, … alongside their role, `provider:model`, status (`⠋ Running`, `✓ Completed`, `✗ Failed`, `⊘ Cancelled`), elapsed time, token usage, estimated cost (recorded to SQLite session history like other usage), output, and optional isolated git worktree under `.meh/worktrees/`. Concurrency is bounded by `orchestration.max_parallel_subagents` (default `8`), and cancellation is cooperative (a cancelled run's late result is discarded).
+
+- **Slash shortcuts** (alias: `/subagents`):
+  - `/agents` — Open the 2-pane Live Subagents modal (see [TUI Design](./TUI_DESIGN.md#37-agents--live-subagents-2-pane-modal)).
+  - `/agents list` — List live/finished subagent runs.
+  - `/agents run [--role <role>] [--worktree] <provider>[:<model>] <prompt>` — Launch a subagent run.
+  - `/agents cancel <id>` — Cooperatively cancel a running subagent.
+  - `/agents show <id>` — Inspect a subagent run's output and usage.
+- **Agent tool & permissions (`spawn_subagent`)**:
+  - `spawn_subagent` accepts `action: spawn | list | status | cancel` (default `spawn`), `provider` (`provider_id[:model]`), `model`, `role`, `prompt`, `worktree`, `wait` (block until finished; `timeout_secs` default `600`), and `id`.
+  - It has its own managed tool key `spawn_subagent` in `/permissions` → **Advanced** (Shell class: **Ask** under *Ask Me* / *Auto Approve*, **Allow** under *Full Access*). Its read-only `list` and `status` actions never prompt (only an explicit **Deny** blocks them); legacy `plan` mode denies it.

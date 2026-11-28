@@ -97,11 +97,49 @@ pub enum DashboardAction {
     ShowMcp,
     ShowAcp,
     ShowAgents,
+    /// Launch a background subagent tracked by the live registry (`/agents`).
     RunSubagent {
         provider_id: String,
         model_id: Option<String>,
         prompt: String,
+        /// Role label (defaults to `"subagent"` when `None`).
+        role: Option<String>,
+        /// Run inside an isolated `git worktree` under `.meh/worktrees/`.
+        worktree: bool,
     },
+    /// Cooperatively cancel a running subagent by id (`sa-N`).
+    CancelSubagent {
+        id: String,
+    },
+    /// Drop a finished subagent entry from the registry.
+    RemoveSubagent {
+        id: String,
+    },
+    /// Append a completed subagent's output to the model conversation context.
+    InsertSubagentResult {
+        id: String,
+    },
+    /// Ask the runtime to push a fresh `TuiEvent::SubagentsUpdated` snapshot.
+    RefreshSubagents,
+    /// Spawn a background shell command (`/shells run`, `! <cmd>`).
+    RunShell {
+        command: String,
+    },
+    /// Write a line to a background shell's stdin.
+    ShellInput {
+        id: String,
+        input: String,
+    },
+    /// Terminate a running/waiting background shell.
+    KillShell {
+        id: String,
+    },
+    /// Drop a finished background shell entry.
+    RemoveShell {
+        id: String,
+    },
+    /// Ask the runtime to push a fresh `TuiEvent::ShellsUpdated` snapshot.
+    RefreshShells,
     ShowGoals,
     RecordExternalTicket {
         provider_id: String,

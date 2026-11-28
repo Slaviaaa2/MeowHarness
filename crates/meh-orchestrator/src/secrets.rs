@@ -112,6 +112,57 @@ impl Drop for EphemeralSecretFile {
     }
 }
 
+/// Immutable snapshot of active secrets, safe to share with worker threads.
+#[derive(Clone, Default)]
+pub struct SecretRedactor(Arc<Vec<Zeroizing<String>>>);
+
+impl std::fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRedactor")
+            .field("values", &"[redacted]")
+            .finish()
+    }
+}
+
+impl SecretRedactor {
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for value in self.0.iter() {
+            let raw = value.as_str();
+            if raw.len() >= 2 {
+                out = out.replace(raw, "[REDACTED]");
+            }
+            let trimmed = raw.trim();
+            if trimmed.len() >= 2 && trimmed != raw {
+                out = out.replace(trimmed, "[REDACTED]");
+            }
+        }
+        out
+    }
+    pub(crate) fn safe_prefix(&self, text: &str, mut boundary: usize) -> usize {
+        boundary = boundary.min(text.len());
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        for value in self.0.iter() {
+            for secret in [value.as_str(), value.trim()] {
+                if secret.len() < 2 {
+                    continue;
+                }
+                for (start, _) in text.match_indices(secret) {
+                    if start < boundary && start + secret.len() > boundary {
+                        boundary = start;
+                    }
+                }
+            }
+        }
+        boundary
+    }
+    pub fn max_secret_len(&self) -> usize {
+        self.0.iter().map(|v| v.len()).max().unwrap_or(0)
+    }
+}
+
 /// Environment bindings prepared for a single child command invocation.
 pub struct ShellSecretEnv {
     envs: Vec<(String, Zeroizing<String>)>,
@@ -126,10 +177,14 @@ impl ShellSecretEnv {
         }
     }
 
-    pub fn consume_once(self, vault: &mut SecretVault) {
+    pub fn expire_once(&self, vault: &mut SecretVault) {
         for key in &self.once_keys {
             vault.entries.remove(key);
         }
+    }
+
+    pub fn consume_once(self, vault: &mut SecretVault) {
+        self.expire_once(vault);
         // `_files` drops here, zeroizing and removing all temp files.
     }
 }
@@ -360,18 +415,16 @@ impl SecretVault {
 
     /// Scrub every active secret value from text returned to the LLM (prevents `echo`/`cat` exfiltration).
     pub fn redact_output(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for entry in self.entries.values() {
-            let raw = entry.value.as_str();
-            if raw.len() >= 2 {
-                out = out.replace(raw, "[REDACTED]");
-            }
-            let trimmed = raw.trim();
-            if trimmed.len() >= 2 && trimmed != raw {
-                out = out.replace(trimmed, "[REDACTED]");
-            }
-        }
-        out
+        self.redactor().redact(text)
+    }
+
+    pub fn redactor(&self) -> SecretRedactor {
+        SecretRedactor(Arc::new(
+            self.entries
+                .values()
+                .map(|entry| entry.value.clone())
+                .collect(),
+        ))
     }
 
     fn load_persistent_index(&self) -> Vec<String> {

@@ -231,6 +231,19 @@ pub const MANAGED_TOOLS: &[ManagedToolSpec] = &[
         description: "Change Meow Harness TUI theme & layout style",
         base_access: ToolAccess::Read,
     },
+    ManagedToolSpec {
+        key: "manage_shell",
+        display_name: "manage_shell",
+        description: "Send stdin to or kill background shells (list/status are read-only)",
+        base_access: ToolAccess::Shell,
+    },
+    ManagedToolSpec {
+        key: "spawn_subagent",
+        display_name: "spawn_subagent",
+        description:
+            "Launch & cancel cross-provider background subagents (list/status are read-only)",
+        base_access: ToolAccess::Shell,
+    },
 ];
 
 /// Complete permission policy combining a Standard base mode with Advanced per-tool overrides.
@@ -266,6 +279,8 @@ impl PermissionPolicy {
         tool_overrides.insert("write_file".into(), ToolPermissionOverride::Deny);
         tool_overrides.insert("edit_file".into(), ToolPermissionOverride::Deny);
         tool_overrides.insert("shell".into(), ToolPermissionOverride::Deny);
+        tool_overrides.insert("manage_shell".into(), ToolPermissionOverride::Deny);
+        tool_overrides.insert("spawn_subagent".into(), ToolPermissionOverride::Deny);
         Self {
             mode: PermissionMode::Ask,
             tool_overrides,
@@ -336,7 +351,7 @@ impl PermissionPolicy {
         let access = match name {
             "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" => ToolAccess::Read,
             "write_file" | "edit_file" => ToolAccess::Edit,
-            "shell" => ToolAccess::Shell,
+            "shell" | "manage_shell" | "spawn_subagent" => ToolAccess::Shell,
             _ => return None,
         };
         let base = self.mode.base_decision(access);
@@ -464,6 +479,27 @@ mod tests {
             policy.decision_for_tool("update_ui_style"),
             Some(PermissionDecision::Ask)
         );
+    }
+
+    #[test]
+    fn background_task_tools_are_managed_shell_tools_appended_last() {
+        let keys: Vec<_> = MANAGED_TOOLS.iter().map(|tool| tool.key).collect();
+        assert_eq!(&keys[keys.len() - 2..], &["manage_shell", "spawn_subagent"]);
+        for key in ["manage_shell", "spawn_subagent"] {
+            let spec = MANAGED_TOOLS.iter().find(|tool| tool.key == key).unwrap();
+            assert_eq!(spec.base_access, ToolAccess::Shell);
+            for (mode, expected) in [
+                (PermissionMode::Ask, PermissionDecision::Ask),
+                (PermissionMode::AutoApprove, PermissionDecision::Ask),
+                (PermissionMode::FullAccess, PermissionDecision::Allow),
+            ] {
+                assert_eq!(
+                    PermissionPolicy::from_mode(mode).decision_for_tool(key),
+                    Some(expected),
+                    "{key} {mode:?}"
+                );
+            }
+        }
     }
 
     #[test]

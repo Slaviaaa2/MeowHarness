@@ -18,6 +18,8 @@ struct Checkpoint {
 /// Undo only restores a file if it still contains the bytes written by this engine.
 pub struct ToolEngine {
     root: PathBuf,
+    shell_manager: std::sync::Arc<crate::shell_manager::ShellManager>,
+    subagent_spawner: Option<std::sync::Arc<dyn crate::subagents::SubagentSpawner>>,
     additional_roots: Vec<PathBuf>,
     policy: PermissionPolicy,
     checkpoints: Vec<Checkpoint>,
@@ -35,6 +37,24 @@ pub struct ToolEngine {
 const WEB_SEARCH_OUTPUT_LIMIT: usize = 32 * 1024;
 
 impl ToolEngine {
+    pub fn set_shell_manager(&mut self, mgr: std::sync::Arc<crate::shell_manager::ShellManager>) {
+        self.shell_manager = mgr;
+    }
+    pub fn shell_manager(&self) -> &std::sync::Arc<crate::shell_manager::ShellManager> {
+        &self.shell_manager
+    }
+    pub fn set_subagent_spawner(
+        &mut self,
+        spawner: std::sync::Arc<dyn crate::subagents::SubagentSpawner>,
+    ) {
+        self.subagent_spawner = Some(spawner);
+    }
+    pub fn subagent_spawner(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn crate::subagents::SubagentSpawner>> {
+        self.subagent_spawner.as_ref()
+    }
+
     pub fn set_mode(&mut self, mode: PermissionMode) {
         self.policy.mode = mode;
     }
@@ -171,6 +191,8 @@ impl ToolEngine {
         }
         Ok(Self {
             root,
+            shell_manager: std::sync::Arc::new(crate::shell_manager::ShellManager::new()),
+            subagent_spawner: None,
             additional_roots,
             policy,
             checkpoints: Vec::new(),
@@ -513,10 +535,91 @@ impl ToolEngine {
             )?)
             .map_err(io::Error::other),
             "shell" => {
+                if args
+                    .get("background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    self.authorize_tool("shell", approved)?;
+                    let env = self.secrets.prepare_shell_env()?;
+                    let info = self
+                        .shell_manager
+                        .spawn(arg("command")?, &self.root, &self.secrets)
+                        .map_err(io::Error::other)?;
+                    env.expire_once(&mut self.secrets);
+                    return Ok(serde_json::json!({"id":info.id,"pid":info.pid,"status":info.status,"command":info.command}).to_string());
+                }
                 let (status, stdout, stderr) = self.shell_redacted(arg("command")?, approved)?;
                 Ok(format!(
                     "exit: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
                 ))
+            }
+            "manage_shell" => {
+                let action = arg("action")?;
+                let decision = self
+                    .decision_for("manage_shell")
+                    .unwrap_or(PermissionDecision::Deny);
+                if decision == PermissionDecision::Deny
+                    || (decision == PermissionDecision::Ask
+                        && matches!(action, "send_input" | "kill")
+                        && !approved)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "tool operation not permitted",
+                    ));
+                }
+                let value = match action {
+                    "list" => serde_json::to_value(self.shell_manager.list()),
+                    "status" => serde_json::to_value(
+                        self.shell_manager
+                            .get(arg("id")?)
+                            .ok_or_else(|| io::Error::other("unknown shell"))?,
+                    ),
+                    "send_input" => serde_json::to_value(
+                        self.shell_manager
+                            .send_input(arg("id")?, arg("input")?)
+                            .map_err(io::Error::other)?,
+                    ),
+                    "kill" => serde_json::to_value(
+                        self.shell_manager
+                            .kill(arg("id")?)
+                            .map_err(io::Error::other)?,
+                    ),
+                    _ => return Err(io::Error::other("unknown shell action")),
+                }
+                .map_err(io::Error::other)?;
+                Ok(self.secrets.redact_output(&value.to_string()))
+            }
+            "spawn_subagent" => {
+                self.authorize_tool("spawn_subagent", approved)?;
+                let spawner = self
+                    .subagent_spawner
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("subagent spawner unavailable"))?;
+                let request = crate::SubagentRequest {
+                    role: args
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("worker")
+                        .into(),
+                    provider_id: args
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .into(),
+                    model_id: args
+                        .get("model_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    prompt: arg("prompt")?.into(),
+                    isolated_worktree: args
+                        .get("isolated_worktree")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+                let info = spawner.spawn(request).map_err(io::Error::other)?;
+                Ok(self.secrets.redact_output(&serde_json::json!({"id":info.id,"role":info.role,"provider_id":info.provider_id,"model_id":info.model_id,"status":info.status}).to_string()))
             }
             "web_search" => {
                 let request = crate::web_search::WebSearchRequest::from_tool_args(args)
@@ -548,6 +651,11 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         let properties = fields.iter().map(|field| ((*field).to_owned(), json!({"type": "string"}))).collect::<serde_json::Map<_, _>>();
         meh_providers::ToolDefinition { name: (*name).into(), description: (*description).into(), input_schema: json!({"type": "object", "properties": properties, "required": fields, "additionalProperties": false}) }
     }).collect();
+    if let Some(shell) = defs.iter_mut().find(|d| d.name == "shell") {
+        shell.input_schema["properties"]["background"] = json!({"type":"boolean", "description":"Run command in the background and return immediately with shell task ID (inspect/control via manage_shell or /shells)"});
+    }
+    defs.push(meh_providers::ToolDefinition { name: "manage_shell".into(), description: "Inspect or control background shells".into(), input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list","status","send_input","kill"]},"id":{"type":"string"},"input":{"type":"string"}},"required":["action"],"additionalProperties":false}) });
+    defs.push(meh_providers::ToolDefinition { name: "spawn_subagent".into(), description: "Spawn a background subagent".into(), input_schema: json!({"type":"object","properties":{"provider_id":{"type":"string"},"model_id":{"type":"string"},"role":{"type":"string"},"prompt":{"type":"string"},"isolated_worktree":{"type":"boolean"}},"required":["prompt"],"additionalProperties":false}) });
     defs.push(meh_providers::ToolDefinition {
         name: "web_search".into(),
         description: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback). Returns numbered titles, URLs, snippets, and the backend used.".into(),

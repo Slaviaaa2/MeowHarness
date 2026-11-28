@@ -8,6 +8,7 @@ pub mod provider;
 pub mod secrets;
 pub mod skills;
 pub mod stats;
+pub mod tasks;
 pub mod theme;
 pub mod usage;
 
@@ -31,6 +32,9 @@ pub use secrets::{
 };
 pub use skills::{InstructionDoc, SkillMetadata, SkillSource};
 pub use stats::{HistorySummary, ProviderStats, SessionSummary, TokenUsage};
+pub use tasks::{
+    elapsed_secs, format_elapsed, ShellStatus, ShellTaskInfo, SubagentRunInfo, SubagentStatus,
+};
 pub use theme::{
     parse_hex_rgb, BorderStyle, HeaderStyle, RgbColor, SpinnerStyle, ThemeAppearance, ThemeConfig,
     ThemePalette, ThemePreset, UiDensity,

@@ -65,6 +65,8 @@ pub(crate) struct CompletionContext<'a> {
     pub config: &'a AppConfig,
     pub models: &'a HashMap<String, Vec<ModelInfo>>,
     pub cwd: &'a Path,
+    pub subagents: &'a [meh_core::SubagentRunInfo],
+    pub shells: &'a [meh_core::ShellTaskInfo],
 }
 
 #[derive(Default)]
@@ -80,9 +82,14 @@ impl CompletionState {
     }
 
     pub fn refresh(&mut self, input: &str, cursor: usize, ctx: CompletionContext<'_>) {
-        if let Some((range, suggestions)) =
-            argument_suggestions(input, cursor, ctx.config, ctx.models)
-        {
+        if let Some((range, suggestions)) = argument_suggestions(
+            input,
+            cursor,
+            ctx.config,
+            ctx.models,
+            ctx.subagents,
+            ctx.shells,
+        ) {
             self.files = None;
             self.popup = (!suggestions.is_empty()).then_some(Completion {
                 kind: CompletionKind::Argument,
@@ -153,6 +160,8 @@ fn argument_suggestions(
     cursor: usize,
     config: &AppConfig,
     models: &HashMap<String, Vec<ModelInfo>>,
+    subagents: &[meh_core::SubagentRunInfo],
+    shells: &[meh_core::ShellTaskInfo],
 ) -> Option<(Range<usize>, Vec<Suggestion>)> {
     let before = &input[..cursor];
     let trimmed_start = before.len() - before.trim_start().len();
@@ -270,14 +279,25 @@ fn argument_suggestions(
                 )
             })
             .collect(),
-        ("/agents", []) => vec![(
-            "run".into(),
-            "Run a one-shot subagent: /agents run <provider:model> <prompt>".into(),
-            true,
-        )],
-        ("/agents", [verb]) if verb.eq_ignore_ascii_case("run") => {
-            model_ref_candidates(config, models, true)
-        }
+        ("/agents", []) => ["list", "run", "cancel", "show"]
+            .iter()
+            .map(|s| (s.to_string(), "Subagent command".into(), *s != "list"))
+            .collect(),
+        ("/agents", ["run"]) => model_ref_candidates(config, models, true),
+        ("/agents", [verb @ ("cancel" | "show")]) => subagents
+            .iter()
+            .filter(|s| *verb == "show" || s.status.is_active())
+            .map(|s| (s.id.clone(), s.status.label().into(), false))
+            .collect(),
+        ("/shells", []) => ["list", "run", "input", "kill"]
+            .iter()
+            .map(|s| (s.to_string(), "Shell command".into(), *s != "list"))
+            .collect(),
+        ("/shells", ["input" | "kill"]) => shells
+            .iter()
+            .filter(|s| s.status.is_active())
+            .map(|s| (s.id.clone(), s.status.label(), false))
+            .collect(),
         ("/usage", []) => vec![(
             "record-ticket".into(),
             "Record a reset ticket already used outside meh".into(),

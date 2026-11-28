@@ -93,6 +93,7 @@ The main screen uses a compact borderless header, a frameless conversation timel
 ```
 
 - **Compact Header (`header_style`)**: `full` renders 2 borderless rows (title + active `provider:model` + `~`-shortened cwd on row 1; permission badge + provider/recovery summary on row 2); `minimal` renders 1 row (`title · provider:model · badge`); `hidden` renders 0 rows.
+- **Live Activity Pills & Animation Tick**: While background work is active, compact live pills appear in the header (`● 2 agents · /agents`, `● 1 shell (1 waiting) · /shells`). The TUI animates on a **100ms tick** while any subagent or shell is running or waiting. All pill, status icon, modal, and border colors are read from the active `/theme` `ThemePalette` (never hardcoded).
 - **Frameless Timeline**:
   - **Welcome State**: Shown when the timeline is empty with workspace `cwd`, active `provider:model`, permission badge, and key/command tips.
   - **User Turns**: Left accent rail (`▎` in `accent_glow`) with `❯ <user_label>` header so prompts stand out immediately.
@@ -153,6 +154,73 @@ Step-by-step interactive modal:
 1. Select Provider Template (`OpenAI-Compatible`, `Anthropic-Compatible`, `Claude -p / SDK`, `Sign in with ChatGPT`, `Codex CLI`, `Grok / xAI`, `Gemini`, `ACP Agent`, `Custom Non-Interactive CLI`).
 2. Fill connection/auth fields (e.g. Base URL + API Key, OR trigger browser OAuth PKCE / Device Code for Sign in with ChatGPT, OR test CLI binary).
 3. Live probe (`health_check` + `list_models`) with immediate feedback and save.
+
+### 3.6 `/shells` — Background Shells (2-Pane Modal)
+Aliases: `/sh`, `/bg`, `/tasks`.
+
+```text
+╭──────────────────── Background Shells (/shells) ─────────────────────────────╮
+│ Shells                    │ Output Log (sh-1 · cargo test)      [Auto-follow]│
+│ ❯ ⠋ sh-1  cargo test      │    Compiling meh-core v0.1.0                     │
+│   ⏳ sh-2  npm run dev    │     Finished `test` profile [unoptimized]        │
+│   ✓ sh-3  git status      │      Running unittests src/lib.rs                │
+│                           │                                                  │
+│                           │ [truncated: oldest output dropped (>64 KiB)]     │
+├───────────────────────────┴──────────────────────────────────────────────────┤
+│ ←/→/Tab pane · ↑/↓ select/scroll · n/r run · i stdin · k/x kill · d rm · Esc │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Left Pane (`Shells`)**: Scrollable list of background shells (`sh-1`, `sh-2`, …) with status icons:
+  - `⠋ Running` — Process is actively running.
+  - `⏳ Waiting` — Alive with no output for ≥3s, or a prompt-like trailing line without a newline after ~0.5s idle (e.g., awaiting stdin or an idle server).
+  - `✓ Exited(0)` / `✗ Exited(n)` — Process exited cleanly or with a non-zero exit code.
+  - `⊘ Killed` — Process group terminated.
+- **Right Pane (`Output Log`)**: Live output stream with **auto-follow** enabled by default (scrolling up pauses auto-follow; `End` resumes). Output is kept in a bounded **64 KiB** buffer (oldest output dropped and marked truncated) with active secret values scrubbed before storage or display.
+- **Inline Prompts & 2-Step Confirms**: `n`/`r` opens an inline command prompt (`Enter` launches, `Esc` discards); `i` opens an inline stdin prompt for the selected running/waiting shell; `k`/`x` requires a 2-step confirmation before killing the entire process group. All colors come from `ThemePalette`.
+
+| Key | Action |
+| --- | --- |
+| `←` / `→` / `Tab` | Switch focus between `Shells` and `Output Log` panes |
+| `↑` / `↓` | Select shell (left pane) or scroll output line-by-line (right pane) |
+| `PgUp` / `PgDn` | Fast-scroll output log |
+| `Home` / `End` | Jump to top or bottom of output log (resumes auto-follow at `End`) |
+| `n` / `r` | Run a new background shell (inline prompt: `Enter` launch, `Esc` discard) |
+| `i` | Send stdin input to the selected running/waiting shell |
+| `k` / `x` | Kill selected shell's process group (2-step confirm) |
+| `d` | Remove a finished shell entry |
+| `Esc` | Discard active inline prompt/confirm, or close the modal |
+
+### 3.7 `/agents` — Live Subagents (2-Pane Modal)
+Alias: `/subagents`.
+
+```text
+╭────────────────────── Live Subagents (/agents) ──────────────────────────────╮
+│ Runs                      │ Output Inspector (sa-1 · codex:gpt-5) [Auto-follow]│
+│ ❯ ⠋ sa-1  reviewer        │ Role: reviewer · Worktree: .meh/worktrees/sa-1   │
+│     codex:gpt-5 · 14s     │ Elapsed: 14.2s · Tokens: 3.1k · Est: $0.008      │
+│   ✓ sa-2  researcher      │ ──────────────────────────────────────────────── │
+│     claude-cli:sonnet     │ Reviewing diff in crates/meh-tui/src/app.rs...   │
+├───────────────────────────┴──────────────────────────────────────────────────┤
+│ ←/→/Tab pane · ↑/↓ select/scroll · n/a spawn · c/x cancel · i insert · d rm  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Left Pane (`Runs`)**: Scrollable list of subagent runs (`sa-1`, …) showing role, `provider:model`, elapsed time, and status icon (`⠋ Running`, `✓ Completed`, `✗ Failed`, `⊘ Cancelled`).
+- **Right Pane (`Output Inspector`)**: Live output with **auto-follow**, elapsed time, token usage, estimated cost (recorded to SQLite session history), and optional `.meh/worktrees/` git worktree path.
+- **Inline Spawn Form & Toasts**: `n`/`a` opens an inline **Spawn Subagent** form (`Provider:Model`, `Role`, `Prompt`, and worktree toggle; `Tab` moves fields, `Enter` launches, `Esc` discards). Completion and failure toasts appear on the main screen. All colors come from `ThemePalette`.
+
+| Key | Action |
+| --- | --- |
+| `←` / `→` / `Tab` | Switch focus between `Runs` and `Output Inspector` panes |
+| `↑` / `↓` | Select run (left pane) or scroll output line-by-line (right pane) |
+| `PgUp` / `PgDn` | Fast-scroll output inspector |
+| `Home` / `End` | Jump to top or bottom of output (resumes auto-follow at `End`) |
+| `n` / `a` | Open inline Spawn Subagent form (`Tab` fields, `Enter` launch, `Esc` discard) |
+| `c` / `x` | Cooperatively cancel selected running run (2-step confirm; late result discarded) |
+| `i` | Insert selected completed run's output into the main conversation (timeline + model context for the next turn) |
+| `d` | Remove a finished run entry (2-step confirm) |
+| `Esc` | Discard active form/confirm, or close the modal |
 
 ---
 

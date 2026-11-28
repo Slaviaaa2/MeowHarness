@@ -827,8 +827,6 @@ fn argument_free_commands_queue_their_actions() {
         ("/compact", DashboardAction::CompactConversation),
         ("/mcp", DashboardAction::ShowMcp),
         ("/acp", DashboardAction::ShowAcp),
-        ("/agents", DashboardAction::ShowAgents),
-        ("/subagents", DashboardAction::ShowAgents),
         ("/diff", DashboardAction::ShowDiff),
         ("/undo", DashboardAction::Undo),
         ("/goal status", DashboardAction::ShowGoals),
@@ -842,6 +840,14 @@ fn argument_free_commands_queue_their_actions() {
 }
 
 #[test]
+fn agents_command_opens_modal_and_refreshes_runs() {
+    let mut state = app(AppConfig::default());
+    submit(&mut state, "/agents");
+    assert_eq!(state.modal, ActiveModal::Agents);
+    assert_eq!(queued(&mut state), vec![DashboardAction::RefreshSubagents]);
+}
+
+#[test]
 fn agents_run_splits_provider_and_model_on_the_first_colon() {
     use crate::dashboard::DashboardAction;
     let mut state = app(AppConfig::default());
@@ -852,6 +858,8 @@ fn agents_run_splits_provider_and_model_on_the_first_colon() {
             provider_id: "p".into(),
             model_id: Some("m:v".into()),
             prompt: "hello world".into(),
+            role: None,
+            worktree: false,
         }]
     );
 
@@ -862,11 +870,13 @@ fn agents_run_splits_provider_and_model_on_the_first_colon() {
             provider_id: "q".into(),
             model_id: None,
             prompt: "bare prompt".into(),
+            role: None,
+            worktree: false,
         }]
     );
 
     submit(&mut state, "/agents run p");
-    assert!(last_system(&state).starts_with("Usage: /agents run"));
+    assert!(last_system(&state).starts_with("Usage: /agents ["));
     assert!(queued(&mut state).is_empty());
 }
 
@@ -1960,4 +1970,45 @@ fn config_modal_rejects_an_invalid_fallback_order_and_keeps_editing() {
     );
     assert!(!path.exists());
     assert!(queued(&mut state).is_empty());
+}
+
+#[test]
+fn background_commands_dispatch_and_reject_invalid_arguments() {
+    let mut state = app(AppConfig::default());
+    for (input, expected) in [
+        ("/agents list", DashboardAction::ShowAgents),
+        (
+            "/agents cancel sa-1",
+            DashboardAction::CancelSubagent { id: "sa-1".into() },
+        ),
+        (
+            "/shells run echo hi",
+            DashboardAction::RunShell {
+                command: "echo hi".into(),
+            },
+        ),
+        (
+            "/shells input sh-1 hello there",
+            DashboardAction::ShellInput {
+                id: "sh-1".into(),
+                input: "hello there".into(),
+            },
+        ),
+        (
+            "/shells kill sh-1",
+            DashboardAction::KillShell { id: "sh-1".into() },
+        ),
+    ] {
+        submit(&mut state, input);
+        assert_eq!(queued(&mut state), vec![expected], "{input}");
+    }
+    for input in [
+        "/agents cancel",
+        "/shells input sh-1",
+        "/shells kill sh-1 extra",
+    ] {
+        submit(&mut state, input);
+        assert!(last_system(&state).starts_with("Usage:"));
+        assert!(queued(&mut state).is_empty());
+    }
 }

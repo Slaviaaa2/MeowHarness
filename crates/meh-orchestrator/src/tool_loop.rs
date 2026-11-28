@@ -189,7 +189,14 @@ pub fn run_with_external_streamed_and_secrets_controlled(
                     if call.name == "request_secret" {
                         handle_request_secret(&args, engine, on_secret)
                     } else if let Some(decision) = engine.decision_for(&call.name) {
-                        let approved = decision == PermissionDecision::Ask && approve(&call, &args);
+                        let read_shell = call.name == "manage_shell"
+                            && matches!(
+                                args.get("action").and_then(|v| v.as_str()),
+                                Some("list" | "status")
+                            );
+                        let approved = decision == PermissionDecision::Ask
+                            && !read_shell
+                            && approve(&call, &args);
                         if is_cancelled() {
                             return Err("interrupted by user".into());
                         }

@@ -4,6 +4,8 @@ pub mod goal_driver;
 pub mod goal_store;
 pub mod ipc;
 pub mod secrets;
+pub mod shell_manager;
+pub mod subagents;
 pub mod supervisor;
 pub mod tool_loop;
 pub mod tools;

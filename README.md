@@ -71,6 +71,11 @@ meh search "rust async runtime" -n 3
 # Run an autonomous goal loop with verification
 meh goal "Fix failing unit tests" --verify "cargo test --workspace"
 
+# Run a synchronous subagent from the CLI (or use !cmd, /shells, /agents inside the TUI)
+meh agents list
+meh agents run codex:gpt-5 "review the diff"
+# Inside the TUI: !cargo test | /shells | /agents run codex:gpt-5 "review the diff"
+
 # Serve as an ACP agent or MCP server
 meh --acp
 meh mcp serve
@@ -99,7 +104,9 @@ meh mcp serve
   - Built-in file/search/shell tools with 3 standard permission modes (**Ask Me**, **Auto Approve**, **Full Access**) plus per-tool overrides in `/permissions` (**Standard** & **Advanced** tabs).
   - Zero-exposure secret vault (`/secrets` & `request_secret` tool): enter temporary (`once` / `session`) or `persistent` credentials (e.g., `sudo` passwords, tokens) in a masked prompt without ever revealing values to the LLM; secrets are injected only into shell child processes (`MEH_SECRET_*` or `0600` temp file `MEH_SECRET_FILE_*`) and automatically redacted from stdout/stderr.
   - Autonomous `/goal` loop with verification retries, rate-limit failover, and auto-resume.
-  - Cross-provider subagents (`/agents run <provider>[:<model>] <prompt>`), cross-session IPC (`/sessions`), and `.agents` / `.meh` skills & instructions (`MEOW.md`, `AGENTS.md`, `CLAUDE.md`).
+  - **Background Shells (`!cmd`, `/shells`, `shell(background)`, `manage_shell`)**: Run non-blocking shell commands with secret injection/scrubbing, 64 KiB bounded output logs, idle/waiting detection, stdin input, and process-group kill.
+  - **Live Subagents (`meh agents`, `/agents`, `spawn_subagent`)**: Spawn concurrent cross-provider subagents (with optional `.meh/worktrees/` git worktrees), inspect live output/tokens/cost, cancel cooperatively, or insert results into the conversation.
+  - Cross-session IPC (`/sessions`), and `.agents` / `.meh` skills & instructions (`MEOW.md`, `AGENTS.md`, `CLAUDE.md`).
   - Native **ACP** client & server (`meh --acp`) and **MCP** client & server (`meh mcp serve` over stdio or loopback Streamable HTTP).
 
 ---

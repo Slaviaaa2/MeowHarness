@@ -183,6 +183,142 @@ impl Adapter {
         }
     }
 }
+impl Adapter {
+    fn into_provider(self) -> Arc<dyn ProviderAdapter> {
+        match self {
+            Self::OpenAi(x) => Arc::new(x),
+            Self::Anthropic(x) => Arc::new(x),
+            Self::Grok(x) => Arc::new(x),
+            Self::Gemini(x) => Arc::new(x),
+            Self::ChatGpt(x) => Arc::new(x),
+            Self::Claude(x) => Arc::new(x),
+            Self::Codex(x) => Arc::new(x),
+            Self::Generic(x) => Arc::new(x),
+            Self::Acp(x) => Arc::new(x),
+        }
+    }
+}
+
+struct RuntimeSubagentSpawner {
+    registry: Arc<meh_orchestrator::subagents::SubagentRegistry>,
+    config: AppConfig,
+    cwd: std::path::PathBuf,
+    db: std::path::PathBuf,
+    session: uuid::Uuid,
+    tx: Sender<TuiEvent>,
+}
+impl meh_orchestrator::subagents::SubagentSpawner for RuntimeSubagentSpawner {
+    fn spawn(
+        &self,
+        mut request: meh_orchestrator::SubagentRequest,
+    ) -> Result<meh_core::SubagentRunInfo, String> {
+        if request.provider_id.is_empty() {
+            request.provider_id = self
+                .config
+                .general
+                .default_provider
+                .clone()
+                .or_else(|| {
+                    self.config
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled)
+                        .map(|p| p.id.clone())
+                })
+                .unwrap_or_default();
+        }
+        let cfg = self
+            .config
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.id == request.provider_id)
+            .ok_or("unknown or disabled provider")?
+            .clone();
+        let model = request
+            .model_id
+            .clone()
+            .or(cfg.default_model.clone())
+            .filter(|m| !m.is_empty())
+            .ok_or("model is required")?;
+        request.model_id = Some(model.clone());
+        let adapter = Adapter::new(cfg)
+            .map_err(|e| e.to_string())?
+            .into_provider();
+        let mut supervisor =
+            meh_orchestrator::supervisor::SubagentSupervisor::with_workspace(&self.cwd)
+                .map_err(|e| e.to_string())?;
+        supervisor.register(adapter);
+        let run_request = request.clone();
+        let db = self.db.clone();
+        let session = self.session;
+        let provider = request.provider_id.clone();
+        let run_model = model.clone();
+        let registry = self.registry.clone();
+        let tx = self.tx.clone();
+        let result = meh_orchestrator::subagents::spawn_background(
+            self.registry.clone(),
+            request,
+            model,
+            move |cancel| {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                let response = supervisor.run(&run_request).map_err(|e| e.to_string())?;
+                if let Err(e) =
+                    record_subagent_usage(&db, session, &provider, &run_model, response.usage)
+                {
+                    report(&tx, format!("Could not record subagent usage: {e}"));
+                }
+                Ok(meh_orchestrator::subagents::SubagentOutcome {
+                    output: response.text,
+                    usage: response.usage,
+                    worktree_path: supervisor
+                        .created_worktrees()
+                        .ok()
+                        .and_then(|v| v.into_iter().next()),
+                })
+            },
+            {
+                let tx = self.tx.clone();
+                move |_| {
+                    let _ = tx.send(TuiEvent::SubagentsUpdated(registry.list()));
+                }
+            },
+        )?;
+        let _ = self
+            .tx
+            .send(TuiEvent::SubagentsUpdated(self.registry.list()));
+        Ok(result)
+    }
+    fn list(&self) -> Vec<meh_core::SubagentRunInfo> {
+        self.registry.list()
+    }
+    fn get(&self, id: &str) -> Option<meh_core::SubagentRunInfo> {
+        self.registry.get(id)
+    }
+    fn cancel(&self, id: &str) -> Result<meh_core::SubagentRunInfo, String> {
+        let result = self.registry.cancel(id);
+        let _ = self
+            .tx
+            .send(TuiEvent::SubagentsUpdated(self.registry.list()));
+        result
+    }
+}
+struct TaskPump {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    shells: Arc<meh_orchestrator::shell_manager::ShellManager>,
+}
+impl Drop for TaskPump {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.shells.kill_all();
+    }
+}
+
 fn acp_mcp_servers(
     cwd: &Path,
 ) -> anyhow::Result<Vec<agent_client_protocol::v1::schema::McpServer>> {
@@ -897,6 +1033,52 @@ fn dashboard_run(
         Arc<std::sync::atomic::AtomicBool>,
     )> = None;
     let cwd = std::env::current_dir()?;
+    use meh_orchestrator::subagents::SubagentSpawner;
+    let shells = Arc::new(meh_orchestrator::shell_manager::ShellManager::new());
+    let registry = Arc::new(meh_orchestrator::subagents::SubagentRegistry::new(
+        config.orchestration.max_parallel_subagents,
+    ));
+    let spawner = Arc::new(RuntimeSubagentSpawner {
+        registry: registry.clone(),
+        config: config.clone(),
+        cwd: cwd.clone(),
+        db: dir.join("history.db"),
+        session: session_id,
+        tx: tx.clone(),
+    });
+    if let Ok(mut guard) = conversation.lock() {
+        guard.engine.set_shell_manager(shells.clone());
+        guard.engine.set_subagent_spawner(spawner.clone());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pump = {
+        let stop = stop.clone();
+        let shells = shells.clone();
+        let registry = registry.clone();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let (mut sv, mut av) = (u64::MAX, u64::MAX);
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let list = shells.list();
+                let v = shells.version();
+                if v != sv {
+                    sv = v;
+                    let _ = tx.send(TuiEvent::ShellsUpdated(list));
+                }
+                let v = registry.version();
+                if v != av {
+                    av = v;
+                    let _ = tx.send(TuiEvent::SubagentsUpdated(registry.list()));
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })
+    };
+    let _pump = TaskPump {
+        stop,
+        thread: Some(pump),
+        shells: shells.clone(),
+    };
     let interval = Duration::from_secs(config.general.live_recovery_polling_secs.max(1));
     let watch_interval = (config.general.config_watch_interval_secs > 0)
         .then(|| Duration::from_secs(config.general.config_watch_interval_secs));
@@ -1512,65 +1694,74 @@ fn dashboard_run(
                 provider_id,
                 model_id,
                 prompt,
+                role,
+                worktree,
             }) => {
-                if let Some(cfg) = config
-                    .providers
-                    .iter()
-                    .find(|p| p.id == provider_id && p.enabled)
-                    .cloned()
-                {
-                    if let Some(model) = model_id
-                        .or_else(|| cfg.default_model.clone())
-                        .filter(|m| !m.is_empty())
-                    {
-                        report(tx, format!("Subagent {provider_id}/{model} started…"));
-                        let tx = tx.clone();
-                        let db_path = dir.join("history.db");
-                        thread::spawn(move || {
-                            // The supervisor owns adapters; direct completion avoids a forwarding wrapper.
-                            let result = Adapter::new(cfg).and_then(|a| {
-                                a.adapter().complete(meh_providers::CompletionRequest {
-                                    model: model.clone(),
-                                    system_prompt: None,
-                                    prompt,
-                                })
-                            });
-                            let text = match result {
-                                Ok(response) => {
-                                    let total = response.usage.total();
-                                    if let Err(error) = record_subagent_usage(
-                                        &db_path,
-                                        session_id,
-                                        &provider_id,
-                                        &model,
-                                        response.usage,
-                                    ) {
-                                        report(
-                                            &tx,
-                                            format!("Could not record subagent usage: {error}"),
-                                        );
-                                    }
-                                    if total > 0 {
-                                        format!("{}\nTokens: {total}", response.text)
-                                    } else {
-                                        response.text
-                                    }
-                                }
-                                Err(e) => format!("Error: {e}"),
-                            };
-                            let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(format!(
-                                "[subagent {provider_id}/{model}]\n{text}"
-                            ))));
-                        });
-                    } else {
-                        report(tx, format!("No model configured for {provider_id}."));
-                    }
-                } else {
-                    report(
-                        tx,
-                        format!("Provider {provider_id} is missing or disabled."),
-                    );
+                match spawner.spawn(meh_orchestrator::SubagentRequest {
+                    provider_id,
+                    model_id,
+                    prompt,
+                    role: role.unwrap_or_else(|| "worker".into()),
+                    isolated_worktree: worktree,
+                }) {
+                    Ok(info) => report(tx, format!("Subagent {} started.", info.id)),
+                    Err(e) => report(tx, format!("Could not start subagent: {e}")),
                 }
+            }
+            Ok(DashboardAction::CancelSubagent { id }) => {
+                if let Err(e) = spawner.cancel(&id) {
+                    report(tx, e);
+                }
+            }
+            Ok(DashboardAction::RemoveSubagent { id }) => {
+                if let Err(e) = registry.remove_finished(&id) {
+                    report(tx, e);
+                }
+                let _ = tx.send(TuiEvent::SubagentsUpdated(registry.list()));
+            }
+            Ok(DashboardAction::InsertSubagentResult { id }) => {
+                if let Some(info) = registry.get(&id) {
+                    report(tx, format!("[subagent {}]\n{}", info.id, info.output));
+                }
+            }
+            Ok(DashboardAction::RefreshSubagents) => {
+                let _ = tx.send(TuiEvent::SubagentsUpdated(registry.list()));
+            }
+            Ok(DashboardAction::RunShell { command }) => {
+                let result = if let Ok(guard) = conversation.try_lock() {
+                    shells.spawn(&command, &cwd, guard.engine.secrets())
+                } else {
+                    shells.spawn(
+                        &command,
+                        &cwd,
+                        &meh_orchestrator::secrets::SecretVault::default(),
+                    )
+                };
+                if let Err(e) = result {
+                    report(tx, format!("Could not start shell: {e}"));
+                }
+                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+            }
+            Ok(DashboardAction::ShellInput { id, input }) => {
+                if let Err(e) = shells.send_input(&id, &input) {
+                    report(tx, e);
+                }
+                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+            }
+            Ok(DashboardAction::KillShell { id }) => {
+                if let Err(e) = shells.kill(&id) {
+                    report(tx, e);
+                }
+                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+            }
+            Ok(DashboardAction::RemoveShell { id }) => {
+                if let Err(e) = shells.remove_finished(&id) {
+                    report(tx, e);
+                }
+                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+            }
+            Ok(DashboardAction::RefreshShells) => {
+                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(watch) = watch_interval {
@@ -2344,6 +2535,46 @@ fn run_goal_inner(
             GoalPhase::Planning => anyhow::bail!("Goal is still planning"),
         }
     }
+}
+
+pub fn run_agent(
+    config: &AppConfig,
+    cwd: &Path,
+    target: &str,
+    prompt: String,
+    role: String,
+    worktree: bool,
+) -> anyhow::Result<()> {
+    let (provider, model) = target
+        .split_once(':')
+        .map_or((target, None), |(p, m)| (p, Some(m.to_owned())));
+    let cfg = config
+        .providers
+        .iter()
+        .find(|p| p.enabled && p.id == provider)
+        .ok_or_else(|| anyhow::anyhow!("unknown or disabled provider: {provider}"))?
+        .clone();
+    let model = model
+        .or(cfg.default_model.clone())
+        .ok_or_else(|| anyhow::anyhow!("model is required"))?;
+    let mut supervisor = meh_orchestrator::supervisor::SubagentSupervisor::with_workspace(cwd)?;
+    supervisor.register(Adapter::new(cfg)?.into_provider());
+    let response = supervisor.run(&meh_orchestrator::SubagentRequest {
+        provider_id: provider.into(),
+        model_id: Some(model.clone()),
+        prompt,
+        role,
+        isolated_worktree: worktree,
+    })?;
+    record_subagent_usage(
+        &meh_config::global_meh_dir().join("history.db"),
+        uuid::Uuid::new_v4(),
+        provider,
+        &model,
+        response.usage,
+    )?;
+    println!("{}", response.text);
+    Ok(())
 }
 
 #[cfg(test)]
