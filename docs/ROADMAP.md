@@ -1,37 +1,22 @@
-# Meow Harness (`meh`) — Implementation Roadmap & Task Matrix
+# Implementation Roadmap & Status
 
-This roadmap organizes the implementation into parallelizable phases. Each ticket under [`docs/tasks/`](./tasks/) defines exact crate ownership, dependencies, and acceptance criteria so multiple coding agents can work concurrently without conflicts.
+All planned core phases (`T00`–`T12`) are implemented and verified under `cargo test --workspace`.
 
----
-
-## Phase Overview
-
-| Phase | Goal | Tickets | Parallelizable? |
+| Phase | Scope | Tickets | Status |
 | --- | --- | --- | --- |
-| **Phase 0 (Done)** | Repo structure, specs, `.meh/`, compiling Rust workspace skeleton | `T00` (Scaffolded) | — |
-| **Phase 1: Core Config, Storage & Secrets** | Config TOML, `.agents`/`.meh` skill loader, keyring/AES credential vault, SQLite schema & history store | `T01`, `T02` | Yes (`T01` & `T02` independent) |
-| **Phase 2: Provider Adapters & Usage/Reset Engine** | OpenAI-compat, Anthropic-compat, Claude CLI/SDK, Sign in with ChatGPT OAuth, Codex/Grok/CLI adapters, Usage polling, Reset Tickets, Startup diff & Live `ResetDetector` | `T03`, `T04`, `T05` | Yes (`T03`, `T04`, `T05` parallel once `T01`/`T02` ready) |
-| **Phase 3: Sakura TUI & Core Commands** | Claude Code-style TUI shell, Sakura Pink theme + `/theme` sliders, `/login`, `/providers`, `/usage`, `/history`, startup banner & live recovery toast | `T06`, `T07`, `T08` | Mostly parallel (`T07` & `T08` split by modal/view) |
-| **Phase 4: Harness Tools, `/goal`, Subagents & Cross-Session IPC** | File/Shell tool loop + permissions, `/goal` autonomous loop + failover, cross-provider subagents, `~/.meh/sessions/*.sock` IPC | `T09`, `T10` | Yes |
-| **Phase 5: ACP & MCP Ecosystem** | `rmcp` client/server (`meh mcp serve`) + `agent-client-protocol` client/server (`meh --acp`) | `T11`, `T12` | Yes |
+| **Phase 0** | Repo structure, specs, `.meh/`, workspace skeleton | `T00` | Done |
+| **Phase 1** | Config merge, `.agents`/`.meh` skill loader, `CredentialStore`, SQLite storage & history | [`T01`](./tasks/T01.md), [`T02`](./tasks/T02.md) | Done |
+| **Phase 2** | OpenAI/Anthropic/Grok/Gemini compat, Claude/Codex/Custom CLI, ChatGPT OAuth, `UsageService`, T3-style reset tickets (`cedar_ember` / `wham`), `ResetDetector` | [`T03`](./tasks/T03.md), [`T04`](./tasks/T04.md), [`T05`](./tasks/T05.md) | Done |
+| **Phase 3** | Sakura Blush TUI, `/theme` HSL sliders, `/login` (9 templates), `/providers`, `/usage`, `/history`, startup banner, live recovery toast, all built-in slash commands | [`T06`](./tasks/T06.md), [`T07`](./tasks/T07.md), [`T08`](./tasks/T08.md) | Done |
+| **Phase 4** | Tool loop, checkpoints (`/diff`, `/undo`), `/goal` failover/resume, cross-provider subagents, cross-session IPC | [`T09`](./tasks/T09.md), [`T10`](./tasks/T10.md) | Done |
+| **Phase 5** | MCP client/server (`rmcp`, stdio & Streamable HTTP) & ACP client/server (`agent-client-protocol`) | [`T11`](./tasks/T11.md), [`T12`](./tasks/T12.md) | Done |
+| **Release** | `install.sh` one-command installer/updater, CI & multi-target Release workflows | — | Done |
 
 ---
 
-## Dependency Graph
+## Remaining Follow-Ups (Post-v0.1.0)
 
-```text
-T01 (Config, Skills, CredentialStore) ──+──> T03 (OpenAI & Anthropic Compat Adapters)
-                                        ├──> T04 (Claude CLI/SDK, ChatGPT OAuth, Codex/Grok/CLI)
-T02 (SQLite Storage & Stats/ResetLog) ──+──> T05 (UsageTracker, Reset Tickets & ResetDetector)
-                                        │
-        ┌───────────────────────────────┴───────────────────────────────┐
-        v                               v                               v
-T06 (TUI Shell & /theme Sliders)   T07 (/providers, /login, Startup)  T08 (/usage & /history Views)
-        │                               │                               │
-        └───────────────────────────────┬───────────────────────────────┘
-                                        v
-                   T09 (Tool Engine, Permissions & /goal)  ||  T10 (Subagents & Cross-Session IPC)
-                                        │                               │
-                                        v                               v
-                   T11 (MCP Client & Server via rmcp)      ||  T12 (ACP Client & Server)
-```
+- Session conversation resume CLI flags (`meh --resume <SESSION_ID>`, `meh --continue`) and `meh mcp add` / `test`.
+- TUI encrypted-vault passphrase prompt fallback when no OS keyring is available.
+- Live verification of unofficial Claude (`cedar_ember`) and ChatGPT (`wham`) reset-ticket endpoints against real accounts, plus macOS Keychain support for Claude CLI usage.
+- Cross-platform testing on native Windows (named-pipe IPC) and macOS (long socket paths).

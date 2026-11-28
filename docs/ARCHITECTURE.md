@@ -1,10 +1,10 @@
-# Meow Harness (`meh`) — Technical Architecture
+# Technical Architecture
 
 ## 1. Crate Dependency Graph
 
 ```text
                        +------------+
-                       |  meh-cli   |  (clap, binary `meh`, -p, --acp, mcp)
+                       |  meh-cli   |  (clap, binary `meh`, TUI host, -p, --acp, mcp)
                        +-----+------+
                              |
               +--------------+--------------+
@@ -24,7 +24,7 @@
               +----------+---------+--------+
                          |
                   +------v------+
-                  | meh-config  | (TOML, skills loader, keyring, startup diff)
+                  | meh-config  | (TOML, skills loader, CredentialStore, startup diff)
                   +------+------+
                          |
                   +------v------+
@@ -32,81 +32,71 @@
                   +-------------+
 ```
 
-## 2. Recommended Rust Stack
+---
 
-| Layer | Crate(s) | Rationale |
+## 2. Runtime Stack
+
+| Layer | Crates | Role |
 | --- | --- | --- |
-| Async Runtime | `tokio` (`full`) | De-facto standard for concurrent streaming, HTTP, IPC sockets, timers, and subprocesses |
-| CLI Parsing | `clap` (`derive`) | Fast, ergonomic subcommands (`meh`, `meh -p`, `meh --acp`, `meh mcp serve`) |
-| TUI Engine | `ratatui` + `crossterm` | Lightweight, zero-overhead immediate-mode terminal UI with crisp custom widgets (slider bars, split panes, toast overlays) |
-| HTTP / SSE | `reqwest` (`rustls-tls`, `stream`) + `eventsource-stream` | Pure-Rust TLS (no OpenSSL build headaches), SSE streaming for OpenAI/Anthropic/Responses APIs |
-| Serialization | `serde`, `serde_json`, `toml` | Typed JSON/SSE payloads and human-editable `.meh/config.toml` |
-| Storage | `rusqlite` (`bundled`) | Single-file zero-daemon SQLite database (`~/.meh/history.db`) with bundled SQLite |
-| OAuth & Secrets | `oauth2` + `keyring` + AES-GCM local vault fallback | PKCE OAuth2 for "Sign in with ChatGPT"; OS keyring with encrypted fallback on headless Linux |
-| ACP | `agent-client-protocol` + `agent-client-protocol-rmcp` | Official Rust SDK for Agent Client Protocol (client, server, proxy) |
-| MCP | `rmcp` (`server`, `client`, `macros`, `transport-io`, `transport-streamable-http`) | Official Rust SDK for Model Context Protocol |
-| Logging | `tracing` + `tracing-subscriber` + file appender | Structured logs without polluting the TUI stdout/stderr |
-| Errors | `thiserror` (libs) + `anyhow` (CLI) | Clean typed errors inside crates, rich context at CLI boundaries |
+| CLI | `clap` (`derive`), `anyhow` | Argument parsing, subcommands, top-level error reporting |
+| TUI | `ratatui`, `crossterm`, `unicode-segmentation` | Sakura Blush terminal UI, modals, theme sliders, toasts |
+| Async & HTTP | `tokio`, `reqwest` (`rustls-tls`) | Pure-Rust TLS HTTP/SSE clients, OAuth PKCE, ACP/MCP transports |
+| Storage | `rusqlite` (`bundled`), `serde`, `serde_json`, `toml` | Single-file SQLite (`history.db`) + TOML/JSON config & snapshots |
+| Auth & Crypto | `keyring`, `argon2`, `aes-gcm`, `jsonwebtoken`, `sha2`, `zeroize` | OS keyring, encrypted local vault, OIDC JWT verification |
+| Protocols | `agent-client-protocol`, `rmcp` | Native ACP v1 & MCP (stdio / Streamable HTTP) |
 
 ---
 
-## 3. Data & Persistence Layout (`~/.meh/` & `<project>/.meh/`)
+## 3. Filesystem Layout
 
-### Global Directory (`~/.meh/`)
+### Global (`~/.meh/`)
 ```text
 ~/.meh/
-├── config.toml                  # User config, theme HSL settings, provider metadata (no secrets)
-├── credentials.enc              # Fallback encrypted credential store (if OS keyring unavailable)
-├── history.db                   # SQLite: sessions, messages, token_usage, reset_events, goals
-├── runtime/
-│   └── last_session_providers.json  # Snapshot of provider statuses at last exit (for recovery diff)
-├── sessions/
-│   ├── <session-id>.json        # Live session metadata (pid, cwd, active provider, goal, started_at)
-│   └── <session-id>.sock        # Unix domain socket for cross-session IPC
-├── skills/                      # User global Meow skills (*/SKILL.md)
-├── commands/                    # User custom slash commands (*.md)
-├── MEOW.md                      # User global instructions
-└── logs/
-    └── meh.YYYY-MM-DD.log
+├── config.toml                       # Settings, theme HSL, provider metadata (no secrets)
+├── credentials.enc                   # Encrypted vault fallback (0600, Argon2id + AES-256-GCM)
+├── history.db                        # SQLite: sessions, tokens, reset_events, goals, statuses
+├── mcp.json                          # Global MCP server definitions
+├── runtime/last_session_providers.json  # Provider snapshot for startup recovery diff
+├── sessions/<id>.{json,sock}         # Cross-session IPC beacons & Unix sockets
+├── MEOW.md                           # Global instructions
+├── skills/<name>/SKILL.md            # Global skills
+└── commands/<name>.md                # Global custom commands
 ```
 
-### Project Directory (`<repo>/.meh/`)
+### Project (`<repo>/.meh/`)
 ```text
 <repo>/.meh/
-├── MEOW.md                      # Project instructions
-├── config.toml                  # Optional project overrides (non-secret)
-├── mcp.json                     # Project MCP servers
-├── skills/                      # Project skills (*/SKILL.md)
-├── commands/                    # Project custom slash commands (*.md)
-└── goals/                       # Saved/active /goal state files
+├── MEOW.md                           # Project instructions
+├── config.toml                       # Optional non-secret overrides
+├── mcp.json                          # Project MCP servers (also reads <repo>/.mcp.json)
+├── skills/<name>/SKILL.md            # Project skills (overrides global on collision)
+├── commands/<name>.md                # Project custom commands
+├── goals/<id>.json                   # Saved /goal state & lockfiles
+└── worktrees/<agent-id>/             # Isolated git worktrees created by subagents
 ```
 
-### Instruction & Skill Discovery Precedence
-Loaded and merged at session startup (project overrides global on name collision):
-1. `~/.agents/skills/*/SKILL.md` (Global shared `.agents` skills)
-2. `~/.claude/skills/*/SKILL.md` (Optional compat)
+### Instruction & Skill Precedence (lowest → highest)
+1. `~/.agents/skills/*/SKILL.md`
+2. `~/.claude/skills/*/SKILL.md`
 3. `~/.meh/MEOW.md` & `~/.meh/skills/*/SKILL.md`
-4. `<repo>/AGENTS.md` & `<repo>/CLAUDE.md` (if present & enabled)
+4. `<repo>/AGENTS.md` & `<repo>/CLAUDE.md`
 5. `<repo>/.meh/MEOW.md` & `<repo>/.meh/skills/*/SKILL.md`
 
 ---
 
-## 4. SQLite Schema (`meh-storage`)
+## 4. SQLite Schema (`crates/meh-storage`)
 
-Core tables to implement in `crates/meh-storage/src/migrations/`:
-
-1. **`sessions`**: `id TEXT PRIMARY KEY`, `started_at INTEGER`, `ended_at INTEGER`, `cwd TEXT`, `default_provider TEXT`, `default_model TEXT`, `title TEXT`
-2. **`token_usage_events`**: `id TEXT PRIMARY KEY`, `session_id TEXT`, `provider_id TEXT`, `model_id TEXT`, `input_tokens INTEGER`, `output_tokens INTEGER`, `cache_read_tokens INTEGER`, `cache_write_tokens INTEGER`, `reasoning_tokens INTEGER`, `estimated_cost_usd REAL`, `covered_by_plan INTEGER`, `recorded_at INTEGER`
-3. **`reset_events`**: `id TEXT PRIMARY KEY`, `provider_id TEXT`, `kind TEXT` (`manual_ticket` | `scheduled_5h` | `scheduled_1w` | `scheduled_1m` | `special_detected`), `window_type TEXT`, `previous_status TEXT`, `new_status TEXT`, `note TEXT`, `occurred_at INTEGER`
-4. **`goals`**: `id TEXT PRIMARY KEY`, `session_id TEXT`, `title TEXT`, `spec_json TEXT`, `status TEXT`, `updated_at INTEGER`
-5. **`provider_status_snapshots`**: `provider_id TEXT PRIMARY KEY`, `status_json TEXT`, `captured_at INTEGER`
+- **`sessions`**: `id`, `started_at`, `ended_at`, `cwd`, `default_provider`, `default_model`, `title`
+- **`token_usage_events`**: `id`, `session_id`, `provider_id`, `model_id`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `estimated_cost_usd`, `covered_by_plan`, `recorded_at`
+- **`reset_events`**: `id`, `provider_id`, `kind` (`manual_ticket` | `scheduled_5h` | `scheduled_1w` | `scheduled_1m` | `special_detected`), `window_type`, `note`, `occurred_at`
+- **`goals`**: `id`, `spec_json`, `status`, `updated_at`
+- **`provider_status_snapshots`**: `provider_id`, `status_json`, `captured_at`
 
 ---
 
-## 5. Security & Credential Handling
+## 5. Security Invariants
 
-- **Never store API keys, OAuth refresh tokens, or session tokens in `config.toml` or SQLite.**
-- `CredentialStore` interface (`meh-config::credentials`):
-  - Primary: OS Keyring (`service = "meow-harness"`, `account = "<provider_id>"`).
-  - Fallback (headless Linux / D-Bus absent): Argon2id + AES-256-GCM encrypted file at `~/.meh/credentials.enc` with `0600` permissions.
-- Redact `sk-...`, `Bearer ...`, `x-api-key`, and OAuth tokens in all `tracing` layers and error displays.
+- Secrets (API keys, OAuth tokens, MCP auth headers) never touch `config.toml`, SQLite, `Debug` output, or CLI listings.
+- `CredentialStore` defaults to the OS keyring (`service = "meow-harness"`) and provides `EncryptedFileCredentialStore` (`Argon2id` + `AES-256-GCM`, `0600`).
+- External MCP tools are treated as potentially mutating regardless of server-reported read-only hints.
+- Built-in file tools enforce workspace root boundaries (including symlink checks); shell commands and external agents are not OS-sandboxed.
