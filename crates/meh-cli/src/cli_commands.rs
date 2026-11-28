@@ -5,6 +5,32 @@ use super::{store, Adapter, ConversationRunner};
 use meh_config::AppConfig;
 use meh_storage::HistoryStore;
 
+pub fn validate_config(cwd: &std::path::Path) -> anyhow::Result<()> {
+    let config = AppConfig::load_merged(Some(cwd))?;
+    let issues = config.validate();
+    let mut error_count = 0usize;
+    for issue in &issues {
+        let prefix = if issue.is_error() {
+            error_count += 1;
+            "ERROR"
+        } else {
+            "WARN"
+        };
+        println!("[{prefix}] {}", issue.message);
+    }
+    if error_count > 0 {
+        anyhow::bail!("Configuration has {error_count} validation error(s)");
+    }
+    println!(
+        "Configuration is valid ({} providers, permissions: {}, watch: {}s, auto-reload: {}).",
+        config.providers.len(),
+        config.effective_permissions().display_badge(),
+        config.general.config_watch_interval_secs,
+        config.general.auto_reload_config
+    );
+    Ok(())
+}
+
 pub fn print_completion(
     config: &AppConfig,
     provider: Option<&str>,

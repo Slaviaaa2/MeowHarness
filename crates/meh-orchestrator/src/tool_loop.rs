@@ -88,11 +88,43 @@ pub fn run_with_external_streamed_and_secrets(
     request: &mut ConversationRequest,
     engine: &mut ToolEngine,
     max_turns: usize,
-    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
     external: Option<&dyn ExternalTools>,
     on_text: &mut dyn FnMut(&str),
     on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
 ) -> Result<ToolLoopResult> {
+    run_with_external_streamed_and_secrets_controlled(
+        adapter,
+        request,
+        engine,
+        max_turns,
+        approve,
+        external,
+        on_text,
+        on_secret,
+        None,
+        &mut |_| {},
+        &mut |_, _| {},
+    )
+}
+
+/// Full-featured tool loop with cooperative cancellation, live status updates, and tool-call callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_external_streamed_and_secrets_controlled(
+    adapter: &dyn ProviderAdapter,
+    request: &mut ConversationRequest,
+    engine: &mut ToolEngine,
+    max_turns: usize,
+    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    external: Option<&dyn ExternalTools>,
+    on_text: &mut dyn FnMut(&str),
+    on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_status: &mut dyn FnMut(&str),
+    on_tool: &mut dyn FnMut(&str, &str),
+) -> Result<ToolLoopResult> {
+    let is_cancelled =
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let mut definitions = definitions();
     if let Some(client) = external {
         let mut names: std::collections::HashSet<_> =
@@ -106,8 +138,27 @@ pub fn run_with_external_streamed_and_secrets(
     }
     let mut usage = TokenUsage::default();
     for _ in 0..max_turns {
-        let response =
-            adapter.complete_conversation_streamed(request.clone(), &definitions, on_text)?;
+        if is_cancelled() {
+            return Err(MehError::Interrupted);
+        }
+        on_status("Thinking…");
+        let mut streamed_any = false;
+        let response = adapter.complete_conversation_streamed(
+            request.clone(),
+            &definitions,
+            &mut |delta| {
+                if !is_cancelled() {
+                    if !streamed_any {
+                        streamed_any = true;
+                        on_status("Responding…");
+                    }
+                    on_text(delta);
+                }
+            },
+        )?;
+        if is_cancelled() {
+            return Err(MehError::Interrupted);
+        }
         usage.add_assign(&response.usage);
         if response.provider_items.is_empty() {
             request.messages.push(ConversationMessage::Assistant {
@@ -127,6 +178,11 @@ pub fn run_with_external_streamed_and_secrets(
             });
         }
         for call in response.tool_calls {
+            if is_cancelled() {
+                return Err(MehError::Interrupted);
+            }
+            on_status(&format!("Running tool: {}", call.name));
+            on_tool(&call.name, &call.arguments);
             let result = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .map_err(|e| format!("invalid tool arguments: {e}"))
                 .and_then(|args| {
@@ -134,6 +190,9 @@ pub fn run_with_external_streamed_and_secrets(
                         handle_request_secret(&args, engine, on_secret)
                     } else if let Some(decision) = engine.decision_for(&call.name) {
                         let approved = decision == PermissionDecision::Ask && approve(&call, &args);
+                        if is_cancelled() {
+                            return Err("interrupted by user".into());
+                        }
                         engine
                             .execute(&call.name, &args, approved)
                             .map_err(|e| e.to_string())
@@ -155,6 +214,9 @@ pub fn run_with_external_streamed_and_secrets(
                             }
                             PermissionDecision::Deny => false,
                         };
+                        if is_cancelled() {
+                            return Err("interrupted by user".into());
+                        }
                         if allowed {
                             client.call(&call.name, args)
                         } else {
@@ -471,6 +533,52 @@ mod tests {
         assert!(serialized.contains("MEH_SECRET_FILE_SUDO_PASSWORD"));
         assert!(serialized.contains("[REDACTED]"));
         assert!(serialized.contains("UNSET"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellation_flag_interrupts_tool_loop() {
+        let root = std::env::temp_dir().join(format!("meh-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut engine = ToolEngine::new(&root, PermissionMode::FullAccess).unwrap();
+        let config = ProviderConfig {
+            id: "mock".into(),
+            display_name: "mock".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: AuthMethod::None,
+            reset_ticket_supported: false,
+        };
+        let mut request = ConversationRequest {
+            model: "model".into(),
+            system_prompt: None,
+            messages: vec![ConversationMessage::User {
+                text: "write".into(),
+            }],
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = match run_with_external_streamed_and_secrets_controlled(
+            &Mock(config),
+            &mut request,
+            &mut engine,
+            2,
+            |_, _| true,
+            None,
+            &mut |_| {},
+            &mut |_| SecretGrant::Declined,
+            Some(&cancel),
+            &mut |_| {},
+            &mut |_, _| {},
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected Interrupted error"),
+        };
+        assert!(matches!(err, MehError::Interrupted), "got {err:?}");
+        assert!(!root.join("a").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

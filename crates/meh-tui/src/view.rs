@@ -22,18 +22,32 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-fn shell_layout(area: Rect) -> [Rect; 4] {
+fn composer_height(state: &AppState) -> u16 {
+    let lines = state.input.split('\n').count().clamp(1, 6);
+    lines as u16 + 2
+}
+
+fn activity_height(state: &AppState) -> u16 {
+    if state.agent_busy || !state.queued_prompts.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+fn shell_layout(area: Rect, composer_h: u16, activity_h: u16) -> [Rect; 5] {
     Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(activity_h),
+        Constraint::Length(composer_h),
         Constraint::Length(2),
     ])
     .areas(area)
 }
 
-pub(crate) fn timeline_area(area: Rect) -> Rect {
-    Block::bordered().inner(shell_layout(area)[1])
+pub(crate) fn timeline_area(area: Rect, state: &AppState) -> Rect {
+    Block::bordered().inner(shell_layout(area, composer_height(state), activity_height(state))[1])
 }
 
 /// Compute a vertical scroll offset that always keeps `selected` comfortably visible inside a
@@ -67,7 +81,8 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
         area,
     );
 
-    let [header, timeline, composer, footer] = shell_layout(area);
+    let [header, timeline, activity, composer, footer] =
+        shell_layout(area, composer_height(state), activity_height(state));
     let provider_model = match state.config.active_model_ref() {
         Some(active) => format!(
             "{}:{}",
@@ -137,6 +152,10 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
     let offset = state.scroll_offset.min(view.max_offset(inner.height));
     view.draw(frame, inner, offset);
 
+    if activity.height > 0 {
+        draw_activity_bar(frame, state, activity, &palette);
+    }
+
     draw_composer(frame, state, composer, &palette);
 
     let config = &state.config.theme;
@@ -145,6 +164,7 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
     } else {
         format!("↑ {offset} rows")
     };
+    let newline_label = format_chord_label(&state.config.keybindings.newline);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -161,7 +181,7 @@ pub fn draw_ui(frame: &mut Frame, state: &AppState) {
                 Span::raw(format!("  │  {provider_model}")),
             ]),
             Line::raw(format!(
-                " {position}  │  PgUp/PgDn scroll  ·  Tab/Enter complete  ·  /model  ·  /permissions  ·  /help"
+                " {position}  │  PgUp/PgDn scroll  ·  {newline_label} newline  ·  Tab/Enter complete  ·  /model  ·  /permissions  ·  /help"
             )),
         ])
         .style(Style::default().fg(palette.text_muted)),
@@ -277,55 +297,198 @@ fn popup_panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a>
         .border_style(Style::default().fg(palette.border_focused))
 }
 
+fn format_chord_label(spec: &str) -> &'static str {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "alt+enter" => "Alt+Enter",
+        "shift+enter" => "Shift+Enter",
+        "ctrl+enter" => "Ctrl+Enter",
+        "ctrl+j" => "Ctrl+J",
+        "ctrl+s" => "Ctrl+S",
+        "alt+s" => "Alt+S",
+        _ => "Alt+Enter",
+    }
+}
+
+fn draw_activity_bar(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPalette) {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const CAT_MOODS: [&str; 4] = [
+        "(=^･ω･^=) Thinking…",
+        "(=^･ｪ･^=) Purring over context…",
+        "(=^‥^=) Chasing tokens…",
+        "(=^･ω･^=) Sharpening claws…",
+    ];
+    let elapsed = state
+        .agent_started_at
+        .map(|t| t.elapsed())
+        .unwrap_or_default();
+    let frame_idx = ((elapsed.as_millis() / 100) as usize) % SPINNER.len();
+    let mood_idx = ((elapsed.as_secs() / 3) as usize) % CAT_MOODS.len();
+    let steer_label = format_chord_label(&state.config.keybindings.steer_send);
+
+    let mut spans = Vec::new();
+    if state.agent_busy {
+        let status_label =
+            if state.agent_status.is_empty() || state.agent_status.starts_with("Thinking") {
+                CAT_MOODS[mood_idx].to_string()
+            } else {
+                format!("(=^･ω･^=) {}", terminal_text(&state.agent_status))
+            };
+        spans.push(Span::styled(
+            format!(" {} ", SPINNER[frame_idx]),
+            Style::default()
+                .fg(palette.accent_glow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            status_label,
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!("  {:.1}s", elapsed.as_secs_f32()),
+            Style::default().fg(palette.text_muted),
+        ));
+        if !state.queued_prompts.is_empty() {
+            spans.push(Span::styled(
+                format!("  │  Queued: {}", state.queued_prompts.len()),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            format!("  │  Esc interrupt · Enter queue · {steer_label} steer"),
+            Style::default().fg(palette.text_muted),
+        ));
+    } else if let Some(next) = state.queued_prompts.front() {
+        let preview: String = next.lines().next().unwrap_or("").chars().take(48).collect();
+        spans.push(Span::styled(
+            format!(
+                " Queued ({}): {}",
+                state.queued_prompts.len(),
+                terminal_text(&preview)
+            ),
+            Style::default().fg(palette.accent_soft),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_composer(frame: &mut Frame, state: &AppState, area: Rect, palette: &UiPalette) {
-    let block = panel(" Composer ", palette).border_style(Style::default().fg(palette.accent));
+    let title = if state.agent_busy {
+        format!(
+            " Composer (working · Enter queue · {} steer) ",
+            format_chord_label(&state.config.keybindings.steer_send)
+        )
+    } else {
+        " Composer ".to_string()
+    };
+    let block = panel(title, palette).border_style(Style::default().fg(palette.accent));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 3 || inner.height == 0 {
         return;
     }
 
-    let cursor = state.cursor();
-    let mut start = cursor;
-    let mut cells = 0;
-    for (index, symbol) in state.input[..cursor].grapheme_indices(true).rev() {
-        let width = Line::raw(symbol).width();
-        if cells + width >= usize::from(inner.width - 2) {
-            break;
+    if state.input.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "> ",
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if state.agent_busy {
+                        "Queue a follow-up, steer with shortcut, or run a /command"
+                    } else {
+                        "Type a message, /command, or @file"
+                    },
+                    Style::default().fg(palette.text_muted),
+                ),
+            ])),
+            inner,
+        );
+        if state.modal == ActiveModal::None
+            && state.pending_approval.is_none()
+            && state.pending_secret.is_none()
+        {
+            frame.set_cursor_position((inner.x + 2, inner.y));
         }
-        cells += width;
-        start = index;
+        return;
     }
 
-    let content = if state.input.is_empty() {
-        Span::styled(
-            "Type a message, /command, or @file",
-            Style::default().fg(palette.text_muted),
-        )
-    } else {
-        Span::styled(
-            &state.input[start..],
-            Style::default().fg(palette.text_primary),
-        )
-    };
-    let marker = if start == 0 { "> " } else { "‹ " };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
+    let cursor = state.cursor();
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for (idx, ch) in state.input.char_indices() {
+        if ch == '\n' {
+            line_spans.push((line_start, idx));
+            line_start = idx + 1;
+        }
+    }
+    line_spans.push((line_start, state.input.len()));
+
+    let cursor_line = line_spans
+        .iter()
+        .position(|&(s, e)| cursor >= s && cursor <= e)
+        .unwrap_or(line_spans.len().saturating_sub(1));
+    let visible_rows = usize::from(inner.height);
+    let scroll_row = usize::from(scroll_window(cursor_line, line_spans.len(), visible_rows));
+
+    let mut rendered = Vec::new();
+    let mut cursor_cells = 0usize;
+    for (row_idx, &(s, e)) in line_spans
+        .iter()
+        .enumerate()
+        .skip(scroll_row)
+        .take(visible_rows)
+    {
+        let slice = &state.input[s..e];
+        let (view_slice, marker) = if row_idx == cursor_line {
+            let rel_cursor = cursor - s;
+            let mut hstart = rel_cursor;
+            let mut cells = 0usize;
+            for (index, symbol) in slice[..rel_cursor].grapheme_indices(true).rev() {
+                let width = Line::raw(symbol).width();
+                if cells + width >= usize::from(inner.width - 2) {
+                    break;
+                }
+                cells += width;
+                hstart = index;
+            }
+            cursor_cells = cells;
+            let marker = if hstart > 0 {
+                "‹ "
+            } else if row_idx == 0 {
+                "> "
+            } else {
+                "· "
+            };
+            (&slice[hstart..], marker)
+        } else {
+            (slice, if row_idx == 0 { "> " } else { "· " })
+        };
+        rendered.push(Line::from(vec![
             Span::styled(
                 marker,
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            content,
-        ])),
-        inner,
-    );
+            Span::styled(view_slice, Style::default().fg(palette.text_primary)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(rendered), inner);
     if state.modal == ActiveModal::None
         && state.pending_approval.is_none()
         && state.pending_secret.is_none()
     {
-        frame.set_cursor_position((inner.x + 2 + cells as u16, inner.y));
+        let cy = inner.y + cursor_line.saturating_sub(scroll_row) as u16;
+        frame.set_cursor_position((inner.x + 2 + cursor_cells as u16, cy));
     }
 }
 
@@ -884,10 +1047,7 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
                 format!(" {adv_label} "),
                 Style::default().fg(palette.text_muted),
             ),
-            Span::styled(
-                "   (Tab to switch)",
-                Style::default().fg(palette.text_muted),
-            ),
+            Span::styled("   (←/→ or Tab)", Style::default().fg(palette.text_muted)),
         ])
     } else {
         Line::from(vec![
@@ -900,10 +1060,7 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
                     .bg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "   (Tab to switch)",
-                Style::default().fg(palette.text_muted),
-            ),
+            Span::styled("   (←/→ or Tab)", Style::default().fg(palette.text_muted)),
         ])
     };
     frame.render_widget(Paragraph::new(tab_line), tabs_area);
@@ -947,10 +1104,10 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
         );
         let hint = if overrides > 0 {
             format!(
-                "↑/↓ or 1-3 select · Tab Advanced ({overrides} custom tool rules active) · Enter apply & save · Esc cancel"
+                "↑/↓ or 1-3 select · ←/→ or Tab Advanced ({overrides} custom rules) · Enter apply & close · Esc cancel"
             )
         } else {
-            "↑/↓ or 1-3 select · Tab Advanced per-tool rules · Enter apply & save · Esc cancel"
+            "↑/↓ or 1-3 select · ←/→ or Tab Advanced per-tool rules · Enter apply & close · Esc cancel"
                 .into()
         };
         frame.render_widget(
@@ -972,18 +1129,66 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    "  — overrides below layer on top of the base mode",
+                    if d.permissions_editing_tool.is_some() {
+                        "  — editing selected tool rule"
+                    } else {
+                        "  — select a tool and press Enter to edit"
+                    },
                     Style::default().fg(palette.text_muted),
                 ),
             ])),
             banner_area,
         );
 
+        let all_overrides = [
+            ToolPermissionOverride::Inherit,
+            ToolPermissionOverride::Allow,
+            ToolPermissionOverride::Ask,
+            ToolPermissionOverride::Deny,
+        ];
         let mut lines = Vec::new();
         for (idx, tool) in MANAGED_TOOLS.iter().enumerate() {
             let selected = idx == d.permissions_tool_cursor;
-            let ovr = draft.override_for_key(tool.key);
             let base = PermissionPolicy::base_decision_for_key(draft.mode, tool.key);
+            if selected {
+                if let Some(editing) = d.permissions_editing_tool {
+                    let effective = editing.resolve(base);
+                    let decision_color = match effective {
+                        PermissionDecision::Allow => palette.success,
+                        PermissionDecision::Ask => palette.warning,
+                        PermissionDecision::Deny => palette.error,
+                    };
+                    let mut spans = vec![Span::styled(
+                        format!("✎ {:<20} ", tool.display_name),
+                        Style::default()
+                            .fg(palette.accent_glow)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    for choice in all_overrides {
+                        let chosen = choice == editing;
+                        let style = if chosen {
+                            Style::default()
+                                .fg(palette.surface)
+                                .bg(palette.accent)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(palette.text_muted)
+                        };
+                        spans.push(Span::styled(format!(" {} ", choice.label()), style));
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(Span::styled(
+                        format!("→ {}", effective.label()),
+                        Style::default()
+                            .fg(decision_color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    lines.push(Line::from(spans));
+                    continue;
+                }
+            }
+
+            let ovr = draft.override_for_key(tool.key);
             let effective = ovr.resolve(base);
             let decision_color = match effective {
                 PermissionDecision::Allow => palette.success,
@@ -1035,13 +1240,15 @@ fn draw_permissions_modal(frame: &mut Frame, state: &AppState, palette: &UiPalet
             .get(d.permissions_tool_cursor)
             .map(|t| t.description)
             .unwrap_or("");
+        let hint = if d.permissions_editing_tool.is_some() {
+            "←/→ or ↑/↓ pick (Inherit / Allow / Ask / Deny) · Enter save rule · Esc discard edit"
+        } else {
+            "←/→ or Tab switch tab · ↑/↓ select tool · Enter edit rule · r reset all · Esc close"
+        };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(selected_desc, Style::default().fg(palette.accent_soft)),
-                Line::styled(
-                    "↑/↓ tool · ←/→ or Space cycle (Inherit/Allow/Ask/Deny) · r reset · Tab Standard · Enter save · Esc cancel",
-                    Style::default().fg(palette.text_muted),
-                ),
+                Line::styled(hint, Style::default().fg(palette.text_muted)),
             ]),
             footer_area,
         );
@@ -1120,8 +1327,12 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let [intro_area, list_area] =
-        Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+    let [intro_area, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
     frame.render_widget(
         Paragraph::new(Line::styled(
             "Secrets are injected into shell commands only; values are never revealed to agents or logs.",
@@ -1171,6 +1382,25 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
         usize::from(list_area.height),
     );
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list_area);
+    let footer_line = if d.confirm_delete_secret {
+        let name = d
+            .secrets
+            .get(d.selected_secret)
+            .map(|s| terminal_text(&s.name))
+            .unwrap_or_default();
+        Line::styled(
+            format!("Delete secret '{name}'? Enter confirms · Esc cancels"),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Line::styled(
+            "↑/↓ select · a add · d delete · r refresh · Esc close",
+            Style::default().fg(palette.text_muted),
+        )
+    };
+    frame.render_widget(Paragraph::new(footer_line), footer_area);
 }
 
 fn draw_help_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
@@ -1350,7 +1580,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
     match state.modal {
         ActiveModal::Providers => {
             let block = popup_panel(
-                " Providers · ↑/↓ provider · ←/→ or PgUp/PgDn model · Enter select · Esc ",
+                " Providers · ←/→ or Tab pane · ↑/↓ navigate · Enter select · Esc back ",
                 palette,
             );
             let inner = block.inner(area);
@@ -1363,7 +1593,13 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                     .areas(inner)
             };
 
-            let left_block = panel(" Providers ", palette);
+            let left_block = panel(" Providers ", palette).border_style(Style::default().fg(
+                if !d.providers_focus_models {
+                    palette.border_focused
+                } else {
+                    palette.border
+                },
+            ));
             let left_inner = left_block.inner(left);
             let lines: Vec<Line> = state
                 .config
@@ -1402,7 +1638,13 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 left,
             );
 
-            let right_block = panel(" Details & Models ", palette);
+            let right_block = panel(" Details & Models ", palette).border_style(
+                Style::default().fg(if d.providers_focus_models {
+                    palette.border_focused
+                } else {
+                    palette.border
+                }),
+            );
             let right_inner = right_block.inner(right);
             frame.render_widget(right_block, right);
 
@@ -1420,13 +1662,18 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                     )),
                     Line::styled(
                         format!(
-                            "Models (←/→ · {}/{}):",
+                            "Models ({}/{} · {}):",
                             if models.is_empty() {
                                 0
                             } else {
                                 d.selected_model.min(models.len() - 1) + 1
                             },
-                            models.len()
+                            models.len(),
+                            if d.providers_focus_models {
+                                "↑/↓ choose · Enter confirm · Esc back"
+                            } else {
+                                "→ or Enter to choose model"
+                            }
                         ),
                         Style::default().fg(palette.accent_soft),
                     ),
@@ -1450,14 +1697,20 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                         Line::styled(
                             format!(
                                 "{} {}{price}{ctx}",
-                                if i == selected_model { "›" } else { " " },
+                                if i == selected_model && d.providers_focus_models {
+                                    "›"
+                                } else {
+                                    " "
+                                },
                                 terminal_text(&model_ref)
                             ),
-                            if i == selected_model {
+                            if i == selected_model && d.providers_focus_models {
                                 Style::default()
                                     .fg(palette.surface)
                                     .bg(palette.accent)
                                     .add_modifier(Modifier::BOLD)
+                            } else if i == selected_model {
+                                Style::default().fg(palette.accent_glow)
                             } else {
                                 Style::default().fg(palette.text_primary)
                             },

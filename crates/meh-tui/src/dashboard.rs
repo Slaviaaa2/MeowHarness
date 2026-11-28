@@ -81,6 +81,12 @@ pub enum DashboardAction {
     DeleteSecret {
         name: String,
     },
+    /// Reload and/or validate `config.toml` (global + project) without losing the session.
+    ReloadConfig {
+        validate_only: bool,
+    },
+    /// Interrupt the currently running model/tool turn immediately.
+    Interrupt,
     ShowSkills {
         reload: bool,
     },
@@ -187,6 +193,8 @@ pub struct DashboardState {
     pub actions: VecDeque<DashboardAction>,
     pub selected_provider: usize,
     pub selected_model: usize,
+    /// In `/providers`, `false` focuses the provider list and `true` focuses its model list.
+    pub providers_focus_models: bool,
     pub selected_session: usize,
     pub history_scroll: u16,
     pub usage_tab: usize,
@@ -210,6 +218,8 @@ pub struct DashboardState {
     pub permissions_draft: PermissionPolicy,
     pub permissions_mode_cursor: usize,
     pub permissions_tool_cursor: usize,
+    /// When `Some(val)`, the user is actively editing the selected tool's override rule.
+    pub permissions_editing_tool: Option<meh_core::ToolPermissionOverride>,
     pub permissions_error: Option<String>,
     /// `/help` interactive command launcher cursor.
     pub help_selected: usize,
@@ -219,6 +229,7 @@ pub struct DashboardState {
     pub secret_form: Option<SecretSubmission>,
     pub secret_field: usize,
     pub secret_error: Option<String>,
+    pub confirm_delete_secret: bool,
 }
 
 impl DashboardState {
@@ -426,6 +437,7 @@ pub fn init_permissions_modal(app: &mut AppState) {
         .position(|&m| m == policy.mode)
         .unwrap_or(0);
     app.dashboard.permissions_tool_cursor = 0;
+    app.dashboard.permissions_editing_tool = None;
     app.dashboard.permissions_draft = policy;
     app.dashboard.permissions_error = None;
 }
@@ -439,6 +451,14 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
             return;
         }
         let d = &mut app.dashboard;
+        if app.modal == ActiveModal::Permissions && d.permissions_editing_tool.is_some() {
+            d.permissions_editing_tool = None;
+            return;
+        }
+        if app.modal == ActiveModal::Providers && d.providers_focus_models {
+            d.providers_focus_models = false;
+            return;
+        }
         if app.modal == ActiveModal::Sessions && d.session_message.is_some() {
             d.session_message = None;
             return;
@@ -448,6 +468,8 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
         }
         if d.confirm_ticket {
             d.confirm_ticket = false;
+        } else if app.modal == ActiveModal::Secrets && d.confirm_delete_secret {
+            d.confirm_delete_secret = false;
         } else if app.modal == ActiveModal::Secrets && d.secret_form.is_some() {
             d.secret_form = None;
             d.secret_error = None;
@@ -465,75 +487,7 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
         ActiveModal::Permissions => handle_permissions_key(app, key),
         ActiveModal::Secrets => handle_secrets_key(app, key),
         ActiveModal::Help => handle_help_key(app, key),
-        ActiveModal::Providers => {
-            let d = &mut app.dashboard;
-            let count = app.config.providers.len();
-            match key {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    d.selected_provider = d.selected_provider.saturating_sub(1);
-                    d.selected_model = 0;
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    d.selected_provider = (d.selected_provider + 1).min(count.saturating_sub(1));
-                    d.selected_model = 0;
-                }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    d.selected_model = d.selected_model.saturating_sub(1)
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    if let Some(p) = app.config.providers.get(d.selected_provider) {
-                        let n =
-                            catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice))
-                                .len();
-                        d.selected_model = (d.selected_model + 1).min(n.saturating_sub(1));
-                    }
-                }
-                KeyCode::PageUp => {
-                    d.selected_model = d.selected_model.saturating_sub(6);
-                }
-                KeyCode::PageDown => {
-                    if let Some(p) = app.config.providers.get(d.selected_provider) {
-                        let n =
-                            catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice))
-                                .len();
-                        d.selected_model = (d.selected_model + 6).min(n.saturating_sub(1));
-                    }
-                }
-                KeyCode::Enter => {
-                    let selected_pair = app
-                        .config
-                        .providers
-                        .get(d.selected_provider)
-                        .filter(|p| p.enabled)
-                        .map(|p| {
-                            let models = catalog_models_for_provider(
-                                p,
-                                d.models.get(&p.id).map(Vec::as_slice),
-                            );
-                            let model = models
-                                .get(d.selected_model)
-                                .map(|m| m.id.clone())
-                                .or_else(|| p.default_model.clone());
-                            (p.id.clone(), model)
-                        });
-                    if let Some((provider_id, model_id)) = selected_pair {
-                        app.config.general.default_provider = Some(provider_id.clone());
-                        if let Some(model_id) = model_id {
-                            app.config.set_active_model(&provider_id, &model_id);
-                            let _ = app.config.save_to_path(&app.config_path);
-                            app.dashboard
-                                .actions
-                                .push_back(DashboardAction::SelectModel {
-                                    provider_id,
-                                    model_id,
-                                });
-                        }
-                        app.modal = ActiveModal::None;
-                    }
-                }
-                _ => {}
-            }
-        }
+        ActiveModal::Providers => handle_providers_key(app, key),
         ActiveModal::Usage => {
             let d = &mut app.dashboard;
             if d.confirm_ticket {
@@ -551,9 +505,13 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 return;
             }
             match key {
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab => d.usage_tab = 1 - d.usage_tab,
+                KeyCode::Left | KeyCode::Char('h') => d.usage_tab = 0,
+                KeyCode::Right | KeyCode::Char('l') => d.usage_tab = 1,
+                KeyCode::Tab => d.usage_tab = 1 - d.usage_tab,
                 KeyCode::Char('R') => d.actions.push_back(DashboardAction::RefreshUsage),
-                KeyCode::Char('r') if d.usage_tab == 0 && !eligible_tickets(d).is_empty() => {
+                KeyCode::Char('r') | KeyCode::Enter
+                    if d.usage_tab == 0 && !eligible_tickets(d).is_empty() =>
+                {
                     d.confirm_ticket = true
                 }
                 KeyCode::Up | KeyCode::Char('k') if d.usage_tab == 0 => {
@@ -823,35 +781,176 @@ fn handle_models_key(app: &mut AppState, key: KeyCode) {
     }
 }
 
-fn handle_permissions_key(app: &mut AppState, key: KeyCode) {
+fn apply_permissions_policy(app: &mut AppState, policy: PermissionPolicy, close_modal: bool) {
+    let badge = policy.display_badge();
+    let mut updated = app.config.clone();
+    updated.set_permissions(policy.clone());
+    let save_note = match updated.save_to_path(&app.config_path) {
+        Ok(()) => None,
+        Err(error) => Some(format!("(applied live; could not save config: {error})")),
+    };
+    app.config.set_permissions(policy.clone());
+    app.dashboard
+        .actions
+        .push_back(DashboardAction::SetPermissionPolicy(policy));
+    let message = match save_note {
+        Some(note) => format!("Permissions set to {badge} {note}"),
+        None => format!("Permissions set to {badge}."),
+    };
+    app.timeline.push(crate::TimelineEntry::System(message));
+    app.dashboard.permissions_error = None;
+    if close_modal {
+        app.modal = ActiveModal::None;
+    }
+}
+
+fn handle_providers_key(app: &mut AppState, key: KeyCode) {
     let d = &mut app.dashboard;
+    let provider_count = app.config.providers.len();
+    let model_count = app
+        .config
+        .providers
+        .get(d.selected_provider)
+        .map(|p| catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice)).len())
+        .unwrap_or(0);
+
     match key {
+        KeyCode::Left | KeyCode::Char('h') => {
+            d.providers_focus_models = false;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            if model_count > 0 {
+                d.providers_focus_models = true;
+            }
+        }
         KeyCode::Tab => {
-            d.permissions_tab = 1 - d.permissions_tab;
-            d.permissions_error = None;
+            if d.providers_focus_models {
+                d.providers_focus_models = false;
+            } else if model_count > 0 {
+                d.providers_focus_models = true;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if d.providers_focus_models {
+                d.selected_model = d.selected_model.saturating_sub(1);
+            } else {
+                d.selected_provider = d.selected_provider.saturating_sub(1);
+                d.selected_model = 0;
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if d.providers_focus_models {
+                d.selected_model = (d.selected_model + 1).min(model_count.saturating_sub(1));
+            } else {
+                d.selected_provider =
+                    (d.selected_provider + 1).min(provider_count.saturating_sub(1));
+                d.selected_model = 0;
+            }
+        }
+        KeyCode::PageUp => {
+            if d.providers_focus_models {
+                d.selected_model = d.selected_model.saturating_sub(6);
+            } else {
+                d.selected_provider = d.selected_provider.saturating_sub(6);
+                d.selected_model = 0;
+            }
+        }
+        KeyCode::PageDown => {
+            if d.providers_focus_models {
+                d.selected_model = (d.selected_model + 6).min(model_count.saturating_sub(1));
+            } else {
+                d.selected_provider =
+                    (d.selected_provider + 6).min(provider_count.saturating_sub(1));
+                d.selected_model = 0;
+            }
         }
         KeyCode::Enter => {
-            let policy = d.permissions_draft.clone();
-            let badge = policy.display_badge();
-            let mut updated = app.config.clone();
-            updated.set_permissions(policy.clone());
-            let save_note = match updated.save_to_path(&app.config_path) {
-                Ok(()) => None,
-                Err(error) => Some(format!("(applied live; could not save config: {error})")),
-            };
-            app.config.set_permissions(policy.clone());
-            app.dashboard
-                .actions
-                .push_back(DashboardAction::SetPermissionPolicy(policy));
-            let message = match save_note {
-                Some(note) => format!("Permissions set to {badge} {note}"),
-                None => format!("Permissions set to {badge}."),
-            };
-            app.timeline.push(crate::TimelineEntry::System(message));
-            app.dashboard.permissions_error = None;
-            app.modal = ActiveModal::None;
+            if !d.providers_focus_models && model_count > 0 {
+                d.providers_focus_models = true;
+                return;
+            }
+            let selected_pair = app
+                .config
+                .providers
+                .get(d.selected_provider)
+                .filter(|p| p.enabled)
+                .map(|p| {
+                    let models =
+                        catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice));
+                    let model = models
+                        .get(d.selected_model)
+                        .map(|m| m.id.clone())
+                        .or_else(|| p.default_model.clone());
+                    (p.id.clone(), model)
+                });
+            if let Some((provider_id, model_id)) = selected_pair {
+                app.config.general.default_provider = Some(provider_id.clone());
+                if let Some(model_id) = model_id {
+                    app.config.set_active_model(&provider_id, &model_id);
+                    let _ = app.config.save_to_path(&app.config_path);
+                    app.dashboard
+                        .actions
+                        .push_back(DashboardAction::SelectModel {
+                            provider_id,
+                            model_id,
+                        });
+                }
+                app.dashboard.providers_focus_models = false;
+                app.modal = ActiveModal::None;
+            }
         }
-        _ if d.permissions_tab == 0 => match key {
+        _ => {}
+    }
+}
+
+fn handle_permissions_key(app: &mut AppState, key: KeyCode) {
+    // Inner editing mode for a single tool rule on the Advanced tab:
+    // arrow keys pick Inherit/Allow/Ask/Deny, Enter confirms & persists, Esc discards.
+    if let Some(editing) = app.dashboard.permissions_editing_tool {
+        match key {
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') => {
+                app.dashboard.permissions_editing_tool = Some(editing.cycle_prev());
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l' | 'j' | ' ') => {
+                app.dashboard.permissions_editing_tool = Some(editing.cycle_next());
+            }
+            KeyCode::Enter => {
+                let tool = MANAGED_TOOLS[app.dashboard.permissions_tool_cursor];
+                app.dashboard
+                    .permissions_draft
+                    .set_override_for_key(tool.key, editing);
+                app.dashboard.permissions_editing_tool = None;
+                let policy = app.dashboard.permissions_draft.clone();
+                apply_permissions_policy(app, policy, false);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Top-level navigation is consistent across both tabs: Left/Right/Tab always switch tabs.
+    match key {
+        KeyCode::Left | KeyCode::Char('h') => {
+            app.dashboard.permissions_tab = 0;
+            app.dashboard.permissions_error = None;
+            return;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            app.dashboard.permissions_tab = 1;
+            app.dashboard.permissions_error = None;
+            return;
+        }
+        KeyCode::Tab => {
+            app.dashboard.permissions_tab = 1 - app.dashboard.permissions_tab;
+            app.dashboard.permissions_error = None;
+            return;
+        }
+        _ => {}
+    }
+
+    if app.dashboard.permissions_tab == 0 {
+        let d = &mut app.dashboard;
+        match key {
             KeyCode::Up | KeyCode::Char('k') => {
                 d.permissions_mode_cursor = d.permissions_mode_cursor.saturating_sub(1);
                 d.permissions_draft.mode = PermissionMode::ALL[d.permissions_mode_cursor];
@@ -866,36 +965,34 @@ fn handle_permissions_key(app: &mut AppState, key: KeyCode) {
                 d.permissions_mode_cursor = idx;
                 d.permissions_draft.mode = PermissionMode::ALL[idx];
             }
-            KeyCode::Right | KeyCode::Char('l') => {
-                d.permissions_tab = 1;
+            KeyCode::Enter => {
+                let policy = d.permissions_draft.clone();
+                apply_permissions_policy(app, policy, true);
             }
             _ => {}
-        },
-        _ => match key {
+        }
+    } else {
+        match key {
             KeyCode::Up | KeyCode::Char('k') => {
-                d.permissions_tool_cursor = d.permissions_tool_cursor.saturating_sub(1);
+                app.dashboard.permissions_tool_cursor =
+                    app.dashboard.permissions_tool_cursor.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                d.permissions_tool_cursor =
-                    (d.permissions_tool_cursor + 1).min(MANAGED_TOOLS.len() - 1);
+                app.dashboard.permissions_tool_cursor =
+                    (app.dashboard.permissions_tool_cursor + 1).min(MANAGED_TOOLS.len() - 1);
             }
-            KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
-                let tool = MANAGED_TOOLS[d.permissions_tool_cursor];
-                let current = d.permissions_draft.override_for_key(tool.key);
-                d.permissions_draft
-                    .set_override_for_key(tool.key, current.cycle_next());
-            }
-            KeyCode::Left | KeyCode::Char('h') => {
-                let tool = MANAGED_TOOLS[d.permissions_tool_cursor];
-                let current = d.permissions_draft.override_for_key(tool.key);
-                d.permissions_draft
-                    .set_override_for_key(tool.key, current.cycle_prev());
+            KeyCode::Enter => {
+                let tool = MANAGED_TOOLS[app.dashboard.permissions_tool_cursor];
+                let current = app.dashboard.permissions_draft.override_for_key(tool.key);
+                app.dashboard.permissions_editing_tool = Some(current);
             }
             KeyCode::Char('r' | 'R') => {
-                d.permissions_draft.clear_overrides();
+                app.dashboard.permissions_draft.clear_overrides();
+                let policy = app.dashboard.permissions_draft.clone();
+                apply_permissions_policy(app, policy, false);
             }
             _ => {}
-        },
+        }
     }
 }
 
@@ -954,6 +1051,18 @@ fn handle_secrets_key(app: &mut AppState, key: KeyCode) {
         return;
     }
 
+    if d.confirm_delete_secret {
+        if key == KeyCode::Enter {
+            if let Some(secret) = d.secrets.get(d.selected_secret) {
+                d.actions.push_back(DashboardAction::DeleteSecret {
+                    name: secret.name.clone(),
+                });
+            }
+            d.confirm_delete_secret = false;
+        }
+        return;
+    }
+
     match key {
         KeyCode::Up | KeyCode::Char('k') => {
             d.selected_secret = d.selected_secret.saturating_sub(1);
@@ -972,12 +1081,8 @@ fn handle_secrets_key(app: &mut AppState, key: KeyCode) {
                 prompt: String::new(),
             });
         }
-        KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-            if let Some(secret) = d.secrets.get(d.selected_secret) {
-                d.actions.push_back(DashboardAction::DeleteSecret {
-                    name: secret.name.clone(),
-                });
-            }
+        KeyCode::Char('d' | 'D') | KeyCode::Delete if !d.secrets.is_empty() => {
+            d.confirm_delete_secret = true;
         }
         KeyCode::Char('r' | 'R') => {
             d.actions.push_back(DashboardAction::RefreshSecrets);

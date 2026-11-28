@@ -21,6 +21,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub permissions: PermissionPolicy,
     #[serde(default)]
+    pub keybindings: KeybindingsConfig,
+    #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
@@ -30,6 +32,49 @@ pub struct AppConfig {
     pub orchestration: OrchestrationConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
+}
+
+/// Customizable composer keybindings (`[keybindings]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindingsConfig {
+    /// Key chord to insert a newline in the composer: `alt+enter` (default), `shift+enter`, `ctrl+enter`, or `ctrl+j`.
+    #[serde(default = "default_newline_binding")]
+    pub newline: String,
+    /// Key chord to interrupt the current turn and immediately send (steer) while the agent is working:
+    /// `ctrl+s` (default), `ctrl+enter`, `alt+s`, or `shift+enter`.
+    #[serde(default = "default_steer_binding")]
+    pub steer_send: String,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            newline: default_newline_binding(),
+            steer_send: default_steer_binding(),
+        }
+    }
+}
+
+fn default_newline_binding() -> String {
+    "alt+enter".to_string()
+}
+
+fn default_steer_binding() -> String {
+    "ctrl+s".to_string()
+}
+
+pub fn is_valid_newline_binding(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "alt+enter" | "shift+enter" | "ctrl+enter" | "ctrl+j"
+    )
+}
+
+pub fn is_valid_steer_binding(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "ctrl+s" | "ctrl+enter" | "alt+s" | "shift+enter"
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +90,12 @@ pub struct GeneralConfig {
     pub startup_usage_check: bool,
     #[serde(default = "default_poll_secs")]
     pub live_recovery_polling_secs: u64,
+    /// Interval in seconds for periodic config validation & change checks (`0` disables).
+    #[serde(default = "default_config_watch_secs")]
+    pub config_watch_interval_secs: u64,
+    /// Automatically apply validated config changes detected on disk during a live session.
+    #[serde(default = "default_true")]
+    pub auto_reload_config: bool,
 }
 
 impl Default for GeneralConfig {
@@ -55,6 +106,8 @@ impl Default for GeneralConfig {
             default_permission_mode: default_permission_mode(),
             startup_usage_check: true,
             live_recovery_polling_secs: default_poll_secs(),
+            config_watch_interval_secs: default_config_watch_secs(),
+            auto_reload_config: true,
         }
     }
 }
@@ -127,6 +180,9 @@ fn default_permission_mode() -> String {
 }
 fn default_poll_secs() -> u64 {
     30
+}
+fn default_config_watch_secs() -> u64 {
+    15
 }
 fn default_heartbeat() -> u64 {
     5
@@ -275,6 +331,109 @@ impl AppConfig {
         self.permissions = policy;
     }
 
+    /// Validate structural and semantic invariants without mutating state.
+    pub fn validate(&self) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+        let raw_mode = self.general.default_permission_mode.trim();
+        if !raw_mode.eq_ignore_ascii_case("plan") && PermissionMode::parse(raw_mode).is_none() {
+            issues.push(ConfigIssue::error(format!(
+                "general.default_permission_mode: unknown mode '{raw_mode}' (expected ask, auto_approve, or full_access)"
+            )));
+        }
+        if !is_valid_newline_binding(&self.keybindings.newline) {
+            issues.push(ConfigIssue::error(format!(
+                "keybindings.newline: unsupported binding '{}' (expected alt+enter, shift+enter, ctrl+enter, or ctrl+j)",
+                self.keybindings.newline
+            )));
+        }
+        if !is_valid_steer_binding(&self.keybindings.steer_send) {
+            issues.push(ConfigIssue::error(format!(
+                "keybindings.steer_send: unsupported binding '{}' (expected ctrl+s, ctrl+enter, alt+s, or shift+enter)",
+                self.keybindings.steer_send
+            )));
+        }
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for provider in &self.providers {
+            if provider.id.is_empty()
+                || !provider
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                issues.push(ConfigIssue::error(format!(
+                    "providers[{}]: invalid provider ID (use ASCII letters, digits, - or _)",
+                    provider.id
+                )));
+            }
+            if !seen_ids.insert(provider.id.as_str()) {
+                issues.push(ConfigIssue::error(format!(
+                    "providers[{}]: duplicate provider ID",
+                    provider.id
+                )));
+            }
+            if matches!(
+                provider.kind,
+                meh_core::ProviderKind::CustomCli | meh_core::ProviderKind::AcpAgent
+            ) && provider
+                .command
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+            {
+                issues.push(ConfigIssue::error(format!(
+                    "providers[{}]: {} requires a non-empty `command`",
+                    provider.id,
+                    provider.kind.label()
+                )));
+            }
+            if let Some(url) = provider.base_url.as_deref() {
+                let trimmed = url.trim();
+                if trimmed.is_empty()
+                    || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+                    || trimmed.contains(['@', '?', '#'])
+                {
+                    issues.push(ConfigIssue::error(format!(
+                        "providers[{}]: invalid base_url '{trimmed}'",
+                        provider.id
+                    )));
+                }
+            }
+        }
+
+        if let Some(default_provider) = self.general.default_provider.as_deref() {
+            match self.providers.iter().find(|p| p.id == default_provider) {
+                None => issues.push(ConfigIssue::warning(format!(
+                    "general.default_provider: '{default_provider}' is not configured"
+                ))),
+                Some(p) if !p.enabled => issues.push(ConfigIssue::warning(format!(
+                    "general.default_provider: '{default_provider}' is disabled"
+                ))),
+                Some(_) => {}
+            }
+        }
+
+        if let Some(default_model) = self.general.default_model.as_deref() {
+            match ModelRef::parse(default_model) {
+                None => issues.push(ConfigIssue::warning(format!(
+                    "general.default_model: '{default_model}' should use 'provider_id:model_id' format"
+                ))),
+                Some(mref) => match self.providers.iter().find(|p| p.id == mref.provider_id) {
+                    None => issues.push(ConfigIssue::warning(format!(
+                        "general.default_model: provider '{}' is not configured",
+                        mref.provider_id
+                    ))),
+                    Some(p) if !p.enabled => issues.push(ConfigIssue::warning(format!(
+                        "general.default_model: provider '{}' is disabled",
+                        mref.provider_id
+                    ))),
+                    Some(_) => {}
+                },
+            }
+        }
+
+        issues
+    }
+
     fn load(path: &Path, initialize: bool) -> Result<Self> {
         let mut config = Self::default();
         if !config.apply_file(path)? && initialize {
@@ -323,6 +482,70 @@ fn config_error(context: &str, error: &toml::de::Error) -> MehError {
         .map(|span| format!(" at byte {}", span.start))
         .unwrap_or_default();
     MehError::Config(format!("{context}: invalid TOML{location}"))
+}
+
+/// Severity of a configuration validation issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigIssueSeverity {
+    Error,
+    Warning,
+}
+
+/// Structured finding returned by `AppConfig::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigIssue {
+    pub severity: ConfigIssueSeverity,
+    pub message: String,
+}
+
+impl ConfigIssue {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            severity: ConfigIssueSeverity::Error,
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            severity: ConfigIssueSeverity::Warning,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == ConfigIssueSeverity::Error
+    }
+}
+
+/// Lightweight fingerprint of global and project `config.toml` files for periodic change checks.
+pub fn config_files_fingerprint(global_dir: &Path, project_root: Option<&Path>) -> String {
+    let mut parts = Vec::new();
+    let paths = [
+        Some(global_dir.join("config.toml")),
+        project_root.map(|root| root.join(".meh/config.toml")),
+    ];
+    for path in paths.into_iter().flatten() {
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                parts.push(format!(
+                    "{}:{}:{}.{}",
+                    path.display(),
+                    meta.len(),
+                    mtime.0,
+                    mtime.1
+                ));
+            }
+            Err(_) => parts.push(format!("{}:missing", path.display())),
+        }
+    }
+    parts.join("|")
 }
 
 fn merge_value(current: &mut toml::Value, overlay: toml::Value) {
@@ -499,5 +722,45 @@ kind = "custom_cli"
         let invalid = toml::from_str("[general]\nstartup_usage_check = 42").unwrap();
         assert!(config.merge_from(invalid).is_err());
         assert!(config.general.startup_usage_check);
+    }
+
+    #[test]
+    fn validates_config_errors_and_warnings() {
+        let mut config = AppConfig::default();
+        assert!(config.validate().is_empty());
+
+        config.general.default_permission_mode = "invalid_mode".into();
+        config.general.default_provider = Some("missing".into());
+        config.general.default_model = Some("badformat".into());
+        config.providers.push(ProviderConfig {
+            id: "dup".into(),
+            display_name: "dup".into(),
+            kind: meh_core::ProviderKind::AcpAgent,
+            enabled: true,
+            base_url: Some("ftp://bad".into()),
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        config.providers.push(ProviderConfig {
+            id: "dup".into(),
+            display_name: "dup2".into(),
+            kind: meh_core::ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: Some("https://api.example.com/v1".into()),
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: meh_core::AuthMethod::ApiKey,
+            reset_ticket_supported: false,
+        });
+
+        let issues = config.validate();
+        let errors: Vec<_> = issues.iter().filter(|i| i.is_error()).collect();
+        let warnings: Vec<_> = issues.iter().filter(|i| !i.is_error()).collect();
+        assert!(errors.len() >= 4, "{issues:?}");
+        assert!(warnings.len() >= 2, "{issues:?}");
     }
 }

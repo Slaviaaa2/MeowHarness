@@ -96,6 +96,11 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         summary: "Manage temporary & persistent secrets injected without exposing to agents",
     },
     SlashCommandDef {
+        name: "/reload",
+        aliases: &["/reload-config"],
+        summary: "Validate and reload global & project config.toml (use `/reload validate` to check only)",
+    },
+    SlashCommandDef {
         name: "/compact",
         aliases: &[],
         summary: "Compact conversation history to free context window",

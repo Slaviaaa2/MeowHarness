@@ -6,6 +6,7 @@ mod cli_commands;
 mod mcp_actions;
 pub use cli_commands::{
     print_completion, show_history, show_mcp_list, show_providers, show_usage, use_reset_ticket,
+    validate_config,
 };
 use meh_config::{
     credentials::{CredentialStore, InMemoryCredentialStore, KeyringCredentialStore},
@@ -318,7 +319,22 @@ impl ConversationRunner {
         prompt: &str,
         approval_tx: Option<&Sender<TuiEvent>>,
     ) -> meh_core::Result<meh_providers::CompletionResponse> {
+        self.complete_controlled(adapter, model, prompt, approval_tx, None)
+    }
+    fn complete_controlled(
+        &mut self,
+        adapter: &dyn ProviderAdapter,
+        model: &str,
+        prompt: &str,
+        approval_tx: Option<&Sender<TuiEvent>>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> meh_core::Result<meh_providers::CompletionResponse> {
         use meh_providers::{ConversationMessage, ConversationRequest};
+        let is_cancelled =
+            || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if is_cancelled() {
+            return Err(MehError::Interrupted);
+        }
         if !matches!(
             adapter.kind(),
             ProviderKind::OpenAiCompat
@@ -327,18 +343,30 @@ impl ConversationRunner {
                 | ProviderKind::Gemini
                 | ProviderKind::ChatGptOAuth
         ) {
-            return adapter.complete_streamed(
+            if let Some(tx) = approval_tx {
+                let _ = tx.send(TuiEvent::Activity(format!(
+                    "Working ({}:{model})…",
+                    adapter.id()
+                )));
+            }
+            let response = adapter.complete_streamed(
                 meh_providers::CompletionRequest {
                     model: model.into(),
                     system_prompt: self.system_prompt.clone(),
                     prompt: prompt.into(),
                 },
                 &mut |delta| {
-                    if let Some(tx) = approval_tx {
-                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                    if !is_cancelled() {
+                        if let Some(tx) = approval_tx {
+                            let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                        }
                     }
                 },
-            );
+            )?;
+            if is_cancelled() {
+                return Err(MehError::Interrupted);
+            }
+            return Ok(response);
         }
         let key = (adapter.id().to_string(), model.to_string());
         let mut messages = self.history.get(&key).cloned().unwrap_or_default();
@@ -350,12 +378,15 @@ impl ConversationRunner {
             system_prompt: self.system_prompt.clone(),
             messages,
         };
-        let result = meh_orchestrator::tool_loop::run_with_external_streamed_and_secrets(
+        let result = meh_orchestrator::tool_loop::run_with_external_streamed_and_secrets_controlled(
             adapter,
             &mut request,
             &mut self.engine,
             16,
             |call, args| {
+                if is_cancelled() {
+                    return false;
+                }
                 let Some(tx) = approval_tx else {
                     return false;
                 };
@@ -378,13 +409,18 @@ impl ConversationRunner {
                 .as_ref()
                 .map(|m| m as &dyn meh_orchestrator::tool_loop::ExternalTools),
             &mut |delta| {
-                if let Some(tx) = approval_tx {
-                    let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                    }
                 }
             },
             &mut |req| {
                 use meh_orchestrator::secrets::SecretGrant;
                 use meh_tui::SecretPromptResponse;
+                if is_cancelled() {
+                    return SecretGrant::Declined;
+                }
                 let Some(tx) = approval_tx else {
                     return SecretGrant::Declined;
                 };
@@ -418,6 +454,25 @@ impl ConversationRunner {
                     SecretPromptResponse::Declined => SecretGrant::Declined,
                 }
             },
+            cancel,
+            &mut |status| {
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let _ = tx.send(TuiEvent::Activity(status.to_string()));
+                    }
+                }
+            },
+            &mut |tool_name, raw_args| {
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let detail = compact_tool_detail(tool_name, raw_args);
+                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
+                            name: tool_name.to_string(),
+                            detail,
+                        }));
+                    }
+                }
+            },
         );
         // Tool effects may have happened before a later provider error. Keep their results.
         self.history.insert(key, request.messages);
@@ -429,6 +484,25 @@ impl ConversationRunner {
             tool_calls: Vec::new(),
         })
     }
+}
+
+fn compact_tool_detail(tool_name: &str, raw_args: &str) -> String {
+    if tool_name == "request_secret" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
+            if let Some(name) = v["name"].as_str() {
+                return format!("secret '{name}' (masked)");
+            }
+        }
+        return "secret request (masked)".into();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
+        for key in ["path", "command", "pattern", "directory"] {
+            if let Some(val) = v[key].as_str() {
+                return val.chars().take(120).collect();
+            }
+        }
+    }
+    raw_args.chars().take(120).collect()
 }
 
 fn register_provider(
@@ -713,7 +787,7 @@ fn dashboard_run(
     let acp_decision = Arc::new(std::sync::atomic::AtomicU8::new(
         acp_approval::encode_decision(permission_policy.acp_decision()),
     ));
-    let mut adapters = Vec::new();
+    let mut adapters: Vec<Arc<Adapter>> = Vec::new();
     let mut unavailable = HashMap::new();
     for cfg in config.providers.iter().filter(|c| c.enabled) {
         let permissions = Arc::new(acp_approval::TuiPermissionHandler::new(
@@ -721,7 +795,7 @@ fn dashboard_run(
             acp_decision.clone(),
         ));
         match Adapter::new_with_permissions(cfg.clone(), permissions) {
-            Ok(a) => adapters.push(a),
+            Ok(a) => adapters.push(Arc::new(a)),
             Err(e) => {
                 unavailable.insert(
                     cfg.id.clone(),
@@ -746,10 +820,63 @@ fn dashboard_run(
     service.subscribe(recovery_tx);
     let mut data = DashboardData::default();
     let mut first = true;
-    let mut conversation = ConversationRunner::new(config, &std::env::current_dir()?)?;
+    let conversation = Arc::new(std::sync::Mutex::new(ConversationRunner::new(
+        config,
+        &std::env::current_dir()?,
+    )?));
+    enum TurnOutcome {
+        Completed {
+            provider_id: String,
+            model_id: String,
+            kind: ProviderKind,
+            usage: meh_core::TokenUsage,
+        },
+        RateLimited {
+            provider_id: String,
+            retry_after_secs: Option<u64>,
+        },
+    }
+    let (turn_done_tx, turn_done_rx) = mpsc::channel::<TurnOutcome>();
+    let mut active_turn: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )> = None;
     let cwd = std::env::current_dir()?;
     let interval = Duration::from_secs(config.general.live_recovery_polling_secs.max(1));
+    let watch_interval = (config.general.config_watch_interval_secs > 0)
+        .then(|| Duration::from_secs(config.general.config_watch_interval_secs));
+    let wait_timeout = watch_interval.map_or(interval, |w| interval.min(w));
+    let mut last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+    let mut last_config_check = std::time::Instant::now();
+    let mut last_config_error: Option<String> = None;
     loop {
+        for outcome in turn_done_rx.try_iter() {
+            match outcome {
+                TurnOutcome::Completed {
+                    provider_id,
+                    model_id,
+                    kind,
+                    usage,
+                } => {
+                    service.confirm_inference_recovery(&provider_id, now())?;
+                    db.record_token_event(&meh_storage::TokenUsageEvent {
+                        session_id: session_id.to_string(),
+                        provider_id,
+                        estimated_cost_usd: meh_core::estimate_cost_usd(&model_id, &usage),
+                        model_id,
+                        usage,
+                        covered_by_plan: meh_core::is_plan_covered_kind(kind),
+                        recorded_at_unix: now(),
+                    })?;
+                }
+                TurnOutcome::RateLimited {
+                    provider_id,
+                    retry_after_secs,
+                } => {
+                    service.observe_rate_limit(&provider_id, retry_after_secs, now());
+                }
+            }
+        }
         let captured_at = now();
         let readings = service.poll(captured_at)?;
         data.statuses = unavailable.clone();
@@ -791,60 +918,133 @@ fn dashboard_run(
         if tx.send(TuiEvent::Dashboard(data.clone())).is_err() {
             break;
         }
-        match rx.recv_timeout(interval) {
+        match rx.recv_timeout(wait_timeout) {
+            Ok(DashboardAction::Interrupt) => {
+                if let Some((cancel, emitted)) = active_turn.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    if !emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        report(tx, "Interrupted.");
+                        let _ = tx.send(TuiEvent::TurnFinished { interrupted: true });
+                    }
+                }
+            }
             Ok(DashboardAction::ClearConversation) => {
-                conversation.history.clear();
-                report(tx, "Conversation history cleared.");
+                if let Ok(mut guard) = conversation.try_lock() {
+                    guard.history.clear();
+                    report(tx, "Conversation history cleared.");
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
+                }
             }
             Ok(DashboardAction::SetPermissionPolicy(policy)) => {
-                conversation.engine.set_policy(policy.clone());
+                if let Ok(mut guard) = conversation.try_lock() {
+                    guard.engine.set_policy(policy.clone());
+                }
                 acp_decision.store(
                     acp_approval::encode_decision(policy.acp_decision()),
                     std::sync::atomic::Ordering::Release,
                 );
                 *permission_policy = policy;
+                last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
             }
-            Ok(DashboardAction::SelectModel { .. }) => {}
-            Ok(DashboardAction::RefreshSecrets) => {
-                let _ = tx.send(TuiEvent::Secrets(
-                    conversation.engine.secrets().list_metadata(),
-                ));
+            Ok(DashboardAction::SelectModel { .. }) => {
+                last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
             }
-            Ok(DashboardAction::SaveSecret(submission)) => {
-                match conversation.engine.secrets_mut().store(
-                    &submission.name,
-                    &submission.value,
-                    submission.scope,
-                    submission.delivery,
-                    &submission.prompt,
-                ) {
-                    Ok(meta) => {
-                        let _ = tx.send(TuiEvent::Secrets(
-                            conversation.engine.secrets().list_metadata(),
-                        ));
+            Ok(DashboardAction::ReloadConfig { validate_only }) => {
+                match load_and_validate_config(&cwd) {
+                    Ok((updated, warnings)) => {
+                        last_config_error = None;
+                        last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+                        let summary = format!(
+                            "{} providers · {} · watch={}s (auto-reload={})",
+                            updated.providers.len(),
+                            updated.effective_permissions().display_badge(),
+                            updated.general.config_watch_interval_secs,
+                            updated.general.auto_reload_config
+                        );
+                        if !warnings.is_empty() {
+                            report(tx, format!("Config warnings:\n- {}", warnings.join("\n- ")));
+                        }
+                        if validate_only {
+                            report(tx, format!("Config is valid ({summary})."));
+                        } else {
+                            *permission_policy = updated.effective_permissions();
+                            let _ = tx.send(TuiEvent::ConfigReloaded(updated.clone()));
+                            report(tx, format!("Config reloaded ({summary})."));
+                            return Ok(Some(updated));
+                        }
+                    }
+                    Err(err_text) => {
+                        let _ = tx.send(TuiEvent::ConfigValidationAlert(err_text.clone()));
                         report(
                             tx,
                             format!(
-                                "Secret '{}' saved ({} · ${}). Value is never exposed to agents.",
-                                meta.name,
-                                meta.scope.short_label(),
-                                meta.env_var
+                                "Config validation failed (keeping current config):\n{err_text}"
                             ),
                         );
                     }
-                    Err(error) => report(tx, format!("Could not save secret: {error}")),
+                }
+            }
+            Ok(DashboardAction::RefreshSecrets) => {
+                if let Ok(guard) = conversation.try_lock() {
+                    let _ = tx.send(TuiEvent::Secrets(guard.engine.secrets().list_metadata()));
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
+                }
+            }
+            Ok(DashboardAction::SaveSecret(submission)) => {
+                if let Ok(mut guard) = conversation.try_lock() {
+                    match guard.engine.secrets_mut().store(
+                        &submission.name,
+                        &submission.value,
+                        submission.scope,
+                        submission.delivery,
+                        &submission.prompt,
+                    ) {
+                        Ok(meta) => {
+                            let _ =
+                                tx.send(TuiEvent::Secrets(guard.engine.secrets().list_metadata()));
+                            report(
+                                tx,
+                                format!(
+                                    "Secret '{}' saved ({} · ${}). Value is never exposed to agents.",
+                                    meta.name,
+                                    meta.scope.short_label(),
+                                    meta.env_var
+                                ),
+                            );
+                        }
+                        Err(error) => report(tx, format!("Could not save secret: {error}")),
+                    }
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
                 }
             }
             Ok(DashboardAction::DeleteSecret { name }) => {
-                match conversation.engine.secrets_mut().delete(&name) {
-                    Ok(true) => {
-                        let _ = tx.send(TuiEvent::Secrets(
-                            conversation.engine.secrets().list_metadata(),
-                        ));
-                        report(tx, format!("Secret '{name}' deleted."));
+                if let Ok(mut guard) = conversation.try_lock() {
+                    match guard.engine.secrets_mut().delete(&name) {
+                        Ok(true) => {
+                            let _ =
+                                tx.send(TuiEvent::Secrets(guard.engine.secrets().list_metadata()));
+                            report(tx, format!("Secret '{name}' deleted."));
+                        }
+                        Ok(false) => report(tx, format!("Secret '{name}' was not found.")),
+                        Err(error) => report(tx, format!("Could not delete secret: {error}")),
                     }
-                    Ok(false) => report(tx, format!("Secret '{name}' was not found.")),
-                    Err(error) => report(tx, format!("Could not delete secret: {error}")),
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
                 }
             }
             Ok(DashboardAction::RefreshSessions) => match sessions {
@@ -913,34 +1113,48 @@ fn dashboard_run(
                 }
             }
             Ok(DashboardAction::ShowDiff) => {
-                report(
-                    tx,
-                    conversation
-                        .engine
-                        .diff()
-                        .unwrap_or_else(|| "No file changes to show.".into()),
-                );
+                if let Ok(guard) = conversation.try_lock() {
+                    report(
+                        tx,
+                        guard
+                            .engine
+                            .diff()
+                            .unwrap_or_else(|| "No file changes to show.".into()),
+                    );
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
+                }
             }
             Ok(DashboardAction::Undo) => {
-                use meh_orchestrator::tools::PermissionDecision;
-                let decision = conversation.engine.decision_for("write_file");
-                let approved = match decision {
-                    Some(PermissionDecision::Allow) => true,
-                    Some(PermissionDecision::Ask) => {
-                        let (reply, answer) = mpsc::channel();
-                        tx.send(TuiEvent::ToolApproval {
-                            name: "undo".into(),
-                            arguments: "Restore the most recent file checkpoint".into(),
-                            reply,
-                        })
-                        .is_ok()
-                            && answer.recv().unwrap_or(false)
+                if let Ok(mut guard) = conversation.try_lock() {
+                    use meh_orchestrator::tools::PermissionDecision;
+                    let decision = guard.engine.decision_for("write_file");
+                    let approved = match decision {
+                        Some(PermissionDecision::Allow) => true,
+                        Some(PermissionDecision::Ask) => {
+                            let (reply, answer) = mpsc::channel();
+                            tx.send(TuiEvent::ToolApproval {
+                                name: "undo".into(),
+                                arguments: "Restore the most recent file checkpoint".into(),
+                                reply,
+                            })
+                            .is_ok()
+                                && answer.recv().unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    match guard.engine.undo(approved) {
+                        Ok(()) => report(tx, "Last file change undone."),
+                        Err(error) => report(tx, format!("Undo failed: {error}")),
                     }
-                    _ => false,
-                };
-                match conversation.engine.undo(approved) {
-                    Ok(()) => report(tx, "Last file change undone."),
-                    Err(error) => report(tx, format!("Undo failed: {error}")),
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
                 }
             }
             Ok(DashboardAction::RefreshUsage) => {}
@@ -1025,45 +1239,95 @@ fn dashboard_run(
                 model_id,
                 prompt,
             }) => {
-                if let Some(adapter) = adapters.iter().find(|a| a.adapter().id() == provider_id) {
-                    let kind = adapter.adapter().kind();
-                    match conversation.complete(adapter.adapter(), &model_id, &prompt, Some(tx)) {
-                        Ok(response) => {
-                            service.confirm_inference_recovery(&provider_id, now())?;
-
-                            db.record_token_event(&meh_storage::TokenUsageEvent {
-                                session_id: session_id.to_string(),
-                                provider_id,
-                                estimated_cost_usd: meh_core::estimate_cost_usd(
-                                    &model_id,
-                                    &response.usage,
-                                ),
-                                model_id,
-                                usage: response.usage,
-                                covered_by_plan: meh_core::is_plan_covered_kind(kind),
-                                recorded_at_unix: now(),
-                            })?;
-                        }
-                        Err(e) => {
-                            if let MehError::RateLimited {
-                                retry_after_secs, ..
-                            } = &e
-                            {
-                                service.observe_rate_limit(&provider_id, *retry_after_secs, now());
+                if let Some((prev_cancel, prev_emitted)) = active_turn.take() {
+                    prev_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    prev_emitted.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(adapter) = adapters
+                    .iter()
+                    .find(|a| a.adapter().id() == provider_id)
+                    .cloned()
+                {
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    active_turn = Some((cancel.clone(), emitted.clone()));
+                    let _ = tx.send(TuiEvent::Activity(format!(
+                        "Thinking ({provider_id}:{model_id})…"
+                    )));
+                    let conv = conversation.clone();
+                    let events_tx = tx.clone();
+                    let done_tx = turn_done_tx.clone();
+                    thread::spawn(move || {
+                        let kind = adapter.adapter().kind();
+                        let outcome = match conv.lock() {
+                            Ok(mut guard) => guard.complete_controlled(
+                                adapter.adapter(),
+                                &model_id,
+                                &prompt,
+                                Some(&events_tx),
+                                Some(&cancel),
+                            ),
+                            Err(_) => {
+                                Err(MehError::Config("conversation state lock poisoned".into()))
                             }
-                            report(tx, format!("Completion failed: {e}"));
+                        };
+                        let cancelled = cancel.load(std::sync::atomic::Ordering::Acquire);
+                        match outcome {
+                            Ok(response) if !cancelled => {
+                                let _ = done_tx.send(TurnOutcome::Completed {
+                                    provider_id,
+                                    model_id,
+                                    kind,
+                                    usage: response.usage,
+                                });
+                                if !emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                    let _ = events_tx
+                                        .send(TuiEvent::TurnFinished { interrupted: false });
+                                }
+                            }
+                            Ok(_) | Err(MehError::Interrupted) => {
+                                if !emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                    let _ = events_tx
+                                        .send(TuiEvent::TurnFinished { interrupted: true });
+                                }
+                            }
+                            Err(e) if !cancelled => {
+                                if let MehError::RateLimited {
+                                    retry_after_secs, ..
+                                } = &e
+                                {
+                                    let _ = done_tx.send(TurnOutcome::RateLimited {
+                                        provider_id,
+                                        retry_after_secs: *retry_after_secs,
+                                    });
+                                }
+                                report(&events_tx, format!("Completion failed: {e}"));
+                                if !emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                    let _ = events_tx
+                                        .send(TuiEvent::TurnFinished { interrupted: false });
+                                }
+                            }
+                            Err(_) => {}
                         }
-                    }
+                    });
                 } else {
                     report(tx, "Selected provider is unavailable.");
+                    let _ = tx.send(TuiEvent::TurnFinished { interrupted: false });
                 }
             }
             Ok(DashboardAction::ShowSkills { reload }) => {
                 let registry =
                     meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
                 if reload {
-                    conversation.system_prompt = skill_prompt(&registry, &[]);
-                    report(tx, "Skills reloaded");
+                    if let Ok(mut guard) = conversation.try_lock() {
+                        guard.system_prompt = skill_prompt(&registry, &[]);
+                        report(tx, "Skills reloaded");
+                    } else {
+                        report(
+                            tx,
+                            "Agent is currently working — press Esc to interrupt first.",
+                        );
+                    }
                 }
                 report(tx, dashboard_actions::skills(&registry));
             }
@@ -1071,28 +1335,49 @@ fn dashboard_run(
                 let registry =
                     meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
                 let badge = permission_policy.display_badge();
-                report(
-                    tx,
-                    dashboard_actions::context(&registry, &conversation, &badge),
-                );
-            }
-            Ok(DashboardAction::CompactConversation) => {
-                let before: usize = conversation.history.values().map(Vec::len).sum();
-                for messages in conversation.history.values_mut() {
-                    *messages = dashboard_actions::compact_messages(std::mem::take(messages), 8).0;
-                }
-                let after: usize = conversation.history.values().map(Vec::len).sum();
-                if before == after {
-                    report(tx, "Nothing to compact.");
+                if let Ok(guard) = conversation.try_lock() {
+                    report(tx, dashboard_actions::context(&registry, &guard, &badge));
                 } else {
                     report(
                         tx,
-                        format!("Conversation compacted: {before} → {after} messages."),
+                        "Agent is currently working — press Esc to interrupt first.",
+                    );
+                }
+            }
+            Ok(DashboardAction::CompactConversation) => {
+                if let Ok(mut guard) = conversation.try_lock() {
+                    let before: usize = guard.history.values().map(Vec::len).sum();
+                    for messages in guard.history.values_mut() {
+                        *messages =
+                            dashboard_actions::compact_messages(std::mem::take(messages), 8).0;
+                    }
+                    let after: usize = guard.history.values().map(Vec::len).sum();
+                    if before == after {
+                        report(tx, "Nothing to compact.");
+                    } else {
+                        report(
+                            tx,
+                            format!("Conversation compacted: {before} → {after} messages."),
+                        );
+                    }
+                } else {
+                    report(
+                        tx,
+                        "Agent is currently working — press Esc to interrupt first.",
                     );
                 }
             }
             Ok(DashboardAction::ShowMcp) => match merged_mcp_servers(&cwd, Default::default()) {
-                Ok(servers) => report(tx, dashboard_actions::mcp(&servers, &conversation)),
+                Ok(servers) => {
+                    if let Ok(guard) = conversation.try_lock() {
+                        report(tx, dashboard_actions::mcp(&servers, &guard));
+                    } else {
+                        report(
+                            tx,
+                            "Agent is currently working — press Esc to interrupt first.",
+                        );
+                    }
+                }
                 Err(e) => report(tx, format!("Failed to load MCP configuration: {e}")),
             },
             Ok(DashboardAction::ShowAcp) => {
@@ -1179,11 +1464,79 @@ fn dashboard_run(
                     );
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(watch) = watch_interval {
+                    if last_config_check.elapsed() >= watch {
+                        last_config_check = std::time::Instant::now();
+                        let current_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+                        if current_fp != last_config_fp {
+                            last_config_fp = current_fp;
+                            match load_and_validate_config(&cwd) {
+                                Ok((updated, warnings)) => {
+                                    last_config_error = None;
+                                    if !warnings.is_empty() {
+                                        report(
+                                            tx,
+                                            format!(
+                                                "Config watch warnings:\n- {}",
+                                                warnings.join("\n- ")
+                                            ),
+                                        );
+                                    }
+                                    if config.general.auto_reload_config {
+                                        *permission_policy = updated.effective_permissions();
+                                        let _ = tx.send(TuiEvent::ConfigReloaded(updated.clone()));
+                                        report(tx, "Config changed on disk and was auto-reloaded.");
+                                        return Ok(Some(updated));
+                                    } else {
+                                        report(
+                                            tx,
+                                            "Config changed on disk and passed validation — run /reload to apply.",
+                                        );
+                                    }
+                                }
+                                Err(err_text) => {
+                                    if last_config_error.as_deref() != Some(err_text.as_str()) {
+                                        last_config_error = Some(err_text.clone());
+                                        let _ = tx.send(TuiEvent::ConfigValidationAlert(
+                                            err_text.clone(),
+                                        ));
+                                        report(
+                                            tx,
+                                            format!(
+                                                "Periodic config validation failed (keeping current config):\n{err_text}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Ok(None)
+}
+
+fn load_and_validate_config(cwd: &Path) -> Result<(AppConfig, Vec<String>), String> {
+    let loaded = AppConfig::load_merged(Some(cwd)).map_err(|e| e.to_string())?;
+    let issues = loaded.validate();
+    let errors: Vec<String> = issues
+        .iter()
+        .filter(|i| i.is_error())
+        .map(|i| i.message.clone())
+        .collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    let warnings = issues
+        .into_iter()
+        .filter(|i| !i.is_error())
+        .map(|i| i.message)
+        .collect();
+    Ok((loaded, warnings))
 }
 
 fn record_external_ticket_in_store(

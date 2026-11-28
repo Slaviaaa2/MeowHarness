@@ -226,6 +226,11 @@ fn argument_suggestions(
             "Reload skills and instruction files from disk".into(),
             false,
         )],
+        ("/reload", []) => vec![(
+            "validate".into(),
+            "Validate config.toml files without applying changes".into(),
+            false,
+        )],
         ("/goal", []) => vec![
             (
                 "status".into(),

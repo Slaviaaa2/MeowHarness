@@ -408,8 +408,12 @@ fn login_selection_and_provider_selection() {
     });
     state.modal = ActiveModal::Providers;
     assert!(text(draw(&mut terminal(), &state)).contains("Provider"));
+    // First Enter focuses the provider's model list; second Enter confirms the selected model.
+    key(&mut state, KeyCode::Enter);
+    assert!(state.dashboard.providers_focus_models);
     key(&mut state, KeyCode::Enter);
     assert_eq!(state.config.general.default_provider.as_deref(), Some("p"));
+    assert_eq!(state.modal, ActiveModal::None);
 }
 
 #[test]
@@ -907,6 +911,7 @@ fn builtins_with_invalid_arguments_never_send_a_prompt() {
         "/goal resume",
         "/permissions a b",
         "/model other:",
+        "/reload bogus",
     ];
     for input in invalid {
         let mut state = provider_app();
@@ -1091,18 +1096,43 @@ fn permissions_modal_supports_standard_and_advanced_tool_overrides() {
     assert_eq!(state.modal, ActiveModal::Permissions);
     // Select Auto Approve on Standard tab.
     key(&mut state, KeyCode::Down);
-    // Switch to Advanced tab.
-    key(&mut state, KeyCode::Tab);
+    // Right arrow switches to Advanced tab, and Left arrow switches cleanly back to Standard.
+    key(&mut state, KeyCode::Right);
+    assert_eq!(state.dashboard.permissions_tab, 1);
+    key(&mut state, KeyCode::Left);
+    assert_eq!(state.dashboard.permissions_tab, 0);
+    key(&mut state, KeyCode::Right);
     let adv = text(draw(&mut term, &state));
     assert!(adv.contains("Base mode: Auto Approve"), "{adv}");
     assert!(adv.contains("shell"), "{adv}");
 
-    // Navigate to `shell` (index 5) and cycle Inherit -> Allow.
+    // Navigate to `shell` (index 5), press Enter to enter edit mode, pick Allow, test Esc discard first.
     for _ in 0..5 {
         key(&mut state, KeyCode::Down);
     }
-    key(&mut state, KeyCode::Char(' '));
     key(&mut state, KeyCode::Enter);
+    assert!(state.dashboard.permissions_editing_tool.is_some());
+    key(&mut state, KeyCode::Right);
+    let editing = text(draw(&mut term, &state));
+    assert!(editing.contains("✎ shell"), "{editing}");
+    key(&mut state, KeyCode::Esc);
+    // Esc discards only the in-progress rule edit and stays in the Advanced tab.
+    assert!(state.dashboard.permissions_editing_tool.is_none());
+    assert_eq!(state.modal, ActiveModal::Permissions);
+    assert_eq!(
+        state.dashboard.permissions_draft.override_for_key("shell"),
+        ToolPermissionOverride::Inherit
+    );
+
+    // Enter edit mode again, pick Allow, and confirm with Enter (persists immediately).
+    key(&mut state, KeyCode::Enter);
+    key(&mut state, KeyCode::Right);
+    key(&mut state, KeyCode::Enter);
+    assert!(state.dashboard.permissions_editing_tool.is_none());
+    assert_eq!(state.modal, ActiveModal::Permissions);
+
+    // Close modal with Esc.
+    key(&mut state, KeyCode::Esc);
     assert_eq!(state.modal, ActiveModal::None);
 
     let effective = state.config.effective_permissions();
@@ -1163,4 +1193,190 @@ fn secret_prompt_masks_input_and_never_exposes_plaintext_in_ui_or_debug() {
         }
         other => panic!("expected Provided, got {other:?}"),
     }
+}
+
+#[test]
+fn reload_command_dispatches_and_handles_reloaded_and_validation_events() {
+    use crate::dashboard::DashboardAction;
+    let mut state = provider_app();
+    submit(&mut state, "/reload");
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::ReloadConfig {
+            validate_only: false
+        }]
+    );
+
+    submit(&mut state, "/reload validate");
+    submit(&mut state, "/reload-config VALIDATE");
+    assert_eq!(
+        queued(&mut state),
+        vec![
+            DashboardAction::ReloadConfig {
+                validate_only: true
+            },
+            DashboardAction::ReloadConfig {
+                validate_only: true
+            }
+        ]
+    );
+
+    let mut updated = state.config.clone();
+    updated.keybindings.newline = "ctrl+enter".into();
+    state.handle_event(TuiEvent::ConfigReloaded(updated));
+    assert_eq!(state.config.keybindings.newline, "ctrl+enter");
+    assert_eq!(
+        state.active_toast().map(|t| t.title.as_str()),
+        Some("Config reloaded")
+    );
+
+    state.handle_event(TuiEvent::ConfigValidationAlert(
+        "Config invalid: unknown keybinding".into(),
+    ));
+    assert_eq!(state.config.keybindings.newline, "ctrl+enter");
+    assert!(state
+        .toast_queue
+        .iter()
+        .any(|t| t.title == "Config validation issue" && t.body.contains("unknown keybinding")));
+}
+
+#[test]
+fn multiline_composer_supports_configurable_newlines_paste_history_and_readline() {
+    let mut state = provider_app();
+    let mut term = terminal();
+
+    // Default Alt+Enter inserts a newline instead of submitting.
+    type_text(&mut state, "line one");
+    state.handle_key(KeyCode::Enter, KeyModifiers::ALT, VIEWPORT);
+    type_text(&mut state, "line two");
+    // Trailing backslash + Enter also inserts a newline.
+    type_text(&mut state, "\\");
+    key(&mut state, KeyCode::Enter);
+    type_text(&mut state, "line three");
+    assert_eq!(state.input, "line one\nline two\nline three");
+    assert!(queued(&mut state).is_empty());
+
+    // Composer expands to show multiline content.
+    let rendered = text(draw(&mut term, &state));
+    assert!(rendered.contains("line one"), "{rendered}");
+    assert!(rendered.contains("line two"), "{rendered}");
+    assert!(rendered.contains("line three"), "{rendered}");
+
+    // Readline Ctrl+A / Ctrl+K / Ctrl+U / Ctrl+W edit within the current line.
+    state.handle_key(KeyCode::Char('a'), KeyModifiers::CONTROL, VIEWPORT);
+    state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.input, "line one\nline two\n");
+    type_text(&mut state, "alpha beta");
+    state.handle_key(KeyCode::Char('w'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.input, "line one\nline two\nalpha ");
+    state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.input, "line one\nline two\n");
+
+    // Configurable newline keybinding: ctrl+enter.
+    state.config.keybindings.newline = "ctrl+enter".into();
+    state.handle_key(KeyCode::Enter, KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.input, "line one\nline two\n\n");
+
+    // Bracketed paste inserts multiline text without submitting.
+    state.input.clear();
+    state.input_cursor = 0;
+    state.handle_paste("first\r\nsecond");
+    assert_eq!(state.input, "first\nsecond");
+    assert!(queued(&mut state).is_empty());
+
+    // Submit records input_history and Up/Down navigates history at line boundaries.
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.input, "");
+    assert_eq!(state.input_history, vec!["first\nsecond"]);
+    state.handle_event(TuiEvent::TurnFinished { interrupted: false });
+
+    type_text(&mut state, "draft");
+    key(&mut state, KeyCode::Up);
+    assert_eq!(state.input, "first\nsecond");
+    // Cursor is at end of line 2; first Up moves to line 1 before browsing further history.
+    key(&mut state, KeyCode::Up);
+    assert_eq!(state.input, "first\nsecond");
+    key(&mut state, KeyCode::Down);
+    key(&mut state, KeyCode::Down);
+    assert_eq!(state.input, "draft");
+}
+
+#[test]
+fn busy_agent_supports_queueing_steer_interrupt_activity_bar_and_smart_ctrl_c() {
+    use crate::dashboard::DashboardAction;
+    let mut state = provider_app();
+    let mut term = terminal();
+
+    // First prompt marks agent busy and emits Complete.
+    submit(&mut state, "initial task");
+    assert!(state.agent_busy);
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::Complete {
+            provider_id: "local".into(),
+            model_id: "test-model".into(),
+            prompt: "initial task".into(),
+        }]
+    );
+
+    // Live activity status renders in the animated activity bar with interrupt/steer hints.
+    state.handle_event(TuiEvent::Activity("Running cargo test".into()));
+    let busy_view = text(draw(&mut term, &state));
+    assert!(busy_view.contains("Running cargo test"), "{busy_view}");
+    assert!(busy_view.contains("Esc interrupt"), "{busy_view}");
+    assert!(busy_view.contains("Ctrl+S steer"), "{busy_view}");
+
+    // Submitting while busy queues the follow-up prompt instead of dispatching immediately.
+    submit(&mut state, "queued follow-up");
+    assert!(queued(&mut state).is_empty());
+    assert_eq!(state.queued_prompts.len(), 1);
+
+    // Smart Ctrl+C with non-empty input clears only the input.
+    type_text(&mut state, "temporary text");
+    state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.input, "");
+    assert!(!state.should_quit);
+    assert!(state.agent_busy);
+
+    // Steer shortcut (default Ctrl+S) interrupts current turn and immediately sends the new prompt.
+    type_text(&mut state, "urgent correction");
+    state.handle_key(KeyCode::Char('s'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(
+        queued(&mut state),
+        vec![
+            DashboardAction::Interrupt,
+            DashboardAction::Complete {
+                provider_id: "local".into(),
+                model_id: "test-model".into(),
+                prompt: "urgent correction".into(),
+            }
+        ]
+    );
+    assert!(state.agent_busy);
+
+    // TurnFinished (not interrupted) auto-dispatches the queued prompt.
+    state.handle_event(TuiEvent::TurnFinished { interrupted: false });
+    assert!(state.agent_busy);
+    assert!(state.queued_prompts.is_empty());
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::Complete {
+            provider_id: "local".into(),
+            model_id: "test-model".into(),
+            prompt: "queued follow-up".into(),
+        }]
+    );
+
+    // Queue another prompt, then press Esc to interrupt and restore queued text to composer.
+    submit(&mut state, "restore me");
+    key(&mut state, KeyCode::Esc);
+    assert!(!state.agent_busy);
+    assert_eq!(state.input, "restore me");
+    assert_eq!(queued(&mut state), vec![DashboardAction::Interrupt]);
+
+    // Idle with empty input: Ctrl+C exits cleanly.
+    state.input.clear();
+    state.input_cursor = 0;
+    state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL, VIEWPORT);
+    assert!(state.should_quit);
 }

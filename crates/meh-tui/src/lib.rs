@@ -13,7 +13,11 @@ pub use view::draw_ui;
 use completion::{CompletionContext, CompletionKind, CompletionState};
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -160,6 +164,12 @@ pub enum TuiEvent {
     LoginError(String),
     Sessions(Vec<dashboard::SessionInfo>),
     Secrets(Vec<SecretMetadata>),
+    ConfigReloaded(AppConfig),
+    ConfigValidationAlert(String),
+    Activity(String),
+    TurnFinished {
+        interrupted: bool,
+    },
     SessionMessage {
         from: String,
         body: String,
@@ -198,6 +208,16 @@ pub struct AppState {
     pub should_quit: bool,
     /// Data supplied by the application after probing providers and storage.
     pub dashboard: dashboard::DashboardState,
+    /// True while a background model/tool turn is actively running.
+    pub agent_busy: bool,
+    pub(crate) agent_started_at: Option<Instant>,
+    pub(crate) agent_status: String,
+    /// Prompts queued by pressing Enter while the agent is busy.
+    pub queued_prompts: VecDeque<String>,
+    input_history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    last_ctrl_c: Option<Instant>,
     pending_approval: Option<ToolApproval>,
     pending_secret: Option<PendingSecretPrompt>,
     pub(crate) input_cursor: usize,
@@ -259,6 +279,14 @@ impl AppState {
             theme_slider,
             should_quit: false,
             dashboard: dashboard::DashboardState::default(),
+            agent_busy: false,
+            agent_started_at: None,
+            agent_status: String::new(),
+            queued_prompts: VecDeque::new(),
+            input_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            last_ctrl_c: None,
             pending_approval: None,
             pending_secret: None,
             input_cursor: 0,
@@ -282,12 +310,26 @@ impl AppState {
     }
 
     pub fn submit_input(&mut self) {
+        self.submit_input_inner(false);
+    }
+
+    /// Interrupt any active turn and immediately send the composer text (steer).
+    pub fn steer_input(&mut self) {
+        self.submit_input_inner(true);
+    }
+
+    fn submit_input_inner(&mut self, steer: bool) {
         let raw = std::mem::take(&mut self.input);
         let raw = raw.trim();
         self.input_cursor = 0;
+        self.history_index = None;
+        self.history_draft.clear();
         self.completion.close();
         if raw.is_empty() {
             return;
+        }
+        if self.input_history.last().map(String::as_str) != Some(raw) {
+            self.input_history.push(raw.to_string());
         }
 
         if let Some(parsed) = commands::parse(raw) {
@@ -296,14 +338,36 @@ impl AppState {
             return;
         }
 
-        self.timeline.push(TimelineEntry::User(raw.to_string()));
+        if self.agent_busy {
+            if steer {
+                self.dashboard
+                    .actions
+                    .push_back(dashboard::DashboardAction::Interrupt);
+                self.agent_busy = false;
+                self.agent_started_at = None;
+                self.agent_status.clear();
+            } else {
+                self.queued_prompts.push_back(raw.to_string());
+                self.scroll_offset = 0;
+                return;
+            }
+        }
+
+        self.dispatch_prompt(raw.to_string());
+    }
+
+    fn dispatch_prompt(&mut self, prompt: String) {
+        self.timeline.push(TimelineEntry::User(prompt.clone()));
         if let Some(active) = self.config.active_model_ref() {
+            self.agent_busy = true;
+            self.agent_started_at = Some(Instant::now());
+            self.agent_status = format!("Thinking ({}:{})…", active.provider_id, active.model_id);
             self.dashboard
                 .actions
                 .push_back(dashboard::DashboardAction::Complete {
                     provider_id: active.provider_id,
                     model_id: active.model_id,
-                    prompt: raw.to_string(),
+                    prompt,
                 });
         } else if self.selected_provider_index().is_some() {
             self.timeline.push(TimelineEntry::System(
@@ -315,6 +379,25 @@ impl AppState {
             ));
         }
         self.scroll_offset = 0;
+    }
+
+    fn interrupt_agent(&mut self) {
+        if !self.agent_busy {
+            return;
+        }
+        self.dashboard
+            .actions
+            .push_back(dashboard::DashboardAction::Interrupt);
+        self.agent_busy = false;
+        self.agent_started_at = None;
+        self.agent_status.clear();
+        if let Some(first_queued) = self.queued_prompts.pop_front() {
+            if self.input.is_empty() {
+                self.input = first_queued;
+                self.input_cursor = self.input.len();
+            }
+            self.queued_prompts.clear();
+        }
     }
 
     /// Runs a resolved built-in command. Every arm returns without queuing a prompt, so a
@@ -329,6 +412,7 @@ impl AppState {
             "/agents" => self.run_agents(raw, args),
             "/model" => self.run_model(raw, args),
             "/permissions" => self.run_permissions(raw, args),
+            "/reload" => self.run_reload(raw, args),
             "/theme" => self.run_theme(args),
             "/skills" => self.run_skills(raw, args),
             "/clear" => {
@@ -531,6 +615,26 @@ impl AppState {
             );
         } else {
             self.push_usage("/skills [reload]");
+        }
+    }
+
+    fn run_reload(&mut self, raw: &str, args: &str) {
+        if args.is_empty() {
+            self.queue_action(
+                raw,
+                DashboardAction::ReloadConfig {
+                    validate_only: false,
+                },
+            );
+        } else if args.eq_ignore_ascii_case("validate") || args.eq_ignore_ascii_case("check") {
+            self.queue_action(
+                raw,
+                DashboardAction::ReloadConfig {
+                    validate_only: true,
+                },
+            );
+        } else {
+            self.push_usage("/reload [validate]");
         }
     }
 
@@ -780,6 +884,41 @@ impl AppState {
                     .selected_secret
                     .min(self.dashboard.secrets.len().saturating_sub(1));
             }
+            TuiEvent::ConfigReloaded(updated) => {
+                self.theme_slider = ThemeSliderState::new(updated.theme.clone());
+                self.config = updated;
+                self.notify(ToastNotification {
+                    title: "Config reloaded".into(),
+                    body: format!(
+                        "{} providers · {}",
+                        self.config.providers.len(),
+                        self.config.effective_permissions().display_badge()
+                    ),
+                });
+            }
+            TuiEvent::ConfigValidationAlert(message) => {
+                self.notify(ToastNotification {
+                    title: "Config validation issue".into(),
+                    body: message,
+                });
+            }
+            TuiEvent::Activity(status) => {
+                self.agent_busy = true;
+                if self.agent_started_at.is_none() {
+                    self.agent_started_at = Some(Instant::now());
+                }
+                self.agent_status = status;
+            }
+            TuiEvent::TurnFinished { interrupted } => {
+                self.agent_busy = false;
+                self.agent_started_at = None;
+                self.agent_status.clear();
+                if !interrupted {
+                    if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                        self.dispatch_prompt(next_prompt);
+                    }
+                }
+            }
             TuiEvent::SessionMessage { from, body } => {
                 self.timeline
                     .push(TimelineEntry::System(format!("Session {from}: {body}")));
@@ -930,11 +1069,168 @@ impl AppState {
         }
     }
 
+    fn handle_paste(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(prompt) = &mut self.pending_secret {
+            let clean = normalized.trim_end_matches('\n');
+            if !clean.is_empty() {
+                prompt.use_stored = false;
+                prompt.value.push_str(clean);
+                prompt.error = None;
+            }
+            return;
+        }
+        if self.modal != ActiveModal::None || self.pending_approval.is_some() {
+            return;
+        }
+        let cursor = self.cursor();
+        self.input.insert_str(cursor, &normalized);
+        self.input_cursor = cursor + normalized.len();
+        self.history_index = None;
+        self.refresh_completion();
+    }
+
+    fn matches_chord(spec: &str, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "alt+enter" => code == KeyCode::Enter && modifiers.contains(KeyModifiers::ALT),
+            "shift+enter" => code == KeyCode::Enter && modifiers.contains(KeyModifiers::SHIFT),
+            "ctrl+enter" => code == KeyCode::Enter && modifiers.contains(KeyModifiers::CONTROL),
+            "ctrl+j" => {
+                matches!(code, KeyCode::Char('j' | 'J'))
+                    && modifiers.contains(KeyModifiers::CONTROL)
+            }
+            "ctrl+s" => {
+                matches!(code, KeyCode::Char('s' | 'S'))
+                    && modifiers.contains(KeyModifiers::CONTROL)
+            }
+            "alt+s" => {
+                matches!(code, KeyCode::Char('s' | 'S')) && modifiers.contains(KeyModifiers::ALT)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_steer_key(&self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        Self::matches_chord(&self.config.keybindings.steer_send, code, modifiers)
+    }
+
+    fn is_newline_key(&self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        if self.is_steer_key(code, modifiers) {
+            return false;
+        }
+        Self::matches_chord(&self.config.keybindings.newline, code, modifiers)
+            || (code == KeyCode::Enter
+                && (modifiers.contains(KeyModifiers::ALT)
+                    || modifiers.contains(KeyModifiers::SHIFT)))
+            || (matches!(code, KeyCode::Char('j' | 'J'))
+                && modifiers.contains(KeyModifiers::CONTROL))
+    }
+
+    fn move_cursor_vertical(&mut self, down: bool) -> bool {
+        let cursor = self.cursor();
+        let lines: Vec<(usize, usize)> = {
+            let mut spans = Vec::new();
+            let mut start = 0usize;
+            for (idx, ch) in self.input.char_indices() {
+                if ch == '\n' {
+                    spans.push((start, idx));
+                    start = idx + 1;
+                }
+            }
+            spans.push((start, self.input.len()));
+            spans
+        };
+        if lines.len() <= 1 {
+            return false;
+        }
+        let line_idx = lines
+            .iter()
+            .position(|&(s, e)| cursor >= s && cursor <= e)
+            .unwrap_or(lines.len() - 1);
+        let target_idx = if down {
+            if line_idx + 1 >= lines.len() {
+                return false;
+            }
+            line_idx + 1
+        } else {
+            if line_idx == 0 {
+                return false;
+            }
+            line_idx - 1
+        };
+        let col_graphemes = self.input[lines[line_idx].0..cursor]
+            .graphemes(true)
+            .count();
+        let (ts, te) = lines[target_idx];
+        let target_offset = self.input[ts..te]
+            .grapheme_indices(true)
+            .nth(col_graphemes)
+            .map_or(te, |(rel, _)| ts + rel);
+        self.input_cursor = target_offset;
+        true
+    }
+
+    fn browse_history(&mut self, older: bool) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        if older {
+            let next = match self.history_index {
+                None => {
+                    self.history_draft = self.input.clone();
+                    self.input_history.len() - 1
+                }
+                Some(0) => 0,
+                Some(idx) => idx - 1,
+            };
+            self.history_index = Some(next);
+            self.input = self.input_history[next].clone();
+            self.input_cursor = self.input.len();
+        } else if let Some(idx) = self.history_index {
+            if idx + 1 >= self.input_history.len() {
+                self.history_index = None;
+                self.input = std::mem::take(&mut self.history_draft);
+            } else {
+                let next = idx + 1;
+                self.history_index = Some(next);
+                self.input = self.input_history[next].clone();
+            }
+            self.input_cursor = self.input.len();
+        }
+    }
+
+    fn line_bounds(&self, cursor: usize) -> (usize, usize) {
+        let start = self.input[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.input[cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |i| cursor + i);
+        (start, end)
+    }
+
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers, viewport: Rect) {
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+            let now = Instant::now();
+            let double_press = self
+                .last_ctrl_c
+                .is_some_and(|prev| now.duration_since(prev) <= Duration::from_secs(2));
+            self.last_ctrl_c = Some(now);
+            if !double_press && self.modal == ActiveModal::None && self.pending_secret.is_none() {
+                if !self.input.is_empty() {
+                    self.input.clear();
+                    self.input_cursor = 0;
+                    self.history_index = None;
+                    self.completion.close();
+                    return;
+                }
+                if self.agent_busy {
+                    self.interrupt_agent();
+                    return;
+                }
+            }
             self.should_quit = true;
             return;
         }
+        self.last_ctrl_c = None;
 
         if self.pending_secret.is_some() {
             self.handle_secret_prompt_key(code, modifiers);
@@ -989,6 +1285,9 @@ impl AppState {
             }
         }
 
+        let is_newline = self.is_newline_key(code, modifiers);
+        let is_steer = self.is_steer_key(code, modifiers);
+
         if let Some(popup) = &mut self.completion.popup {
             match code {
                 KeyCode::Up | KeyCode::Down => {
@@ -999,7 +1298,7 @@ impl AppState {
                     self.apply_completion();
                     return;
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !is_newline && !is_steer => {
                     let current = &self.input[popup.range.clone()];
                     let replacement = popup.replacement();
                     if current != replacement {
@@ -1017,6 +1316,65 @@ impl AppState {
         }
 
         let cursor = self.cursor();
+        // Force-send (steer) while the agent is busy: interrupts active turn and sends immediately.
+        if self.agent_busy && !self.input.trim().is_empty() && is_steer {
+            self.steer_input();
+            return;
+        }
+        // Configurable newline chord (default Alt+Enter, plus Shift+Enter / Ctrl+J / Ctrl+Enter).
+        if is_newline {
+            self.input.insert(cursor, '\n');
+            self.input_cursor = cursor + 1;
+            self.history_index = None;
+            self.completion.close();
+            return;
+        }
+
+        // Standard Readline / Emacs composer shortcuts.
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            match code {
+                KeyCode::Char('a' | 'A') => {
+                    self.input_cursor = self.line_bounds(cursor).0;
+                    return;
+                }
+                KeyCode::Char('e' | 'E') => {
+                    self.input_cursor = self.line_bounds(cursor).1;
+                    return;
+                }
+                KeyCode::Char('u' | 'U') => {
+                    let start = self.line_bounds(cursor).0;
+                    self.input.drain(start..cursor);
+                    self.input_cursor = start;
+                    self.refresh_completion();
+                    return;
+                }
+                KeyCode::Char('k' | 'K') => {
+                    let end = self.line_bounds(cursor).1;
+                    self.input.drain(cursor..end);
+                    self.input_cursor = cursor;
+                    self.refresh_completion();
+                    return;
+                }
+                KeyCode::Char('w' | 'W') => {
+                    let before = &self.input[..cursor];
+                    let trimmed = before.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+                    let start = trimmed.rfind(char::is_whitespace).map_or(0, |i| {
+                        i + trimmed[i..].chars().next().map_or(1, char::len_utf8)
+                    });
+                    let start = start.min(cursor);
+                    self.input.drain(start..cursor);
+                    self.input_cursor = start;
+                    self.refresh_completion();
+                    return;
+                }
+                KeyCode::Char('l' | 'L') => {
+                    self.scroll_offset = 0;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let prev = || {
             self.input[..cursor]
                 .grapheme_indices(true)
@@ -1031,11 +1389,32 @@ impl AppState {
         };
         self.input_cursor = match code {
             KeyCode::Enter => {
+                // Claude Code-style trailing `\` + Enter inserts a newline.
+                if self.input[..cursor].ends_with('\\') {
+                    self.input.replace_range(cursor - 1..cursor, "\n");
+                    self.input_cursor = cursor;
+                    self.completion.close();
+                    return;
+                }
                 self.submit_input();
                 return;
             }
+            KeyCode::Up => {
+                if !self.move_cursor_vertical(false) {
+                    self.browse_history(true);
+                }
+                self.refresh_completion();
+                return;
+            }
+            KeyCode::Down => {
+                if !self.move_cursor_vertical(true) {
+                    self.browse_history(false);
+                }
+                self.refresh_completion();
+                return;
+            }
             KeyCode::PageUp | KeyCode::PageDown => {
-                let area = view::timeline_area(viewport);
+                let area = view::timeline_area(viewport, self);
                 let view = TimelineView::new(&self.timeline, area.width, &self.palette());
                 let max = view.max_offset(area.height);
                 let page = usize::from(area.height.saturating_sub(1).max(1));
@@ -1047,20 +1426,26 @@ impl AppState {
                 return;
             }
             KeyCode::Esc => {
-                self.dismiss_toast(Instant::now());
+                if self.agent_busy {
+                    self.interrupt_agent();
+                } else {
+                    self.dismiss_toast(Instant::now());
+                }
                 return;
             }
-            KeyCode::Home => 0,
-            KeyCode::End => self.input.len(),
+            KeyCode::Home => self.line_bounds(cursor).0,
+            KeyCode::End => self.line_bounds(cursor).1,
             KeyCode::Left => prev(),
             KeyCode::Right => next(),
             KeyCode::Backspace => {
                 let start = prev();
                 self.input.drain(start..cursor);
+                self.history_index = None;
                 start
             }
             KeyCode::Delete => {
                 self.input.drain(cursor..next());
+                self.history_index = None;
                 cursor
             }
             KeyCode::Char(c)
@@ -1068,6 +1453,7 @@ impl AppState {
                     && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
             {
                 self.input.insert(cursor, c);
+                self.history_index = None;
                 cursor + c.len_utf8()
             }
             _ => return,
@@ -1135,12 +1521,22 @@ pub fn run_tui_with_dashboard(
     run(config, Some(events), Some(actions))
 }
 
-struct TerminalSession;
+struct TerminalSession {
+    enhanced_keys: bool,
+}
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        if self.enhanced_keys {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
     }
 }
 
@@ -1150,9 +1546,14 @@ fn run(
     actions: Option<std::sync::mpsc::Sender<dashboard::DashboardAction>>,
 ) -> io::Result<()> {
     enable_raw_mode()?;
-    let _session = TerminalSession;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    let enhanced_keys = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
+    let _session = TerminalSession { enhanced_keys };
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let mut state = AppState::new(config);
     let mut dirty = true;
@@ -1189,6 +1590,9 @@ fn run(
             }
         }
         dirty |= state.update_toasts(Instant::now());
+        if state.agent_busy {
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|frame| draw_ui(frame, &state))?;
         }
@@ -1205,6 +1609,10 @@ fn run(
                         key.modifiers,
                         Rect::new(0, 0, size.width, size.height),
                     );
+                    dirty = true;
+                }
+                Event::Paste(text) => {
+                    state.handle_paste(&text);
                     dirty = true;
                 }
                 Event::Resize(_, _) => dirty = true,

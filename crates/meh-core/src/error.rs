@@ -25,6 +25,9 @@ pub enum MehError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    #[error("operation interrupted by user")]
+    Interrupted,
+
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }

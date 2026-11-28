@@ -127,6 +127,17 @@ enum Commands {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// Validate or inspect merged global + project configuration
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Validate ~/.meh/config.toml and .meh/config.toml without modifying them
+    Validate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -199,6 +210,17 @@ mod usage_args_tests {
             "x"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn config_validate_subcommand_parses() {
+        let parsed = parse(&["config", "validate"]).expect("config validate should parse");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Config {
+                command: ConfigCommand::Validate
+            })
+        ));
     }
 }
 
@@ -328,6 +350,9 @@ fn main() -> Result<()> {
                 runtime::serve_mcp(config, allow_spawn, allow_session_send)?;
             }
         }
+        Some(Commands::Config {
+            command: ConfigCommand::Validate,
+        }) => runtime::validate_config(&cwd)?,
         None if cli.print => {
             runtime::print_completion(
                 &config,
