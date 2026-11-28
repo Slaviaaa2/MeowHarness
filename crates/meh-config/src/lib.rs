@@ -4,7 +4,10 @@ pub mod credentials;
 pub mod skills;
 pub mod startup;
 
-use meh_core::{MehError, ProviderConfig, Result, ThemeConfig};
+use meh_core::{
+    format_model_ref, MehError, ModelRef, PermissionMode, PermissionPolicy, ProviderConfig, Result,
+    ThemeConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -15,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     #[serde(default)]
     pub general: GeneralConfig,
+    #[serde(default)]
+    pub permissions: PermissionPolicy,
     #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
@@ -31,6 +36,9 @@ pub struct AppConfig {
 pub struct GeneralConfig {
     #[serde(default)]
     pub default_provider: Option<String>,
+    /// Canonical `provider_id:model_id` selection (takes precedence over per-provider `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub default_permission_mode: String,
     #[serde(default = "default_true")]
@@ -43,6 +51,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             default_provider: None,
+            default_model: None,
             default_permission_mode: default_permission_mode(),
             startup_usage_check: true,
             live_recovery_polling_secs: default_poll_secs(),
@@ -191,6 +200,79 @@ impl AppConfig {
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         self.write(path, false)?;
         Ok(())
+    }
+
+    /// Resolve the active `provider_id:model_id` selection across enabled providers.
+    pub fn active_model_ref(&self) -> Option<ModelRef> {
+        if let Some(parsed) = self
+            .general
+            .default_model
+            .as_deref()
+            .and_then(ModelRef::parse)
+        {
+            if self
+                .providers
+                .iter()
+                .any(|p| p.id == parsed.provider_id && p.enabled)
+            {
+                return Some(parsed);
+            }
+        }
+        let provider = self
+            .general
+            .default_provider
+            .as_deref()
+            .and_then(|id| self.providers.iter().find(|p| p.id == id && p.enabled))
+            .or_else(|| self.providers.iter().find(|p| p.enabled))?;
+        let model = provider
+            .default_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())?;
+        Some(ModelRef::new(&provider.id, model))
+    }
+
+    /// Update the active `provider_id:model_id` selection (and keep legacy fields synchronized).
+    pub fn set_active_model(&mut self, provider_id: &str, model_id: &str) -> bool {
+        let Some(provider) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id && p.enabled)
+        else {
+            return false;
+        };
+        provider.default_model = Some(model_id.to_string());
+        self.general.default_provider = Some(provider_id.to_string());
+        self.general.default_model = Some(format_model_ref(provider_id, model_id));
+        true
+    }
+
+    /// Effective permission policy merging `general.default_permission_mode` with `[permissions]`.
+    pub fn effective_permissions(&self) -> PermissionPolicy {
+        let raw = self.general.default_permission_mode.trim();
+        if raw.eq_ignore_ascii_case("plan") {
+            let mut policy = PermissionPolicy::read_only_plan();
+            for (k, v) in &self.permissions.tool_overrides {
+                policy.set_override_for_key(k, *v);
+            }
+            if self.permissions.external_tools != meh_core::ToolPermissionOverride::Inherit {
+                policy.external_tools = self.permissions.external_tools;
+            }
+            if self.permissions.acp_tools != meh_core::ToolPermissionOverride::Inherit {
+                policy.acp_tools = self.permissions.acp_tools;
+            }
+            return policy;
+        }
+        let mut policy = self.permissions.clone();
+        if let Some(mode) = PermissionMode::parse(raw) {
+            policy.mode = mode;
+        }
+        policy
+    }
+
+    /// Store a permission policy and synchronize `general.default_permission_mode`.
+    pub fn set_permissions(&mut self, policy: PermissionPolicy) {
+        self.general.default_permission_mode = policy.mode.canonical_name().to_string();
+        self.permissions = policy;
     }
 
     fn load(path: &Path, initialize: bool) -> Result<Self> {

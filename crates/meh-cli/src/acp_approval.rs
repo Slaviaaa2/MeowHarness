@@ -3,13 +3,36 @@ use agent_client_protocol::v1::schema::{
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome,
 };
+use meh_core::PermissionDecision;
 use meh_providers::acp::PermissionHandler;
 use meh_tui::TuiEvent;
-use std::sync::mpsc::{self, Sender};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    mpsc::{self, Sender},
+    Arc,
+};
+
+pub const ACP_ASK: u8 = 0;
+pub const ACP_ALLOW: u8 = 1;
+pub const ACP_DENY: u8 = 2;
+
+pub fn encode_decision(decision: PermissionDecision) -> u8 {
+    match decision {
+        PermissionDecision::Ask => ACP_ASK,
+        PermissionDecision::Allow => ACP_ALLOW,
+        PermissionDecision::Deny => ACP_DENY,
+    }
+}
 
 pub struct TuiPermissionHandler {
     pub tx: Sender<TuiEvent>,
-    pub plan_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub decision: Arc<AtomicU8>,
+}
+
+impl TuiPermissionHandler {
+    pub fn new(tx: Sender<TuiEvent>, decision: Arc<AtomicU8>) -> Self {
+        Self { tx, decision }
+    }
 }
 
 impl PermissionHandler for TuiPermissionHandler {
@@ -31,8 +54,17 @@ impl PermissionHandler for TuiPermissionHandler {
             .options
             .iter()
             .find(|option| option.kind == PermissionOptionKind::AllowOnce);
-        if self.plan_mode.load(std::sync::atomic::Ordering::Acquire) || allow.is_none() {
+        let Some(allow) = allow else {
             return RequestPermissionResponse::new(reject());
+        };
+        match self.decision.load(Ordering::Acquire) {
+            ACP_DENY => return RequestPermissionResponse::new(reject()),
+            ACP_ALLOW => {
+                return RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                    SelectedPermissionOutcome::new(allow.option_id.clone()),
+                ));
+            }
+            _ => {}
         }
         let arguments = match serde_json::to_string_pretty(&request.tool_call) {
             Ok(value) => value,
@@ -57,7 +89,7 @@ impl PermissionHandler for TuiPermissionHandler {
             && rx.recv().unwrap_or(false);
         let outcome = if approved {
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                allow.unwrap().option_id.clone(),
+                allow.option_id.clone(),
             ))
         } else {
             reject()
@@ -216,11 +248,8 @@ mod tests {
     fn routes_details_and_one_time_choice() {
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            TuiPermissionHandler {
-                tx,
-                plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }
-            .decide(request(options()))
+            TuiPermissionHandler::new(tx, Arc::new(AtomicU8::new(ACP_ASK)))
+                .decide(request(options()))
         });
         match rx.recv().unwrap() {
             TuiEvent::ToolApproval {
@@ -243,11 +272,8 @@ mod tests {
     fn user_denial_selects_reject_once() {
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            TuiPermissionHandler {
-                tx,
-                plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }
-            .decide(request(options()))
+            TuiPermissionHandler::new(tx, Arc::new(AtomicU8::new(ACP_ASK)))
+                .decide(request(options()))
         });
         if let TuiEvent::ToolApproval { reply, .. } = rx.recv().unwrap() {
             reply.send(false).unwrap();
@@ -262,14 +288,17 @@ mod tests {
     #[test]
     fn plan_decline_and_persistent_only_never_grant() {
         let (tx, rx) = mpsc::channel();
-        let plan = TuiPermissionHandler {
-            tx: tx.clone(),
-            plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        }
-        .decide(request(options()));
+        let plan = TuiPermissionHandler::new(tx.clone(), Arc::new(AtomicU8::new(ACP_DENY)))
+            .decide(request(options()));
         assert_eq!(
             plan.outcome,
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("no"))
+        );
+        let auto = TuiPermissionHandler::new(tx.clone(), Arc::new(AtomicU8::new(ACP_ALLOW)))
+            .decide(request(options()));
+        assert_eq!(
+            auto.outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("yes"))
         );
         let forever = request(vec![PermissionOption::new(
             "forever",
@@ -277,23 +306,17 @@ mod tests {
             PermissionOptionKind::AllowAlways,
         )]);
         assert_eq!(
-            TuiPermissionHandler {
-                tx: tx.clone(),
-                plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-            }
-            .decide(forever)
-            .outcome,
+            TuiPermissionHandler::new(tx.clone(), Arc::new(AtomicU8::new(ACP_ASK)))
+                .decide(forever)
+                .outcome,
             RequestPermissionOutcome::Cancelled
         );
         assert!(rx.try_recv().is_err());
         drop(rx);
         assert_eq!(
-            TuiPermissionHandler {
-                tx,
-                plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-            }
-            .decide(request(options()))
-            .outcome,
+            TuiPermissionHandler::new(tx, Arc::new(AtomicU8::new(ACP_ASK)))
+                .decide(request(options()))
+                .outcome,
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("no"))
         );
     }

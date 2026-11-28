@@ -189,14 +189,7 @@ impl ProviderAdapter for AcpAgentAdapter {
             .config
             .default_model
             .iter()
-            .map(|id| ModelInfo {
-                id: id.clone(),
-                display_name: None,
-                context_window: None,
-                supports_tools: false,
-                supports_vision: false,
-                supports_reasoning: false,
-            })
+            .map(meh_core::model_info)
             .collect())
     }
     fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {

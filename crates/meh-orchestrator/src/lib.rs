@@ -3,24 +3,18 @@
 pub mod goal_driver;
 pub mod goal_store;
 pub mod ipc;
+pub mod secrets;
 pub mod supervisor;
 pub mod tool_loop;
 pub mod tools;
 
 use meh_core::{GoalPhase, GoalState};
+pub use meh_core::{
+    PermissionDecision, PermissionMode, PermissionPolicy, ToolAccess, ToolPermissionOverride,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
-
-/// Interactive permission policy for file/shell tool calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionMode {
-    Ask,
-    AutoEdit,
-    Plan,
-    FullAuto,
-}
 
 /// Cross-provider subagent spawn specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]

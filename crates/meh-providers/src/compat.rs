@@ -441,14 +441,7 @@ fn parse_retry_after(value: &str, now: i64) -> Option<u64> {
 }
 
 fn model(id: &str) -> ModelInfo {
-    ModelInfo {
-        id: id.into(),
-        display_name: None,
-        context_window: None,
-        supports_tools: false,
-        supports_vision: false,
-        supports_reasoning: false,
-    }
+    meh_core::model_info(id)
 }
 fn encode_messages(messages: &[ConversationMessage], anthropic: bool) -> Result<Vec<Value>> {
     if messages.is_empty() {

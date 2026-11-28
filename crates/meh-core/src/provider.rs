@@ -122,7 +122,7 @@ pub enum StartupProviderState {
 }
 
 /// Metadata for a model exposed by a provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub display_name: Option<String>,
@@ -130,4 +130,8 @@ pub struct ModelInfo {
     pub supports_tools: bool,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<crate::model_catalog::ModelPricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }

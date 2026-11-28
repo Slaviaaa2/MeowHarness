@@ -49,8 +49,8 @@ meh
 # Sign in with ChatGPT OAuth (or use /login inside the TUI for all 9 provider templates)
 meh login chatgpt
 
-# Run a single non-interactive prompt
-meh -p --provider openai --model gpt-4.1 "Summarize src/main.rs"
+# Run a single non-interactive prompt (supports `provider:model` syntax)
+meh -p --model openai:gpt-4.1 "Summarize src/main.rs"
 meh -p --output-format json "List TODOs in this repo"
 
 # Inspect live provider health, quotas, and reset logs
@@ -75,9 +75,12 @@ meh mcp serve
   - Live quota windows & banked reset ticket redemption for Claude (`cedar_ember`) and Codex/ChatGPT (`wham`), plus HTTP rate-limit header tracking (`x-ratelimit-*`, `anthropic-ratelimit-*`).
   - Startup diff highlights providers that recovered since the previous session (`RecoveredSinceLastSession`), and mid-session monitoring pops live toast alerts on unexpected resets (`SpecialDetected`).
   - Every manual, scheduled, and detected reset is logged to SQLite (`~/.meh/history.db`).
-- **Sakura Blush TUI & `/theme` Sliders**: Scrollable timeline, inline tool approval cards, `@file` & `/command` fuzzy autocomplete, `/diff` / `/undo` checkpoints, and live HSL slider theme customizer.
-- **Agentic Harness**:
-  - Built-in file/search/shell tools with permission modes (`ask`, `auto-edit`, `plan`, `full-auto`).
+- **Sakura Blush TUI & Interactive Modals**:
+  - Scrollable timeline, auto-follow list scrolling in compact terminals, inline tool approval cards, `@file` / `/command` / model (`provider:model`) & argument autocomplete (`Tab` or `Enter`), `/diff` / `/undo` checkpoints, and live HSL `/theme` slider customizer.
+  - Categorized `/model` picker grouped by provider with API input/output/cache pricing, context window, and capability details.
+- **Agentic Harness & Security**:
+  - Built-in file/search/shell tools with 3 standard permission modes (**Ask Me**, **Auto Approve**, **Full Access**) plus per-tool overrides in `/permissions` (**Standard** & **Advanced** tabs).
+  - Zero-exposure secret vault (`/secrets` & `request_secret` tool): enter temporary (`once` / `session`) or `persistent` credentials (e.g., `sudo` passwords, tokens) in a masked prompt without ever revealing values to the LLM; secrets are injected only into shell child processes (`MEH_SECRET_*` or `0600` temp file `MEH_SECRET_FILE_*`) and automatically redacted from stdout/stderr.
   - Autonomous `/goal` loop with verification retries, rate-limit failover, and auto-resume.
   - Cross-provider subagents (`/agents run <provider>[:<model>] <prompt>`), cross-session IPC (`/sessions`), and `.agents` / `.meh` skills & instructions (`MEOW.md`, `AGENTS.md`, `CLAUDE.md`).
   - Native **ACP** client & server (`meh --acp`) and **MCP** client & server (`meh mcp serve` over stdio or loopback Streamable HTTP).

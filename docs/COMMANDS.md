@@ -10,9 +10,9 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 | --- | --- |
 | `-p, --print` | Run a single prompt non-interactively and exit (interactive tool approvals are denied) |
 | `--provider <ID>` | Override active provider ID |
-| `--model <MODEL>` | Override active model ID |
-| `--permission-mode <MODE>` | Override tool permission policy: `ask`, `auto-edit`, `plan`, `full-auto` (also accepts `_` variants) |
-| `--output-format <FMT>` | Output format for `-p`: `text` (default) or `json` (`{"provider","model","text","usage"}`) |
+| `--model <SPEC>` | Override active model (`<model>` or `<provider>:<model>`) |
+| `--permission-mode <MODE>` | Override tool permission mode: `ask` (`ask-me`), `auto-approve` (`auto-edit`), `full-access` (`full-auto`), or legacy `plan` |
+| `--output-format <FMT>` | Output format for `-p`: `text` (default) or `json` (`{"provider","model","model_ref","text","usage"}`) |
 | `--acp` | Run `meh` as an Agent Client Protocol (ACP) server over stdio |
 | `-h, --help` / `-V, --version` | Print help or version |
 
@@ -48,11 +48,11 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 | --- | --- | --- |
 | `/login` | `/add-provider`, `/auth` | Open the 9-template provider onboarding wizard |
 | `/providers` | `/p` | Browse providers, status, recovery state, and switch models |
-| `/model [<provider>:]<model>` | `/m` | Show or switch active provider/model for the current session |
+| `/model [<provider>:]<model>` | `/m` | Open the categorized model picker (with API pricing & specs) or switch directly to `provider:model` |
 | `/usage` | `/u`, `/limits` | View quota windows, reset tickets (`[r]` to redeem), and reset logs |
 | `/usage record-ticket <provider> <label> [note]` | — | Log an externally used reset ticket locally |
 | `/history` | `/stats`, `/tokens` | View token totals, provider/model breakdowns, and past sessions |
-| `/theme` | `/color` | Open live HSL slider-bar theme customizer |
+| `/theme [preset]` | `/color` | Open live HSL slider-bar theme customizer or apply a named preset |
 | `/goal <objective> --verify <cmd>` | `/g` | Start an autonomous verified goal loop |
 | `/goal resume <id>` / `/goal status` | `/g ...` | Resume or list saved project goals |
 | `/sessions` | `/sess` | Inspect live `meh` sessions and send messages (warns on same-repo conflict) |
@@ -60,12 +60,13 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 | `/skills [reload]` | `/sk` | List or reload skills from `~/.agents/`, `~/.meh/`, and `.meh/` |
 | `/mcp` | — | List configured MCP servers (secrets redacted) and connected tools |
 | `/acp` | — | List configured ACP agents and status |
-| `/permissions [ask\|auto-edit\|plan\|full-auto]` | `/mode` | Show or switch live tool permission mode |
+| `/permissions [ask\|auto-approve\|full-access]` | `/mode` | Open the interactive Permissions modal (**Standard** 3 modes + **Advanced** per-tool rules) or set mode directly |
+| `/secrets` | `/secret`, `/vault` | Manage temporary (`once`/`session`) and `persistent` zero-exposure secrets injected into shell commands |
 | `/compact` | — | Summarize older conversation turns (preserves tool-call/result pairs) |
 | `/context` | — | Show loaded instruction docs, skills, prompt size, turns, and MCP tool count |
 | `/diff` / `/undo` | — | Inspect or revert the latest file checkpoint |
 | `/clear` | — | Clear timeline and conversation history |
-| `/help` | `/?` | Show command reference and keybindings |
+| `/help` | `/?` | Interactive command launcher and keybindings reference |
 | `/quit` | `/exit`, `/q` | Save provider snapshot and exit |
 
 ### `/login` Templates

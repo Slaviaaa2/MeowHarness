@@ -1,6 +1,9 @@
-//! Bounded structured tool-call loop; the host owns approval decisions.
-use crate::tools::{definitions, PermissionDecision, ToolEngine};
-use meh_core::{MehError, Result, TokenUsage};
+//! Bounded structured tool-call loop; the host owns approval and secret-entry decisions.
+use crate::{
+    secrets::{SecretGrant, SecretPromptRequest},
+    tools::{definitions, PermissionDecision, ToolEngine},
+};
+use meh_core::{validate_secret_name, MehError, Result, SecretDelivery, SecretScope, TokenUsage};
 use meh_providers::{ConversationMessage, ConversationRequest, ProviderAdapter, ToolCall};
 
 /// External tool client retained for the duration of a conversation.
@@ -62,9 +65,33 @@ pub fn run_with_external_streamed(
     request: &mut ConversationRequest,
     engine: &mut ToolEngine,
     max_turns: usize,
+    approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    external: Option<&dyn ExternalTools>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<ToolLoopResult> {
+    run_with_external_streamed_and_secrets(
+        adapter,
+        request,
+        engine,
+        max_turns,
+        approve,
+        external,
+        on_text,
+        &mut |_| SecretGrant::Declined,
+    )
+}
+
+/// Run the tool loop with interactive tool approval and zero-exposure `request_secret` handling.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_external_streamed_and_secrets(
+    adapter: &dyn ProviderAdapter,
+    request: &mut ConversationRequest,
+    engine: &mut ToolEngine,
+    max_turns: usize,
     mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
     external: Option<&dyn ExternalTools>,
     on_text: &mut dyn FnMut(&str),
+    on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
 ) -> Result<ToolLoopResult> {
     let mut definitions = definitions();
     if let Some(client) = external {
@@ -103,7 +130,9 @@ pub fn run_with_external_streamed(
             let result = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .map_err(|e| format!("invalid tool arguments: {e}"))
                 .and_then(|args| {
-                    if let Some(decision) = engine.decision_for(&call.name) {
+                    if call.name == "request_secret" {
+                        handle_request_secret(&args, engine, on_secret)
+                    } else if let Some(decision) = engine.decision_for(&call.name) {
                         let approved = decision == PermissionDecision::Ask && approve(&call, &args);
                         engine
                             .execute(&call.name, &args, approved)
@@ -150,6 +179,79 @@ pub fn run_with_external_streamed(
         provider: adapter.id().into(),
         message: "tool turn limit reached".into(),
     })
+}
+
+fn handle_request_secret(
+    args: &serde_json::Value,
+    engine: &mut ToolEngine,
+    on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
+) -> std::result::Result<String, String> {
+    let name = args
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| validate_secret_name(s))
+        .ok_or_else(|| {
+            "invalid or missing secret `name` (use ASCII letters, digits, _ or -)".to_string()
+        })?;
+    let prompt = args
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `prompt` explaining why the secret is needed".to_string())?;
+    let delivery = match args.get("delivery").and_then(serde_json::Value::as_str) {
+        Some(raw) => SecretDelivery::parse(raw)
+            .ok_or_else(|| "invalid `delivery` (expected `env` or `file`)".to_string())?,
+        None => SecretDelivery::Env,
+    };
+    let suggested_scope = match args.get("scope").and_then(serde_json::Value::as_str) {
+        Some(raw) => SecretScope::parse(raw).ok_or_else(|| {
+            "invalid `scope` (expected `once`, `session`, or `persistent`)".to_string()
+        })?,
+        None => SecretScope::Once,
+    };
+    let req = SecretPromptRequest {
+        name: name.to_string(),
+        prompt: prompt.to_string(),
+        suggested_scope,
+        delivery,
+        has_stored_persistent: engine.secrets().has_persistent(name),
+    };
+    let meta = match on_secret(&req) {
+        SecretGrant::Declined => return Err("Secret request was declined by user.".into()),
+        SecretGrant::UseStored { delivery } => engine
+            .secrets_mut()
+            .activate_persistent(name, delivery, prompt)
+            .map_err(|e| e.to_string())?,
+        SecretGrant::Provided {
+            value,
+            scope,
+            delivery,
+        } => engine
+            .secrets_mut()
+            .store(name, value.as_str(), scope, delivery, prompt)
+            .map_err(|e| e.to_string())?,
+    };
+    let usage_hint = match meta.delivery {
+        SecretDelivery::Env => format!(
+            "Injected into shell commands as ${}. The value is never shown to the assistant.",
+            meta.env_var
+        ),
+        SecretDelivery::File => format!(
+            "Written to a private 0600 temp file at ${} for shell commands (e.g. `sudo -S -p '' <cmd> < \"${}\"`).",
+            meta.env_var, meta.env_var
+        ),
+    };
+    Ok(serde_json::json!({
+        "status": "granted",
+        "name": meta.name,
+        "scope": meta.scope.short_label(),
+        "delivery": meta.delivery.label(),
+        "env_var": meta.env_var,
+        "usage_hint": usage_hint,
+    })
+    .to_string())
 }
 
 #[cfg(test)]
@@ -259,6 +361,116 @@ mod tests {
         assert_eq!(deltas, ["done"]);
         assert_eq!(approvals, 1);
         assert_eq!(std::fs::read(root.join("a")).unwrap(), b"value");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn request_secret_injects_into_shell_redacts_output_and_expires_once() {
+        use crate::secrets::SecretGrant;
+        use meh_core::{SecretDelivery, SecretScope};
+        struct SecretFlowMock(ProviderConfig);
+        impl ProviderAdapter for SecretFlowMock {
+            fn config(&self) -> &ProviderConfig {
+                &self.0
+            }
+            fn health_check(&self) -> Result<ProviderStatus> {
+                Ok(ProviderStatus::Ready)
+            }
+            fn list_models(&self) -> Result<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            fn complete(
+                &self,
+                _: meh_providers::CompletionRequest,
+            ) -> Result<meh_providers::CompletionResponse> {
+                unreachable!()
+            }
+            fn complete_conversation(
+                &self,
+                req: ConversationRequest,
+                _: &[meh_providers::ToolDefinition],
+            ) -> Result<meh_providers::CompletionResponse> {
+                let calls = match req.messages.len() {
+                    1 => vec![ToolCall {
+                        id: "c1".into(),
+                        name: "request_secret".into(),
+                        arguments: r#"{"name":"sudo_password","prompt":"Need sudo","delivery":"file","scope":"once"}"#.into(),
+                    }],
+                    3 => vec![ToolCall {
+                        id: "c2".into(),
+                        name: "shell".into(),
+                        arguments: r#"{"command":"cat \"$MEH_SECRET_FILE_SUDO_PASSWORD\""}"#.into(),
+                    }],
+                    5 => vec![ToolCall {
+                        id: "c3".into(),
+                        name: "shell".into(),
+                        arguments: r#"{"command":"printf '%s' \"${MEH_SECRET_FILE_SUDO_PASSWORD:-UNSET}\""}"#.into(),
+                    }],
+                    _ => vec![],
+                };
+                Ok(meh_providers::CompletionResponse {
+                    text: if calls.is_empty() {
+                        "done".into()
+                    } else {
+                        String::new()
+                    },
+                    usage: TokenUsage::default(),
+                    provider_items: vec![],
+                    tool_calls: calls,
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("meh-secret-loop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let config = ProviderConfig {
+            id: "mock".into(),
+            display_name: "mock".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: AuthMethod::None,
+            reset_ticket_supported: false,
+        };
+        let mut engine = ToolEngine::new(&root, crate::PermissionMode::FullAccess).unwrap();
+        let mut request = ConversationRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![ConversationMessage::User {
+                text: "run sudo".into(),
+            }],
+        };
+        let result = run_with_external_streamed_and_secrets(
+            &SecretFlowMock(config),
+            &mut request,
+            &mut engine,
+            6,
+            |_, _| true,
+            None,
+            &mut |_| {},
+            &mut |req| {
+                assert_eq!(req.name, "sudo_password");
+                assert_eq!(req.delivery, SecretDelivery::File);
+                SecretGrant::Provided {
+                    value: zeroize::Zeroizing::new("hunter2-secret".into()),
+                    scope: SecretScope::Once,
+                    delivery: SecretDelivery::File,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result.text, "done");
+        let serialized = format!("{:?}", result.messages);
+        assert!(
+            !serialized.contains("hunter2-secret"),
+            "secret leaked into LLM transcript: {serialized}"
+        );
+        assert!(serialized.contains("MEH_SECRET_FILE_SUDO_PASSWORD"));
+        assert!(serialized.contains("[REDACTED]"));
+        assert!(serialized.contains("UNSET"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -424,11 +636,23 @@ mod external_tests {
             reset_ticket_supported: false,
         };
         let client = MockMcp(AtomicUsize::new(0));
-        for (mode, answer, expected) in [
-            (crate::PermissionMode::Plan, true, false),
-            (crate::PermissionMode::Ask, false, false),
-            (crate::PermissionMode::Ask, true, true),
-            (crate::PermissionMode::FullAuto, false, true),
+        for (policy, answer, expected) in [
+            (crate::PermissionPolicy::read_only_plan(), true, false),
+            (
+                crate::PermissionPolicy::from_mode(crate::PermissionMode::Ask),
+                false,
+                false,
+            ),
+            (
+                crate::PermissionPolicy::from_mode(crate::PermissionMode::Ask),
+                true,
+                true,
+            ),
+            (
+                crate::PermissionPolicy::from_mode(crate::PermissionMode::FullAccess),
+                false,
+                true,
+            ),
         ] {
             let before = client.0.load(Ordering::SeqCst);
             let mut request = ConversationRequest {
@@ -436,7 +660,7 @@ mod external_tests {
                 system_prompt: None,
                 messages: vec![ConversationMessage::User { text: "run".into() }],
             };
-            let mut engine = ToolEngine::new(&root, mode).unwrap();
+            let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
             let result = run_with_external(
                 &MockProvider(config.clone()),
                 &mut request,

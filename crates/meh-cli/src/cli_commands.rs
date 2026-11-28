@@ -12,15 +12,36 @@ pub fn print_completion(
     prompt: &str,
     json: bool,
 ) -> anyhow::Result<()> {
-    let id = provider
-        .or(config.general.default_provider.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("No provider selected"))?;
+    let (resolved_provider, resolved_model): (String, Option<String>) = match (provider, model) {
+        (None, Some(spec)) => {
+            let ids: Vec<&str> = config.providers.iter().map(|p| p.id.as_str()).collect();
+            if let Some(mref) =
+                meh_core::ModelRef::resolve(spec, &ids, config.general.default_provider.as_deref())
+            {
+                (mref.provider_id, Some(mref.model_id))
+            } else {
+                anyhow::bail!("No provider selected");
+            }
+        }
+        (Some(p), m) => (p.to_string(), m.map(str::to_string)),
+        (None, None) => {
+            if let Some(active) = config.active_model_ref() {
+                (active.provider_id, Some(active.model_id))
+            } else if let Some(p) = config.general.default_provider.as_deref() {
+                (p.to_string(), None)
+            } else {
+                anyhow::bail!("No provider selected");
+            }
+        }
+    };
+    let id = resolved_provider.as_str();
     let cfg = config
         .providers
         .iter()
         .find(|p| p.id == id && p.enabled)
         .ok_or_else(|| anyhow::anyhow!("Provider {id} is not enabled"))?;
-    let model = model
+    let model = resolved_model
+        .as_deref()
         .or(cfg.default_model.as_deref())
         .ok_or_else(|| anyhow::anyhow!("No model selected"))?;
     let cwd = std::env::current_dir()?;
@@ -37,12 +58,24 @@ pub fn print_completion(
     if json {
         println!(
             "{}",
-            serde_json::json!({"provider": id, "model": model, "text": response.text, "usage": response.usage})
+            serde_json::json!({
+                "provider": id,
+                "model": model,
+                "model_ref": meh_core::format_model_ref(id, model),
+                "text": response.text,
+                "usage": response.usage
+            })
         );
     } else {
         println!("{}", response.text);
     }
-    history.record(id, model, response.usage)?;
+    history.record_with_cost(
+        id,
+        model,
+        response.usage,
+        meh_core::estimate_cost_usd(model, &response.usage),
+        meh_core::is_plan_covered_kind(cfg.kind),
+    )?;
     history.finish()?;
     Ok(())
 }

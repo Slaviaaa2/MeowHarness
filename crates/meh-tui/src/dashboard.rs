@@ -1,9 +1,12 @@
-//! View state and requests for provider, usage and history overlays.
-use crate::{ActiveModal, AppState};
+//! View state and requests for interactive modals (`/providers`, `/model`, `/permissions`,
+//! `/usage`, `/history`, `/sessions`, `/login`, `/help`).
+use crate::{commands, ActiveModal, AppState};
 use crossterm::event::KeyCode;
 use meh_core::{
-    HistorySummary, ModelInfo, ProviderStatus, ResetEvent, ResetEventKind, StartupProviderState,
-    UsageSnapshot,
+    default_models_for_kind, enrich_model_info, format_model_ref, model_info, validate_secret_name,
+    HistorySummary, ModelInfo, PermissionMode, PermissionPolicy, ProviderConfig, ProviderKind,
+    ProviderStatus, ResetEvent, ResetEventKind, SecretDelivery, SecretMetadata, SecretScope,
+    StartupProviderState, UsageSnapshot, MANAGED_TOOLS,
 };
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
@@ -33,12 +36,51 @@ impl Drop for LoginSubmission {
     }
 }
 
+/// Masked secret submission from the `/secrets` modal. Value is zeroized on drop and redacted in Debug.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SecretSubmission {
+    pub name: String,
+    pub value: String,
+    pub scope: SecretScope,
+    pub delivery: SecretDelivery,
+    pub prompt: String,
+}
+impl std::fmt::Debug for SecretSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretSubmission")
+            .field("name", &self.name)
+            .field("value", &"[redacted]")
+            .field("scope", &self.scope)
+            .field("delivery", &self.delivery)
+            .field("prompt", &self.prompt)
+            .finish()
+    }
+}
+impl Drop for SecretSubmission {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
     /// Clear the runtime conversation history for this session.
     ClearConversation,
-    /// Normalized mode: "ask" | "auto_edit" | "plan" | "full_auto".
-    SetPermissionMode(String),
+    /// Update the active permission policy (base mode + per-tool overrides).
+    SetPermissionPolicy(PermissionPolicy),
+    /// Notify the runtime when the active `provider_id:model_id` selection changes.
+    SelectModel {
+        provider_id: String,
+        model_id: String,
+    },
+    /// Refresh non-secret metadata for active & persistent secrets.
+    RefreshSecrets,
+    /// Store a temporary or persistent secret directly from `/secrets`.
+    SaveSecret(SecretSubmission),
+    /// Delete a secret from session memory and persistent credential store.
+    DeleteSecret {
+        name: String,
+    },
     ShowSkills {
         reload: bool,
     },
@@ -112,6 +154,26 @@ pub struct DashboardData {
     pub history_daily: Vec<meh_storage::DailyUsagePoint>,
 }
 
+/// A single row rendered in the `/model` categorized picker.
+#[derive(Debug, Clone)]
+pub enum ModelPickerRow {
+    Category {
+        provider_id: String,
+        display_name: String,
+        kind_label: &'static str,
+        status: String,
+        enabled: bool,
+        model_count: usize,
+    },
+    Model {
+        provider_id: String,
+        provider_kind: ProviderKind,
+        provider_enabled: bool,
+        model: ModelInfo,
+        is_active: bool,
+    },
+}
+
 #[derive(Default)]
 pub struct DashboardState {
     pub statuses: HashMap<String, ProviderStatus>,
@@ -139,6 +201,24 @@ pub struct DashboardState {
     pub sessions: Vec<SessionInfo>,
     pub selected_remote_session: usize,
     pub session_message: Option<String>,
+    /// `/model` picker state.
+    pub model_picker_index: usize,
+    pub model_filter: String,
+    pub model_picker_error: Option<String>,
+    /// `/permissions` modal state (`0` = Standard, `1` = Advanced).
+    pub permissions_tab: usize,
+    pub permissions_draft: PermissionPolicy,
+    pub permissions_mode_cursor: usize,
+    pub permissions_tool_cursor: usize,
+    pub permissions_error: Option<String>,
+    /// `/help` interactive command launcher cursor.
+    pub help_selected: usize,
+    /// `/secrets` vault modal state.
+    pub secrets: Vec<SecretMetadata>,
+    pub selected_secret: usize,
+    pub secret_form: Option<SecretSubmission>,
+    pub secret_field: usize,
+    pub secret_error: Option<String>,
 }
 
 impl DashboardState {
@@ -179,9 +259,186 @@ pub const TEMPLATES: [&str; 9] = [
     "Custom CLI",
 ];
 
+pub fn template_provider_kind(template: usize) -> ProviderKind {
+    match template {
+        0 => ProviderKind::OpenAiCompat,
+        1 => ProviderKind::AnthropicCompat,
+        2 => ProviderKind::ClaudeCli,
+        3 => ProviderKind::ChatGptOAuth,
+        4 => ProviderKind::CodexCli,
+        5 => ProviderKind::Grok,
+        6 => ProviderKind::Gemini,
+        7 => ProviderKind::AcpAgent,
+        _ => ProviderKind::CustomCli,
+    }
+}
+
+/// Suggest the best matching model ID for `/login`'s Default model field.
+pub fn login_model_suggestion(template: usize, input: &str) -> Option<String> {
+    let models = default_models_for_kind(template_provider_kind(template));
+    if models.is_empty() {
+        return None;
+    }
+    let q = input.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(models[0].id.clone());
+    }
+    models
+        .iter()
+        .find(|m| m.id.to_ascii_lowercase().starts_with(&q) && m.id.to_ascii_lowercase() != q)
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.id.to_ascii_lowercase().contains(&q) && m.id.to_ascii_lowercase() != q)
+        })
+        .map(|m| m.id.clone())
+}
+
+/// Effective list of models for a provider: live discovered models (enriched with catalog metadata),
+/// or the configured default plus well-known defaults for that provider kind when not yet discovered.
+pub fn catalog_models_for_provider(
+    provider: &ProviderConfig,
+    discovered: Option<&[ModelInfo]>,
+) -> Vec<ModelInfo> {
+    let mut out: Vec<ModelInfo> = match discovered {
+        Some(models) if !models.is_empty() => {
+            models.iter().cloned().map(enrich_model_info).collect()
+        }
+        _ => default_models_for_kind(provider.kind),
+    };
+    if let Some(default_id) = provider
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if !out.iter().any(|m| m.id == default_id) {
+            out.insert(0, model_info(default_id));
+        }
+    }
+    out
+}
+
+pub fn provider_status_label(d: &DashboardState, provider: &ProviderConfig) -> String {
+    if !provider.enabled {
+        return "Disabled".into();
+    }
+    if matches!(
+        d.startup.get(&provider.id),
+        Some(StartupProviderState::RecoveredSinceLastSession { .. })
+    ) {
+        return "Recovered".into();
+    }
+    match d.statuses.get(&provider.id) {
+        Some(ProviderStatus::Ready) => "Ready".into(),
+        Some(ProviderStatus::RateLimited { .. }) => "RateLimited".into(),
+        Some(ProviderStatus::AuthExpired { .. }) => "AuthExpired".into(),
+        Some(ProviderStatus::Offline { .. }) => "Offline".into(),
+        Some(ProviderStatus::Disabled) => "Disabled".into(),
+        None => "Unknown".into(),
+    }
+}
+
+/// Build the categorized rows displayed in `/model`, filtered by `state.dashboard.model_filter`.
+pub fn model_picker_rows(state: &AppState) -> Vec<ModelPickerRow> {
+    let query = state.dashboard.model_filter.trim().to_ascii_lowercase();
+    let active = state.config.active_model_ref();
+    let mut rows = Vec::new();
+    for provider in &state.config.providers {
+        let models = catalog_models_for_provider(
+            provider,
+            state.dashboard.models.get(&provider.id).map(Vec::as_slice),
+        );
+        let filtered: Vec<ModelInfo> = models
+            .into_iter()
+            .filter(|m| {
+                if query.is_empty() {
+                    return true;
+                }
+                let full_ref = format_model_ref(&provider.id, &m.id).to_ascii_lowercase();
+                full_ref.contains(&query)
+                    || provider.display_name.to_ascii_lowercase().contains(&query)
+                    || m.display_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
+                    || m.summary
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+        if filtered.is_empty() {
+            continue;
+        }
+        rows.push(ModelPickerRow::Category {
+            provider_id: provider.id.clone(),
+            display_name: provider.display_name.clone(),
+            kind_label: provider.kind.label(),
+            status: provider_status_label(&state.dashboard, provider),
+            enabled: provider.enabled,
+            model_count: filtered.len(),
+        });
+        for model in filtered {
+            let is_active = active
+                .as_ref()
+                .is_some_and(|a| a.provider_id == provider.id && a.model_id == model.id);
+            rows.push(ModelPickerRow::Model {
+                provider_id: provider.id.clone(),
+                provider_kind: provider.kind,
+                provider_enabled: provider.enabled,
+                model,
+                is_active,
+            });
+        }
+    }
+    rows
+}
+
+/// Indices into `rows` that are selectable `ModelPickerRow::Model` items.
+pub fn selectable_model_indices(rows: &[ModelPickerRow]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(idx, row)| matches!(row, ModelPickerRow::Model { .. }).then_some(idx))
+        .collect()
+}
+
+pub fn init_model_picker(app: &mut AppState) {
+    app.dashboard.model_filter.clear();
+    app.dashboard.model_picker_error = None;
+    let rows = model_picker_rows(app);
+    let selectable = selectable_model_indices(&rows);
+    let active_pos = selectable.iter().position(|&row_idx| {
+        matches!(
+            rows.get(row_idx),
+            Some(ModelPickerRow::Model {
+                is_active: true,
+                ..
+            })
+        )
+    });
+    app.dashboard.model_picker_index = active_pos.unwrap_or(0);
+}
+
+pub fn init_permissions_modal(app: &mut AppState) {
+    let policy = app.config.effective_permissions();
+    app.dashboard.permissions_tab = 0;
+    app.dashboard.permissions_mode_cursor = PermissionMode::ALL
+        .iter()
+        .position(|&m| m == policy.mode)
+        .unwrap_or(0);
+    app.dashboard.permissions_tool_cursor = 0;
+    app.dashboard.permissions_draft = policy;
+    app.dashboard.permissions_error = None;
+}
+
 pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
-    let d = &mut app.dashboard;
     if key == KeyCode::Esc {
+        if app.modal == ActiveModal::Models && !app.dashboard.model_filter.is_empty() {
+            app.dashboard.model_filter.clear();
+            app.dashboard.model_picker_index = 0;
+            app.dashboard.model_picker_error = None;
+            return;
+        }
+        let d = &mut app.dashboard;
         if app.modal == ActiveModal::Sessions && d.session_message.is_some() {
             d.session_message = None;
             return;
@@ -191,6 +448,9 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
         }
         if d.confirm_ticket {
             d.confirm_ticket = false;
+        } else if app.modal == ActiveModal::Secrets && d.secret_form.is_some() {
+            d.secret_form = None;
+            d.secret_error = None;
         } else if app.modal == ActiveModal::Login && d.login_form.is_some() && !d.login_pending {
             d.login_form = None;
             d.login_error = None;
@@ -199,8 +459,14 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
         }
         return;
     }
+
     match app.modal {
+        ActiveModal::Models => handle_models_key(app, key),
+        ActiveModal::Permissions => handle_permissions_key(app, key),
+        ActiveModal::Secrets => handle_secrets_key(app, key),
+        ActiveModal::Help => handle_help_key(app, key),
         ActiveModal::Providers => {
+            let d = &mut app.dashboard;
             let count = app.config.providers.len();
             match key {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -216,27 +482,60 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 }
                 KeyCode::Right | KeyCode::Char('l') => {
                     if let Some(p) = app.config.providers.get(d.selected_provider) {
-                        let n = d.models.get(&p.id).map_or(0, Vec::len);
+                        let n =
+                            catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice))
+                                .len();
                         d.selected_model = (d.selected_model + 1).min(n.saturating_sub(1));
                     }
                 }
+                KeyCode::PageUp => {
+                    d.selected_model = d.selected_model.saturating_sub(6);
+                }
+                KeyCode::PageDown => {
+                    if let Some(p) = app.config.providers.get(d.selected_provider) {
+                        let n =
+                            catalog_models_for_provider(p, d.models.get(&p.id).map(Vec::as_slice))
+                                .len();
+                        d.selected_model = (d.selected_model + 6).min(n.saturating_sub(1));
+                    }
+                }
                 KeyCode::Enter => {
-                    if let Some(p) = app.config.providers.get_mut(d.selected_provider) {
-                        if p.enabled {
-                            app.config.general.default_provider = Some(p.id.clone());
-                            if let Some(m) =
-                                d.models.get(&p.id).and_then(|m| m.get(d.selected_model))
-                            {
-                                p.default_model = Some(m.id.clone());
-                            }
-                            app.modal = ActiveModal::None;
+                    let selected_pair = app
+                        .config
+                        .providers
+                        .get(d.selected_provider)
+                        .filter(|p| p.enabled)
+                        .map(|p| {
+                            let models = catalog_models_for_provider(
+                                p,
+                                d.models.get(&p.id).map(Vec::as_slice),
+                            );
+                            let model = models
+                                .get(d.selected_model)
+                                .map(|m| m.id.clone())
+                                .or_else(|| p.default_model.clone());
+                            (p.id.clone(), model)
+                        });
+                    if let Some((provider_id, model_id)) = selected_pair {
+                        app.config.general.default_provider = Some(provider_id.clone());
+                        if let Some(model_id) = model_id {
+                            app.config.set_active_model(&provider_id, &model_id);
+                            let _ = app.config.save_to_path(&app.config_path);
+                            app.dashboard
+                                .actions
+                                .push_back(DashboardAction::SelectModel {
+                                    provider_id,
+                                    model_id,
+                                });
                         }
+                        app.modal = ActiveModal::None;
                     }
                 }
                 _ => {}
             }
         }
         ActiveModal::Usage => {
+            let d = &mut app.dashboard;
             if d.confirm_ticket {
                 if key == KeyCode::Enter {
                     if let Some((provider_id, ticket_id)) =
@@ -273,34 +572,38 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 _ => {}
             }
         }
-        ActiveModal::History => match key {
-            KeyCode::PageUp => d.history_scroll = d.history_scroll.saturating_sub(8),
-            KeyCode::PageDown => {
-                let rows = 7usize
-                    .saturating_add(d.history.by_provider.len())
-                    .saturating_add(d.history_models.len().max(1))
-                    .saturating_add(d.history.recent_sessions.len());
-                d.history_scroll = d
-                    .history_scroll
-                    .saturating_add(8)
-                    .min(rows.saturating_sub(1).min(u16::MAX as usize) as u16);
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                d.selected_session = d.selected_session.saturating_sub(1)
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                d.selected_session =
-                    (d.selected_session + 1).min(d.history.recent_sessions.len().saturating_sub(1))
-            }
-            KeyCode::Enter => {
-                if let Some(session) = d.history.recent_sessions.get(d.selected_session) {
-                    d.actions
-                        .push_back(DashboardAction::InspectSession(session.id.clone()));
+        ActiveModal::History => {
+            let d = &mut app.dashboard;
+            match key {
+                KeyCode::PageUp => d.history_scroll = d.history_scroll.saturating_sub(8),
+                KeyCode::PageDown => {
+                    let rows = 7usize
+                        .saturating_add(d.history.by_provider.len())
+                        .saturating_add(d.history_models.len().max(1))
+                        .saturating_add(d.history.recent_sessions.len());
+                    d.history_scroll = d
+                        .history_scroll
+                        .saturating_add(8)
+                        .min(rows.saturating_sub(1).min(u16::MAX as usize) as u16);
                 }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    d.selected_session = d.selected_session.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    d.selected_session = (d.selected_session + 1)
+                        .min(d.history.recent_sessions.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(session) = d.history.recent_sessions.get(d.selected_session) {
+                        d.actions
+                            .push_back(DashboardAction::InspectSession(session.id.clone()));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         ActiveModal::Sessions => {
+            let d = &mut app.dashboard;
             if let Some(message) = &mut d.session_message {
                 match key {
                     KeyCode::Backspace => {
@@ -341,7 +644,8 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 }
             }
         }
-        ActiveModal::Login if d.login_form.is_some() => {
+        ActiveModal::Login if app.dashboard.login_form.is_some() => {
+            let d = &mut app.dashboard;
             if d.login_pending {
                 return;
             }
@@ -355,6 +659,11 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                         } else {
                             2
                         })
+                }
+                KeyCode::Right if d.login_field == 2 => {
+                    if let Some(suggestion) = login_model_suggestion(form.template, &form.model) {
+                        form.model = suggestion;
+                    }
                 }
                 KeyCode::Backspace => {
                     match d.login_field {
@@ -405,30 +714,307 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 _ => {}
             }
         }
-        ActiveModal::Login => match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                d.login_template = d.login_template.saturating_sub(1)
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                d.login_template = (d.login_template + 1).min(TEMPLATES.len() - 1)
-            }
-            KeyCode::Enter => {
-                if matches!(d.login_template, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8) {
-                    d.login_field = 0;
-                    d.login_error = None;
-                    let mut form = LoginSubmission::default();
-                    form.template = d.login_template;
-                    d.login_form = Some(form);
-                } else {
-                    d.actions
-                        .push_back(DashboardAction::LoginTemplate(d.login_template));
-                    if d.login_template == 3 {
-                        app.modal = ActiveModal::None;
+        ActiveModal::Login => {
+            let d = &mut app.dashboard;
+            match key {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    d.login_template = d.login_template.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    d.login_template = (d.login_template + 1).min(TEMPLATES.len() - 1)
+                }
+                KeyCode::Enter => {
+                    if matches!(d.login_template, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8) {
+                        d.login_field = 0;
+                        d.login_error = None;
+                        let mut form = LoginSubmission::default();
+                        form.template = d.login_template;
+                        d.login_form = Some(form);
+                    } else {
+                        d.actions
+                            .push_back(DashboardAction::LoginTemplate(d.login_template));
+                        if d.login_template == 3 {
+                            app.modal = ActiveModal::None;
+                        }
                     }
                 }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_models_key(app: &mut AppState, key: KeyCode) {
+    let rows = model_picker_rows(app);
+    let selectable = selectable_model_indices(&rows);
+    let max_idx = selectable.len().saturating_sub(1);
+    app.dashboard.model_picker_index = app.dashboard.model_picker_index.min(max_idx);
+
+    match key {
+        KeyCode::Up => {
+            app.dashboard.model_picker_index = app.dashboard.model_picker_index.saturating_sub(1);
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::Down => {
+            app.dashboard.model_picker_index = (app.dashboard.model_picker_index + 1).min(max_idx);
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::PageUp => {
+            app.dashboard.model_picker_index = app.dashboard.model_picker_index.saturating_sub(8);
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::PageDown => {
+            app.dashboard.model_picker_index = (app.dashboard.model_picker_index + 8).min(max_idx);
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::Home => {
+            app.dashboard.model_picker_index = 0;
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::End => {
+            app.dashboard.model_picker_index = max_idx;
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::Backspace => {
+            app.dashboard.model_filter.pop();
+            app.dashboard.model_picker_index = 0;
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::Char(c) if !c.is_control() => {
+            app.dashboard.model_filter.push(c);
+            app.dashboard.model_picker_index = 0;
+            app.dashboard.model_picker_error = None;
+        }
+        KeyCode::Enter => {
+            let Some(&row_idx) = selectable.get(app.dashboard.model_picker_index) else {
+                return;
+            };
+            if let Some(ModelPickerRow::Model {
+                provider_id,
+                provider_enabled,
+                model,
+                ..
+            }) = rows.get(row_idx)
+            {
+                if !provider_enabled {
+                    app.dashboard.model_picker_error = Some(format!(
+                        "Provider {provider_id} is disabled. Enable it in config first."
+                    ));
+                    return;
+                }
+                let model_ref = format_model_ref(provider_id, &model.id);
+                app.config.set_active_model(provider_id, &model.id);
+                let _ = app.config.save_to_path(&app.config_path);
+                app.dashboard
+                    .actions
+                    .push_back(DashboardAction::SelectModel {
+                        provider_id: provider_id.clone(),
+                        model_id: model.id.clone(),
+                    });
+                app.timeline.push(crate::TimelineEntry::System(format!(
+                    "Model set to {model_ref}."
+                )));
+                app.dashboard.model_picker_error = None;
+                app.modal = ActiveModal::None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_permissions_key(app: &mut AppState, key: KeyCode) {
+    let d = &mut app.dashboard;
+    match key {
+        KeyCode::Tab => {
+            d.permissions_tab = 1 - d.permissions_tab;
+            d.permissions_error = None;
+        }
+        KeyCode::Enter => {
+            let policy = d.permissions_draft.clone();
+            let badge = policy.display_badge();
+            let mut updated = app.config.clone();
+            updated.set_permissions(policy.clone());
+            let save_note = match updated.save_to_path(&app.config_path) {
+                Ok(()) => None,
+                Err(error) => Some(format!("(applied live; could not save config: {error})")),
+            };
+            app.config.set_permissions(policy.clone());
+            app.dashboard
+                .actions
+                .push_back(DashboardAction::SetPermissionPolicy(policy));
+            let message = match save_note {
+                Some(note) => format!("Permissions set to {badge} {note}"),
+                None => format!("Permissions set to {badge}."),
+            };
+            app.timeline.push(crate::TimelineEntry::System(message));
+            app.dashboard.permissions_error = None;
+            app.modal = ActiveModal::None;
+        }
+        _ if d.permissions_tab == 0 => match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                d.permissions_mode_cursor = d.permissions_mode_cursor.saturating_sub(1);
+                d.permissions_draft.mode = PermissionMode::ALL[d.permissions_mode_cursor];
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                d.permissions_mode_cursor =
+                    (d.permissions_mode_cursor + 1).min(PermissionMode::ALL.len() - 1);
+                d.permissions_draft.mode = PermissionMode::ALL[d.permissions_mode_cursor];
+            }
+            KeyCode::Char(ch @ '1'..='3') => {
+                let idx = (ch as usize) - ('1' as usize);
+                d.permissions_mode_cursor = idx;
+                d.permissions_draft.mode = PermissionMode::ALL[idx];
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                d.permissions_tab = 1;
             }
             _ => {}
         },
+        _ => match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                d.permissions_tool_cursor = d.permissions_tool_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                d.permissions_tool_cursor =
+                    (d.permissions_tool_cursor + 1).min(MANAGED_TOOLS.len() - 1);
+            }
+            KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                let tool = MANAGED_TOOLS[d.permissions_tool_cursor];
+                let current = d.permissions_draft.override_for_key(tool.key);
+                d.permissions_draft
+                    .set_override_for_key(tool.key, current.cycle_next());
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                let tool = MANAGED_TOOLS[d.permissions_tool_cursor];
+                let current = d.permissions_draft.override_for_key(tool.key);
+                d.permissions_draft
+                    .set_override_for_key(tool.key, current.cycle_prev());
+            }
+            KeyCode::Char('r' | 'R') => {
+                d.permissions_draft.clear_overrides();
+            }
+            _ => {}
+        },
+    }
+}
+
+fn handle_secrets_key(app: &mut AppState, key: KeyCode) {
+    let d = &mut app.dashboard;
+    if let Some(form) = &mut d.secret_form {
+        match key {
+            KeyCode::Up => d.secret_field = d.secret_field.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => d.secret_field = (d.secret_field + 1) % 5,
+            KeyCode::Left if d.secret_field == 2 => form.scope = form.scope.cycle_prev(),
+            KeyCode::Right | KeyCode::Char(' ') if d.secret_field == 2 => {
+                form.scope = form.scope.cycle_next();
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if d.secret_field == 3 => {
+                form.delivery = form.delivery.toggle();
+            }
+            KeyCode::Backspace => match d.secret_field {
+                0 => {
+                    form.name.pop();
+                }
+                1 => {
+                    form.value.pop();
+                }
+                4 => {
+                    form.prompt.pop();
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) if !c.is_control() => match d.secret_field {
+                0 => form.name.push(c),
+                1 => form.value.push(c),
+                4 => form.prompt.push(c),
+                _ => {}
+            },
+            KeyCode::Enter => {
+                if !validate_secret_name(&form.name) {
+                    d.secret_error = Some(
+                        "Name must be 1-64 ASCII letters, digits, _ or - (not starting with __)."
+                            .into(),
+                    );
+                } else if form.value.is_empty() {
+                    d.secret_error = Some("Secret value cannot be empty.".into());
+                } else {
+                    let mut submission = form.clone();
+                    if submission.prompt.trim().is_empty() {
+                        submission.prompt = "Added via /secrets".into();
+                    }
+                    d.actions.push_back(DashboardAction::SaveSecret(submission));
+                    form.value.zeroize();
+                    d.secret_form = None;
+                    d.secret_error = None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key {
+        KeyCode::Up | KeyCode::Char('k') => {
+            d.selected_secret = d.selected_secret.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            d.selected_secret = (d.selected_secret + 1).min(d.secrets.len().saturating_sub(1));
+        }
+        KeyCode::Char('a' | 'A' | 'n') => {
+            d.secret_field = 0;
+            d.secret_error = None;
+            d.secret_form = Some(SecretSubmission {
+                name: String::new(),
+                value: String::new(),
+                scope: SecretScope::Session,
+                delivery: SecretDelivery::Env,
+                prompt: String::new(),
+            });
+        }
+        KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+            if let Some(secret) = d.secrets.get(d.selected_secret) {
+                d.actions.push_back(DashboardAction::DeleteSecret {
+                    name: secret.name.clone(),
+                });
+            }
+        }
+        KeyCode::Char('r' | 'R') => {
+            d.actions.push_back(DashboardAction::RefreshSecrets);
+        }
+        _ => {}
+    }
+}
+
+fn handle_help_key(app: &mut AppState, key: KeyCode) {
+    let count = commands::BUILTIN_COMMANDS.len();
+    match key {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.dashboard.help_selected = app.dashboard.help_selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.dashboard.help_selected =
+                (app.dashboard.help_selected + 1).min(count.saturating_sub(1));
+        }
+        KeyCode::PageUp => {
+            app.dashboard.help_selected = app.dashboard.help_selected.saturating_sub(8);
+        }
+        KeyCode::PageDown => {
+            app.dashboard.help_selected =
+                (app.dashboard.help_selected + 8).min(count.saturating_sub(1));
+        }
+        KeyCode::Enter => {
+            let cmd = &commands::BUILTIN_COMMANDS[app.dashboard.help_selected.min(count - 1)];
+            app.modal = ActiveModal::None;
+            if matches!(cmd.name, "/goal") {
+                app.input = format!("{} ", cmd.name);
+                app.input_cursor = app.input.len();
+                app.refresh_completion();
+            } else {
+                app.input = cmd.name.to_string();
+                app.submit_input();
+            }
+        }
         _ => {}
     }
 }

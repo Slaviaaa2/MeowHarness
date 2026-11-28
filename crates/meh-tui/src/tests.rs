@@ -80,13 +80,13 @@ fn main_layout_shows_provider_model_mode_and_theme() {
         reset_ticket_supported: false,
     });
     config.general.default_provider = Some("local".into());
-    config.general.default_permission_mode = "plan".into();
+    config.general.default_permission_mode = "auto_approve".into();
     let state = app(config);
     let buffer = text(draw(&mut terminal(), &state));
     for label in [
         "Meow Harness",
         "Providers: 1",
-        "plan",
+        "Auto Approve",
         "Session Timeline",
         "Composer",
         "Type a message",
@@ -96,7 +96,7 @@ fn main_layout_shows_provider_model_mode_and_theme() {
     ] {
         assert!(buffer.contains(label), "missing {label:?}");
     }
-    assert_eq!(buffer.matches("local / test-model").count(), 2);
+    assert_eq!(buffer.matches("local:test-model").count(), 2);
 }
 
 #[test]
@@ -169,11 +169,11 @@ fn command_popup_supports_fuzzy_navigation_and_completion() {
     key(&mut state, KeyCode::Up);
     assert!(text(draw(&mut terminal, &state)).contains("› /login"));
     key(&mut state, KeyCode::Esc);
-    assert!(!text(draw(&mut terminal, &state)).contains("Commands ·"));
+    assert!(!text(draw(&mut terminal, &state)).contains("Commands ("));
 
     type_text(&mut state, "thm");
     let buffer = text(draw(&mut terminal, &state));
-    assert!(buffer.contains("Commands ·"));
+    assert!(buffer.contains("Commands ("));
     assert!(buffer.contains("› /theme"));
     key(&mut state, KeyCode::Tab);
     assert_eq!(state.input, "/theme");
@@ -196,7 +196,7 @@ fn file_popup_completes_a_path_and_keeps_the_rest_of_the_composer() {
         key(&mut state, KeyCode::Left);
     }
     let buffer = text(draw(&mut terminal, &state));
-    assert!(buffer.contains("Files ·"));
+    assert!(buffer.contains("Files ("));
     assert!(buffer.contains("› src/sample file.rs"));
     key(&mut state, KeyCode::Down);
     assert!(text(draw(&mut terminal, &state)).contains("› src/simple.rs"));
@@ -204,7 +204,7 @@ fn file_popup_completes_a_path_and_keeps_the_rest_of_the_composer() {
     key(&mut state, KeyCode::Tab);
     assert_eq!(state.input, "Check @\"src/sample file.rs\" later");
     assert_eq!(state.cursor(), "Check @\"src/sample file.rs\"".len());
-    assert!(!text(draw(&mut terminal, &state)).contains("Files ·"));
+    assert!(!text(draw(&mut terminal, &state)).contains("Files ("));
 
     for _ in 0..5 {
         key(&mut state, KeyCode::Left);
@@ -280,6 +280,9 @@ fn theme_slider_updates_preview_rgb_and_persists_when_enter_is_pressed() {
     let mut terminal = terminal();
 
     type_text(&mut state, "/color");
+    key(&mut state, KeyCode::Enter);
+    // `/color` completes to `/theme` first on Enter; a second Enter opens the modal.
+    assert_eq!(state.input, "/theme");
     key(&mut state, KeyCode::Enter);
     let original = state.config.theme.clone();
     let initial = draw(&mut terminal, &state);
@@ -471,7 +474,7 @@ fn history_displays_sqlite_model_and_daily_aggregates() {
     });
     state.modal = ActiveModal::History;
     let output = text(draw(&mut terminal(), &state));
-    assert!(output.contains("provider-a / model-a"), "{output}");
+    assert!(output.contains("provider-a:model-a"), "{output}");
     assert!(output.contains("UTC 2024-10-04–2024-10-06"), "{output}");
     assert!(output.contains("peak 12"), "{output}");
     assert!(output.contains("▃▁█"), "{output}");
@@ -589,14 +592,7 @@ fn provider(id: &str, enabled: bool, default_model: Option<&str>) -> ProviderCon
 }
 
 fn model(id: &str) -> meh_core::ModelInfo {
-    meh_core::ModelInfo {
-        id: id.into(),
-        display_name: None,
-        context_window: None,
-        supports_tools: false,
-        supports_vision: false,
-        supports_reasoning: false,
-    }
+    meh_core::model_info(id)
 }
 
 /// Active `local` provider, enabled `other`, and disabled `off`. Only `local` has listed models.
@@ -682,13 +678,14 @@ fn clear_resets_timeline_and_queues_only_clear_action() {
 }
 
 #[test]
-fn model_without_arguments_lists_provider_kind_model_and_known_models() {
+fn model_without_arguments_opens_categorized_picker_modal() {
     let mut state = provider_app();
     submit(&mut state, "/model");
-    let message = last_system(&state);
-    assert!(message.contains("local (OpenAI-Compat)"), "{message}");
-    assert!(message.contains("model: test-model"), "{message}");
-    assert!(message.contains("alpha, beta"), "{message}");
+    assert_eq!(state.modal, ActiveModal::Models);
+    let rendered = text(draw(&mut terminal(), &state));
+    assert!(rendered.contains("▾ local"), "{rendered}");
+    assert!(rendered.contains("local:alpha"), "{rendered}");
+    assert!(rendered.contains("local:beta"), "{rendered}");
     assert!(state.dashboard.actions.is_empty());
 }
 
@@ -701,8 +698,12 @@ fn model_switches_active_provider_and_keeps_colons_in_model_ids() {
         state.config.general.default_provider.as_deref(),
         Some("local")
     );
+    assert_eq!(
+        state.config.general.default_model.as_deref(),
+        Some("local:gamma")
+    );
     assert!(
-        last_system(&state).starts_with("Model set to gamma on local."),
+        last_system(&state).starts_with("Model set to local:gamma."),
         "{}",
         last_system(&state)
     );
@@ -710,10 +711,13 @@ fn model_switches_active_provider_and_keeps_colons_in_model_ids() {
     submit(&mut state, "/model llama3:8b");
     assert_eq!(provider_model(&state, "local"), Some("llama3:8b"));
     assert_eq!(
+        state.config.general.default_model.as_deref(),
+        Some("local:llama3:8b")
+    );
+    assert_eq!(
         state.config.general.default_provider.as_deref(),
         Some("local")
     );
-    assert!(state.dashboard.actions.is_empty());
 }
 
 #[test]
@@ -723,6 +727,10 @@ fn model_prefix_switches_to_a_configured_provider() {
     assert_eq!(
         state.config.general.default_provider.as_deref(),
         Some("other")
+    );
+    assert_eq!(
+        state.config.general.default_model.as_deref(),
+        Some("other:x")
     );
     assert_eq!(provider_model(&state, "other"), Some("x"));
     assert_eq!(provider_model(&state, "local"), Some("test-model"));
@@ -745,11 +753,11 @@ fn model_prefix_naming_a_disabled_provider_is_rejected() {
 fn model_outside_listed_models_still_switches_with_a_note() {
     let mut state = provider_app();
     submit(&mut state, "/model alpha");
-    assert_eq!(last_system(&state), "Model set to alpha on local.");
+    assert_eq!(last_system(&state), "Model set to local:alpha.");
     submit(&mut state, "/model zeta");
     assert_eq!(provider_model(&state, "local"), Some("zeta"));
     let message = last_system(&state);
-    assert!(message.starts_with("Model set to zeta"), "{message}");
+    assert!(message.starts_with("Model set to local:zeta"), "{message}");
     assert!(
         message.ends_with(" (not in the provider's listed models)"),
         "{message}"
@@ -766,30 +774,43 @@ fn model_with_empty_model_after_prefix_shows_usage() {
 }
 
 #[test]
-fn permissions_show_and_switch_modes_with_usage_for_unknown_modes() {
+fn permissions_opens_modal_and_supports_cli_shortcuts() {
     use crate::dashboard::DashboardAction;
+    use meh_core::{PermissionMode, PermissionPolicy};
+    let dir = tempdir().unwrap();
     let mut state = app(AppConfig::default());
-    state.config.general.default_permission_mode = "plan".into();
-    submit(&mut state, "/permissions");
-    assert!(last_system(&state).contains("Permission mode: plan"));
+    state.config_path = dir.path().join("config.toml");
 
-    submit(&mut state, "/mode auto-edit");
-    assert_eq!(state.config.general.default_permission_mode, "auto_edit");
+    submit(&mut state, "/permissions");
+    assert_eq!(state.modal, ActiveModal::Permissions);
+    let rendered = text(draw(&mut terminal(), &state));
+    assert!(rendered.contains("Ask Me"), "{rendered}");
+    assert!(rendered.contains("Auto Approve"), "{rendered}");
+    assert!(rendered.contains("Full Access"), "{rendered}");
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.modal, ActiveModal::None);
+
+    submit(&mut state, "/mode auto-approve");
+    assert_eq!(state.config.general.default_permission_mode, "auto_approve");
     assert_eq!(
         queued(&mut state),
-        vec![DashboardAction::SetPermissionMode("auto_edit".into())]
+        vec![DashboardAction::SetPermissionPolicy(
+            PermissionPolicy::from_mode(PermissionMode::AutoApprove)
+        )]
     );
 
     submit(&mut state, "/mode FULL_AUTO");
-    assert_eq!(state.config.general.default_permission_mode, "full_auto");
+    assert_eq!(state.config.general.default_permission_mode, "full_access");
     assert_eq!(
         queued(&mut state),
-        vec![DashboardAction::SetPermissionMode("full_auto".into())]
+        vec![DashboardAction::SetPermissionPolicy(
+            PermissionPolicy::from_mode(PermissionMode::FullAccess)
+        )]
     );
 
     submit(&mut state, "/mode bogus");
     assert!(last_system(&state).starts_with("Usage: /permissions"));
-    assert_eq!(state.config.general.default_permission_mode, "full_auto");
+    assert_eq!(state.config.general.default_permission_mode, "full_access");
     assert!(queued(&mut state).is_empty());
 }
 
@@ -964,5 +985,182 @@ fn login_templates_six_and_seven_open_forms_and_acp_requires_a_command() {
             assert_eq!(submission.endpoint, "my-agent --stdio");
         }
         other => panic!("expected RegisterProvider, found {other:?}"),
+    }
+}
+
+#[test]
+fn command_popup_completes_on_enter_and_argument_completion_works_for_models_and_permissions() {
+    let mut state = provider_app();
+    state
+        .dashboard
+        .models
+        .insert("other".into(), vec![model("claude-sonnet-4-6")]);
+    let mut term = terminal();
+
+    // Enter completes partial slash command instead of submitting a broken string.
+    type_text(&mut state, "/mo");
+    assert!(text(draw(&mut term, &state)).contains("› /model"));
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.input, "/model");
+    assert_eq!(state.modal, ActiveModal::None);
+
+    // Typing a space after `/model` opens model_ref suggestions with pricing.
+    type_text(&mut state, " son");
+    let rendered = text(draw(&mut term, &state));
+    assert!(rendered.contains("other:claude-sonnet-4-6"), "{rendered}");
+    assert!(rendered.contains("$3/$15"), "{rendered}");
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(state.input, "/model other:claude-sonnet-4-6");
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        state.config.general.default_model.as_deref(),
+        Some("other:claude-sonnet-4-6")
+    );
+
+    // `/permissions ` suggests the 3 standard modes and Tab completes.
+    type_text(&mut state, "/permissions auto");
+    let rendered = text(draw(&mut term, &state));
+    assert!(rendered.contains("auto-approve"), "{rendered}");
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.input, "/permissions auto-approve");
+}
+
+#[test]
+fn model_picker_categorizes_shows_pricing_and_scrolls_on_small_viewport() {
+    let dir = tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.providers.push(ProviderConfig {
+        id: "claude".into(),
+        display_name: "Claude".into(),
+        kind: ProviderKind::ClaudeCli,
+        enabled: true,
+        base_url: None,
+        default_model: Some("claude-sonnet-4-6".into()),
+        command: None,
+        args: vec![],
+        auth_method: AuthMethod::CliSession,
+        reset_ticket_supported: true,
+    });
+    config.providers.push(provider("big", true, Some("m-00")));
+    let mut state = app(config);
+    state.config_path = dir.path().join("config.toml");
+    state.dashboard.models.insert(
+        "big".into(),
+        (0..24).map(|i| model(&format!("m-{i:02}"))).collect(),
+    );
+
+    submit(&mut state, "/model");
+    assert_eq!(state.modal, ActiveModal::Models);
+
+    // Render on a compact terminal to verify auto-follow scrolling and pricing info.
+    let small = Rect::new(0, 0, 80, 15);
+    let mut term = Terminal::new(TestBackend::new(small.width, small.height)).unwrap();
+    let initial = text(draw(&mut term, &state));
+    assert!(initial.contains("▾ claude"), "{initial}");
+    assert!(initial.contains("$3/$15"), "{initial}");
+    assert!(initial.contains("Input:  $3"), "{initial}");
+
+    // Initial selection starts on active `claude:claude-sonnet-4-6` (index 1); 22 downs land on `big:m-18`.
+    for _ in 0..22 {
+        state.handle_key(KeyCode::Down, KeyModifiers::NONE, small);
+    }
+    let scrolled = text(draw(&mut term, &state));
+    assert!(scrolled.contains("›   big:m-18"), "{scrolled}");
+
+    // Enter selects and persists the provider:model ref.
+    state.handle_key(KeyCode::Enter, KeyModifiers::NONE, small);
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(
+        state.config.general.default_model.as_deref(),
+        Some("big:m-18")
+    );
+    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
+    assert_eq!(saved.general.default_model.as_deref(), Some("big:m-18"));
+}
+
+#[test]
+fn permissions_modal_supports_standard_and_advanced_tool_overrides() {
+    use crate::dashboard::DashboardAction;
+    use meh_core::{PermissionDecision, PermissionMode, ToolPermissionOverride};
+    let dir = tempdir().unwrap();
+    let mut state = app(AppConfig::default());
+    state.config_path = dir.path().join("config.toml");
+    let mut term = terminal();
+
+    submit(&mut state, "/permissions");
+    assert_eq!(state.modal, ActiveModal::Permissions);
+    // Select Auto Approve on Standard tab.
+    key(&mut state, KeyCode::Down);
+    // Switch to Advanced tab.
+    key(&mut state, KeyCode::Tab);
+    let adv = text(draw(&mut term, &state));
+    assert!(adv.contains("Base mode: Auto Approve"), "{adv}");
+    assert!(adv.contains("shell"), "{adv}");
+
+    // Navigate to `shell` (index 5) and cycle Inherit -> Allow.
+    for _ in 0..5 {
+        key(&mut state, KeyCode::Down);
+    }
+    key(&mut state, KeyCode::Char(' '));
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.modal, ActiveModal::None);
+
+    let effective = state.config.effective_permissions();
+    assert_eq!(effective.mode, PermissionMode::AutoApprove);
+    assert_eq!(
+        effective.override_for_key("shell"),
+        ToolPermissionOverride::Allow
+    );
+    assert_eq!(
+        effective.decision_for_tool("shell"),
+        Some(PermissionDecision::Allow)
+    );
+    assert_eq!(effective.display_badge(), "Auto Approve +1");
+    assert!(matches!(
+        state.dashboard.actions.pop_front(),
+        Some(DashboardAction::SetPermissionPolicy(p)) if p == effective
+    ));
+    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
+    assert_eq!(saved.effective_permissions(), effective);
+}
+
+#[test]
+fn secret_prompt_masks_input_and_never_exposes_plaintext_in_ui_or_debug() {
+    let mut state = app(AppConfig::default());
+    let mut term = terminal();
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_event(TuiEvent::SecretRequest {
+        name: "sudo_password".into(),
+        prompt: "Install system package".into(),
+        suggested_scope: SecretScope::Once,
+        delivery: SecretDelivery::File,
+        has_stored_persistent: false,
+        reply: tx,
+    });
+    type_text(&mut state, "my-top-secret-pw");
+    let rendered = text(draw(&mut term, &state));
+    assert!(rendered.contains("sudo_password"), "{rendered}");
+    assert!(
+        rendered.contains("MEH_SECRET_FILE_SUDO_PASSWORD"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("my-top-secret-pw"), "{rendered}");
+
+    // Cycle scope Once -> Session and approve.
+    key(&mut state, KeyCode::Tab);
+    key(&mut state, KeyCode::Enter);
+    let response = rx.recv().unwrap();
+    assert!(!format!("{response:?}").contains("my-top-secret-pw"));
+    match response {
+        SecretPromptResponse::Provided {
+            ref value,
+            scope,
+            delivery,
+        } => {
+            assert_eq!(value, "my-top-secret-pw");
+            assert_eq!(scope, SecretScope::Session);
+            assert_eq!(delivery, SecretDelivery::File);
+        }
+        other => panic!("expected Provided, got {other:?}"),
     }
 }

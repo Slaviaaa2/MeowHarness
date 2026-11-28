@@ -157,7 +157,7 @@ mod tests {
             })
             .unwrap();
         driver.step(&[], 7, |_, _| unreachable!()).unwrap();
-        let tools = ToolEngine::new(&root, PermissionMode::FullAuto).unwrap();
+        let tools = ToolEngine::new(&root, PermissionMode::FullAccess).unwrap();
         assert!(driver.verify(&tools, false, 8).unwrap());
         assert_eq!(
             store.get(driver.goal.id).unwrap().unwrap().phase,

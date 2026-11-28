@@ -1,6 +1,11 @@
-use crate::commands::{match_commands, match_rank};
+use crate::{
+    commands::{self, match_commands, match_rank},
+    dashboard::catalog_models_for_provider,
+};
+use meh_config::AppConfig;
+use meh_core::{format_context_window, format_model_ref, ModelInfo, PermissionMode};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -14,11 +19,13 @@ const MAX_MATCHES: usize = 50;
 pub(crate) enum CompletionKind {
     Command,
     File,
+    Argument,
 }
 
 pub(crate) struct Suggestion {
     pub label: String,
-    pub summary: &'static str,
+    pub summary: String,
+    pub append_space: bool,
 }
 
 pub(crate) struct Completion {
@@ -41,13 +48,23 @@ impl Completion {
     pub fn replacement(&self) -> String {
         let label = &self.suggestions[self.selected].label;
         match self.kind {
-            CompletionKind::Command => label.clone(),
+            CompletionKind::Command | CompletionKind::Argument => label.clone(),
             CompletionKind::File if needs_quotes(label) => {
                 format!("@\"{}\"", label.replace('\\', "\\\\").replace('"', "\\\""))
             }
             CompletionKind::File => format!("@{label}"),
         }
     }
+
+    pub fn should_append_space(&self) -> bool {
+        self.suggestions[self.selected].append_space
+    }
+}
+
+pub(crate) struct CompletionContext<'a> {
+    pub config: &'a AppConfig,
+    pub models: &'a HashMap<String, Vec<ModelInfo>>,
+    pub cwd: &'a Path,
 }
 
 #[derive(Default)]
@@ -62,7 +79,20 @@ impl CompletionState {
         self.files = None;
     }
 
-    pub fn refresh(&mut self, input: &str, cursor: usize, cwd: &Path) {
+    pub fn refresh(&mut self, input: &str, cursor: usize, ctx: CompletionContext<'_>) {
+        if let Some((range, suggestions)) =
+            argument_suggestions(input, cursor, ctx.config, ctx.models)
+        {
+            self.files = None;
+            self.popup = (!suggestions.is_empty()).then_some(Completion {
+                kind: CompletionKind::Argument,
+                range,
+                suggestions,
+                selected: 0,
+            });
+            return;
+        }
+
         let (kind, range) = match completion_token(input, cursor) {
             Some(token) => token,
             None => {
@@ -78,12 +108,13 @@ impl CompletionState {
                     .into_iter()
                     .map(|command| Suggestion {
                         label: command.name.into(),
-                        summary: command.summary,
+                        summary: command.summary.into(),
+                        append_space: false,
                     })
                     .collect()
             }
             CompletionKind::File => {
-                let files = self.files.get_or_insert_with(|| scan_files(cwd));
+                let files = self.files.get_or_insert_with(|| scan_files(ctx.cwd));
                 let query = file_query(&query[1..]).to_lowercase();
                 let mut hits: Vec<_> = files
                     .iter()
@@ -100,10 +131,12 @@ impl CompletionState {
                     .take(MAX_MATCHES)
                     .map(|(_, path)| Suggestion {
                         label: path.clone(),
-                        summary: "",
+                        summary: String::new(),
+                        append_space: false,
                     })
                     .collect()
             }
+            CompletionKind::Argument => Vec::new(),
         };
         self.popup = (!suggestions.is_empty()).then_some(Completion {
             kind,
@@ -112,6 +145,205 @@ impl CompletionState {
             selected: 0,
         });
     }
+}
+
+/// Context-aware completions for slash command arguments (`/model`, `/permissions`, `/agents`, etc.).
+fn argument_suggestions(
+    input: &str,
+    cursor: usize,
+    config: &AppConfig,
+    models: &HashMap<String, Vec<ModelInfo>>,
+) -> Option<(Range<usize>, Vec<Suggestion>)> {
+    let before = &input[..cursor];
+    let trimmed_start = before.len() - before.trim_start().len();
+    let active = &before[trimmed_start..];
+    if !active.starts_with('/') {
+        return None;
+    }
+    let first_ws = active.find(char::is_whitespace)?;
+    let cmd_token = &active[..first_ws];
+    let cmd = commands::resolve(&cmd_token.to_ascii_lowercase())?;
+
+    // Compute the byte range of the argument token currently at the cursor.
+    let token_start = cursor
+        - before
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or("")
+            .len();
+    let token_end = input[cursor..]
+        .find(char::is_whitespace)
+        .map_or(input.len(), |idx| cursor + idx);
+    let range = token_start..token_end;
+
+    // Do not intercept `@file` completion inside command arguments.
+    if input[token_start..cursor].starts_with('@') {
+        return None;
+    }
+
+    let args_before_token = before[trimmed_start + first_ws..token_start].trim();
+    let prev_words: Vec<&str> = args_before_token.split_whitespace().collect();
+    let query = &input[token_start..cursor];
+
+    let candidates: Vec<(String, String, bool)> = match (cmd.name, prev_words.as_slice()) {
+        ("/model", []) => model_ref_candidates(config, models, false),
+        ("/permissions", []) => PermissionMode::ALL
+            .iter()
+            .map(|mode| {
+                (
+                    mode.cli_name().to_string(),
+                    format!("{} — {}", mode.display_name(), mode.summary()),
+                    false,
+                )
+            })
+            .collect(),
+        ("/agents", []) => vec![(
+            "run".into(),
+            "Run a one-shot subagent: /agents run <provider:model> <prompt>".into(),
+            true,
+        )],
+        ("/agents", [verb]) if verb.eq_ignore_ascii_case("run") => {
+            model_ref_candidates(config, models, true)
+        }
+        ("/usage", []) => vec![(
+            "record-ticket".into(),
+            "Record a reset ticket already used outside meh".into(),
+            true,
+        )],
+        ("/usage", [verb]) if verb.eq_ignore_ascii_case("record-ticket") => config
+            .providers
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    format!("{} ({})", p.display_name, p.kind.label()),
+                    true,
+                )
+            })
+            .collect(),
+        ("/skills", []) => vec![(
+            "reload".into(),
+            "Reload skills and instruction files from disk".into(),
+            false,
+        )],
+        ("/goal", []) => vec![
+            (
+                "status".into(),
+                "Show saved goals for the current project".into(),
+                false,
+            ),
+            ("resume".into(), "Resume a saved goal by UUID".into(), true),
+        ],
+        ("/theme", []) => vec![
+            (
+                "sakura-blush".into(),
+                "Sakura Blush (default light pink)".into(),
+                false,
+            ),
+            (
+                "rose-quartz".into(),
+                "Rose Quartz (deep dusty rose)".into(),
+                false,
+            ),
+            (
+                "peach-milk".into(),
+                "Peach Milk (warm pastel coral)".into(),
+                false,
+            ),
+            (
+                "midnight-sakura".into(),
+                "Midnight Sakura (deep plum dark theme)".into(),
+                false,
+            ),
+        ],
+        _ => return None,
+    };
+
+    let suggestions = rank_suggestions(candidates, query);
+    Some((range, suggestions))
+}
+
+fn model_ref_candidates(
+    config: &AppConfig,
+    discovered: &HashMap<String, Vec<ModelInfo>>,
+    append_space: bool,
+) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for provider in config.providers.iter().filter(|p| p.enabled) {
+        let models =
+            catalog_models_for_provider(provider, discovered.get(&provider.id).map(Vec::as_slice));
+        if models.is_empty() && append_space {
+            out.push((
+                provider.id.clone(),
+                format!("{} ({})", provider.display_name, provider.kind.label()),
+                true,
+            ));
+        }
+        for model in models {
+            let label = format_model_ref(&provider.id, &model.id);
+            let mut meta = Vec::new();
+            if let Some(pricing) = model.pricing {
+                meta.push(pricing.compact_label());
+            }
+            if let Some(ctx) = model.context_window {
+                meta.push(format_context_window(ctx));
+            }
+            if let Some(name) = &model.display_name {
+                meta.push(name.clone());
+            } else {
+                meta.push(provider.kind.label().to_string());
+            }
+            out.push((label, meta.join(" · "), append_space));
+        }
+    }
+    out
+}
+
+fn rank_suggestions(candidates: Vec<(String, String, bool)>, query: &str) -> Vec<Suggestion> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return candidates
+            .into_iter()
+            .take(MAX_MATCHES)
+            .map(|(label, summary, append_space)| Suggestion {
+                label,
+                summary,
+                append_space,
+            })
+            .collect();
+    }
+    let mut hits: Vec<(u8, usize, Suggestion)> = candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (label, summary, append_space))| {
+            let lower_label = label.to_ascii_lowercase();
+            let mut rank = match_rank(&lower_label, &q);
+            // Also allow matching against the bare model ID after `provider:` so typing `sonnet`
+            // finds `claude:claude-sonnet-4-6` cleanly.
+            if let Some((_, model_tail)) = lower_label.split_once(':') {
+                if let Some(tail_rank) = match_rank(model_tail, &q) {
+                    rank = Some(rank.map_or(tail_rank, |r| r.min(tail_rank)));
+                }
+            }
+            if rank.is_none() && summary.to_ascii_lowercase().contains(&q) {
+                rank = Some(3);
+            }
+            Some((
+                rank?,
+                idx,
+                Suggestion {
+                    label,
+                    summary,
+                    append_space,
+                },
+            ))
+        })
+        .collect();
+    hits.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    hits.into_iter()
+        .take(MAX_MATCHES)
+        .map(|(_, _, s)| s)
+        .collect()
 }
 
 fn completion_token(input: &str, cursor: usize) -> Option<(CompletionKind, Range<usize>)> {

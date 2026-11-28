@@ -8,12 +8,14 @@ mod session_history;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PermissionMode {
+    #[value(alias = "ask-me", alias = "ask_me")]
     Ask,
-    #[value(alias = "auto_edit")]
-    AutoEdit,
+    #[value(alias = "auto_approve", alias = "auto-edit", alias = "auto_edit")]
+    AutoApprove,
+    #[value(alias = "full_access", alias = "full-auto", alias = "full_auto")]
+    FullAccess,
+    /// Legacy read-only preset (Ask + Deny on edits, shell, MCP, ACP).
     Plan,
-    #[value(alias = "full_auto")]
-    FullAuto,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -205,13 +207,25 @@ fn main() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let mut config = AppConfig::load_merged(Some(&cwd))?;
     if let Some(mode) = cli.permission_mode {
-        config.general.default_permission_mode = match mode {
-            PermissionMode::Ask => "ask",
-            PermissionMode::AutoEdit => "auto_edit",
-            PermissionMode::Plan => "plan",
-            PermissionMode::FullAuto => "full_auto",
-        }
-        .into();
+        let policy = match mode {
+            PermissionMode::Ask => {
+                let mut p = config.effective_permissions();
+                p.mode = meh_core::PermissionMode::Ask;
+                p
+            }
+            PermissionMode::AutoApprove => {
+                let mut p = config.effective_permissions();
+                p.mode = meh_core::PermissionMode::AutoApprove;
+                p
+            }
+            PermissionMode::FullAccess => {
+                let mut p = config.effective_permissions();
+                p.mode = meh_core::PermissionMode::FullAccess;
+                p
+            }
+            PermissionMode::Plan => meh_core::PermissionPolicy::read_only_plan(),
+        };
+        config.set_permissions(policy);
     }
 
     if cli.acp {
@@ -350,9 +364,14 @@ mod goal_cli_tests {
     fn parses_new_global_options_and_list_commands() {
         for mode in [
             "ask",
+            "ask-me",
+            "auto-approve",
+            "auto_approve",
             "auto-edit",
             "auto_edit",
             "plan",
+            "full-access",
+            "full_access",
             "full-auto",
             "full_auto",
         ] {

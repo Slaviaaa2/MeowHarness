@@ -1,34 +1,13 @@
 //! Permission-gated filesystem and shell operations with undo checkpoints.
-use crate::PermissionMode;
+pub use crate::{PermissionDecision, PermissionMode, PermissionPolicy, ToolAccess};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolAccess {
-    Read,
-    Edit,
-    Shell,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionDecision {
-    Allow,
-    Ask,
-    Deny,
-}
-
 pub fn permission(mode: PermissionMode, access: ToolAccess) -> PermissionDecision {
-    use PermissionDecision::*;
-    match (mode, access) {
-        (PermissionMode::Plan, ToolAccess::Read) => Allow,
-        (PermissionMode::Plan, _) => Deny,
-        (PermissionMode::Ask, ToolAccess::Read) => Allow,
-        (PermissionMode::Ask, _) => Ask,
-        (PermissionMode::AutoEdit, ToolAccess::Shell) => Ask,
-        (PermissionMode::AutoEdit | PermissionMode::FullAuto, _) => Allow,
-    }
+    mode.base_decision(access)
 }
 
 struct Checkpoint {
@@ -40,12 +19,25 @@ struct Checkpoint {
 pub struct ToolEngine {
     root: PathBuf,
     additional_roots: Vec<PathBuf>,
-    mode: PermissionMode,
+    policy: PermissionPolicy,
     checkpoints: Vec<Checkpoint>,
+    secrets: crate::secrets::SecretVault,
 }
 impl ToolEngine {
     pub fn set_mode(&mut self, mode: PermissionMode) {
-        self.mode = mode;
+        self.policy.mode = mode;
+    }
+    pub fn set_policy(&mut self, policy: PermissionPolicy) {
+        self.policy = policy;
+    }
+    pub fn policy(&self) -> &PermissionPolicy {
+        &self.policy
+    }
+    pub fn secrets(&self) -> &crate::secrets::SecretVault {
+        &self.secrets
+    }
+    pub fn secrets_mut(&mut self) -> &mut crate::secrets::SecretVault {
+        &mut self.secrets
     }
     pub fn new(root: impl AsRef<Path>, mode: PermissionMode) -> io::Result<Self> {
         Self::with_additional_roots(root, &[], mode)
@@ -55,6 +47,13 @@ impl ToolEngine {
         root: impl AsRef<Path>,
         additional: &[PathBuf],
         mode: PermissionMode,
+    ) -> io::Result<Self> {
+        Self::with_policy(root, additional, PermissionPolicy::from_mode(mode))
+    }
+    pub fn with_policy(
+        root: impl AsRef<Path>,
+        additional: &[PathBuf],
+        policy: PermissionPolicy,
     ) -> io::Result<Self> {
         let root = root.as_ref().canonicalize()?;
         if !root.is_dir() {
@@ -85,8 +84,9 @@ impl ToolEngine {
         Ok(Self {
             root,
             additional_roots,
-            mode,
+            policy,
             checkpoints: Vec::new(),
+            secrets: crate::secrets::SecretVault::default(),
         })
     }
     fn contains_resolved(&self, path: &Path) -> bool {
@@ -98,21 +98,15 @@ impl ToolEngine {
     }
     /// External tools are treated as potentially state-changing regardless of server hints.
     pub fn external_decision(&self) -> PermissionDecision {
-        permission(self.mode, ToolAccess::Shell)
+        self.policy.external_decision()
     }
     pub fn decision_for(&self, name: &str) -> Option<PermissionDecision> {
-        let access = match name {
-            "read_file" | "glob" | "grep" => ToolAccess::Read,
-            "write_file" | "edit_file" => ToolAccess::Edit,
-            "shell" => ToolAccess::Shell,
-            _ => return None,
-        };
-        Some(permission(self.mode, access))
+        self.policy.decision_for_tool(name)
     }
-    fn authorize(&self, access: ToolAccess, approved: bool) -> io::Result<()> {
-        match permission(self.mode, access) {
-            PermissionDecision::Allow => Ok(()),
-            PermissionDecision::Ask if approved => Ok(()),
+    fn authorize_tool(&self, tool: &str, approved: bool) -> io::Result<()> {
+        match self.policy.decision_for_tool(tool) {
+            Some(PermissionDecision::Allow) => Ok(()),
+            Some(PermissionDecision::Ask) if approved => Ok(()),
             _ => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "tool operation not permitted",
@@ -145,18 +139,11 @@ impl ToolEngine {
         }
         Ok(candidate)
     }
-    pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        self.authorize(ToolAccess::Read, false)?;
-        fs::read(self.resolve(path.as_ref())?)
+    fn read_file_inner(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(self.resolve(path)?)
     }
-    pub fn write_file(
-        &mut self,
-        path: impl AsRef<Path>,
-        data: &[u8],
-        approved: bool,
-    ) -> io::Result<()> {
-        self.authorize(ToolAccess::Edit, approved)?;
-        let path = self.resolve(path.as_ref())?;
+    fn write_file_inner(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let path = self.resolve(path)?;
         let before = match fs::read(&path) {
             Ok(data) => Some(data),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -170,6 +157,26 @@ impl ToolEngine {
         });
         Ok(())
     }
+    pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        self.read_file_with_approval(path, false)
+    }
+    pub fn read_file_with_approval(
+        &self,
+        path: impl AsRef<Path>,
+        approved: bool,
+    ) -> io::Result<Vec<u8>> {
+        self.authorize_tool("read_file", approved)?;
+        self.read_file_inner(path.as_ref())
+    }
+    pub fn write_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        data: &[u8],
+        approved: bool,
+    ) -> io::Result<()> {
+        self.authorize_tool("write_file", approved)?;
+        self.write_file_inner(path.as_ref(), data)
+    }
     pub fn edit_file(
         &mut self,
         path: impl AsRef<Path>,
@@ -177,8 +184,8 @@ impl ToolEngine {
         new: &str,
         approved: bool,
     ) -> io::Result<()> {
-        self.authorize(ToolAccess::Edit, approved)?;
-        let text = String::from_utf8(self.read_file(path.as_ref())?)
+        self.authorize_tool("edit_file", approved)?;
+        let text = String::from_utf8(self.read_file_inner(path.as_ref())?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if old.is_empty() || text.matches(old).count() != 1 {
             return Err(io::Error::new(
@@ -186,10 +193,10 @@ impl ToolEngine {
                 "edit must match exactly once",
             ));
         }
-        self.write_file(path, text.replacen(old, new, 1).as_bytes(), approved)
+        self.write_file_inner(path.as_ref(), text.replacen(old, new, 1).as_bytes())
     }
     pub fn undo(&mut self, approved: bool) -> io::Result<()> {
-        self.authorize(ToolAccess::Edit, approved)?;
+        self.authorize_tool("write_file", approved)?;
         let checkpoint = self
             .checkpoints
             .last()
@@ -226,7 +233,10 @@ impl ToolEngine {
     }
     /// Expand a workspace-relative glob, excluding paths that resolve outside the workspace.
     pub fn glob(&self, pattern: &str) -> io::Result<Vec<PathBuf>> {
-        self.authorize(ToolAccess::Read, false)?;
+        self.glob_with_approval(pattern, false)
+    }
+    pub fn glob_with_approval(&self, pattern: &str, approved: bool) -> io::Result<Vec<PathBuf>> {
+        self.authorize_tool("glob", approved)?;
         let pattern_path = Path::new(pattern);
         if pattern_path
             .components()
@@ -276,7 +286,15 @@ impl ToolEngine {
         directory: impl AsRef<Path>,
         needle: &str,
     ) -> io::Result<Vec<(PathBuf, usize, String)>> {
-        self.authorize(ToolAccess::Read, false)?;
+        self.grep_with_approval(directory, needle, false)
+    }
+    pub fn grep_with_approval(
+        &self,
+        directory: impl AsRef<Path>,
+        needle: &str,
+        approved: bool,
+    ) -> io::Result<Vec<(PathBuf, usize, String)>> {
+        self.authorize_tool("grep", approved)?;
         let mut pending = vec![self.resolve(directory.as_ref())?];
         let mut matches = Vec::new();
         while let Some(dir) = pending.pop() {
@@ -303,21 +321,50 @@ impl ToolEngine {
         Ok(matches)
     }
     pub fn shell(&self, command: &str, approved: bool) -> io::Result<std::process::Output> {
-        self.authorize(ToolAccess::Shell, approved)?;
-        #[cfg(unix)]
-        let mut process = {
-            let mut p = Command::new("sh");
-            p.arg("-c");
-            p
-        };
-        #[cfg(windows)]
-        let mut process = {
-            let mut p = Command::new("cmd");
-            p.arg("/C");
-            p
-        };
-        process.arg(command).current_dir(&self.root).output()
+        self.authorize_tool("shell", approved)?;
+        let mut process = shell_command(command, &self.root);
+        let prepared = self.secrets.prepare_shell_env()?;
+        prepared.apply(&mut process);
+        process.output()
     }
+    /// Execute a shell command with injected secrets, redact any leaked secret values from
+    /// stdout/stderr, and immediately expire `SecretScope::Once` entries.
+    pub fn shell_redacted(
+        &mut self,
+        command: &str,
+        approved: bool,
+    ) -> io::Result<(std::process::ExitStatus, String, String)> {
+        self.authorize_tool("shell", approved)?;
+        let mut process = shell_command(command, &self.root);
+        let prepared = self.secrets.prepare_shell_env()?;
+        prepared.apply(&mut process);
+        let output = process.output()?;
+        let stdout = self
+            .secrets
+            .redact_output(&String::from_utf8_lossy(&output.stdout));
+        let stderr = self
+            .secrets
+            .redact_output(&String::from_utf8_lossy(&output.stderr));
+        prepared.consume_once(&mut self.secrets);
+        Ok((output.status, stdout, stderr))
+    }
+}
+
+fn shell_command(command: &str, root: &Path) -> Command {
+    #[cfg(unix)]
+    let mut process = {
+        let mut p = Command::new("sh");
+        p.arg("-c");
+        p
+    };
+    #[cfg(windows)]
+    let mut process = {
+        let mut p = Command::new("cmd");
+        p.arg("/C");
+        p
+    };
+    process.arg(command).current_dir(root);
+    process
 }
 
 impl ToolEngine {
@@ -339,7 +386,7 @@ impl ToolEngine {
                 })
         };
         match name {
-            "read_file" => String::from_utf8(self.read_file(arg("path")?)?)
+            "read_file" => String::from_utf8(self.read_file_with_approval(arg("path")?, approved)?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             "write_file" => {
                 self.write_file(arg("path")?, arg("content")?.as_bytes(), approved)?;
@@ -349,16 +396,18 @@ impl ToolEngine {
                 self.edit_file(arg("path")?, arg("old")?, arg("new")?, approved)?;
                 Ok("File edited".into())
             }
-            "glob" => serde_json::to_string(&self.glob(arg("pattern")?)?).map_err(io::Error::other),
-            "grep" => serde_json::to_string(&self.grep(arg("directory")?, arg("needle")?)?)
+            "glob" => serde_json::to_string(&self.glob_with_approval(arg("pattern")?, approved)?)
                 .map_err(io::Error::other),
+            "grep" => serde_json::to_string(&self.grep_with_approval(
+                arg("directory")?,
+                arg("needle")?,
+                approved,
+            )?)
+            .map_err(io::Error::other),
             "shell" => {
-                let output = self.shell(arg("command")?, approved)?;
+                let (status, stdout, stderr) = self.shell_redacted(arg("command")?, approved)?;
                 Ok(format!(
-                    "exit: {}\nstdout:\n{}\nstderr:\n{}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
+                    "exit: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
                 ))
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),
@@ -381,10 +430,26 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         ("grep", "Search file contents", &["directory", "needle"]),
         ("shell", "Run a shell command", &["command"]),
     ];
-    specs.iter().map(|(name, description, fields)| {
+    let mut defs: Vec<meh_providers::ToolDefinition> = specs.iter().map(|(name, description, fields)| {
         let properties = fields.iter().map(|field| ((*field).to_owned(), json!({"type": "string"}))).collect::<serde_json::Map<_, _>>();
         meh_providers::ToolDefinition { name: (*name).into(), description: (*description).into(), input_schema: json!({"type": "object", "properties": properties, "required": fields, "additionalProperties": false}) }
-    }).collect()
+    }).collect();
+    defs.push(meh_providers::ToolDefinition {
+        name: "request_secret".into(),
+        description: "Request a sensitive credential (e.g. sudo password, token, PIN) from the user without exposing the value to the assistant. Returns only the env var name injected into subsequent shell commands (MEH_SECRET_<NAME> for delivery='env', or MEH_SECRET_FILE_<NAME> pointing to a 0600 temp file for delivery='file', usable e.g. as `sudo -S -p '' <cmd> < \"$MEH_SECRET_FILE_SUDO_PASSWORD\"`).".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Short identifier using letters, digits, _ or - (e.g. sudo_password, npm_token)"},
+                "prompt": {"type": "string", "description": "Clear reason shown to the user"},
+                "delivery": {"type": "string", "enum": ["env", "file"], "description": "How to deliver to shell commands (default: env; use file for sudo -S stdin)"},
+                "scope": {"type": "string", "enum": ["once", "session", "persistent"], "description": "Suggested retention scope (user can override in the prompt)"}
+            },
+            "required": ["name", "prompt"],
+            "additionalProperties": false
+        }),
+    });
+    defs
 }
 
 #[cfg(test)]
@@ -405,7 +470,7 @@ mod tests {
         let mut tools = ToolEngine::with_additional_roots(
             &root,
             &[extra.clone(), extra.clone()],
-            PermissionMode::AutoEdit,
+            PermissionMode::AutoApprove,
         )
         .unwrap();
         assert_eq!(tools.read_file("same.txt").unwrap(), b"main");
@@ -442,43 +507,74 @@ mod tests {
         assert!(ToolEngine::with_additional_roots(
             &root,
             &[PathBuf::from("relative")],
-            PermissionMode::Plan
+            PermissionMode::Ask
         )
         .is_err());
         assert!(ToolEngine::with_additional_roots(
             &root,
             &[base.join("missing")],
-            PermissionMode::Plan
+            PermissionMode::Ask
         )
         .is_err());
         assert!(ToolEngine::with_additional_roots(
             &root,
             &[root.join("same.txt")],
-            PermissionMode::Plan
+            PermissionMode::Ask
         )
         .is_err());
         fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    fn permission_modes_gate_operations() {
+    fn permission_modes_and_overrides_gate_operations() {
         assert_eq!(
-            permission(PermissionMode::Plan, ToolAccess::Shell),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            permission(PermissionMode::AutoEdit, ToolAccess::Shell),
+            permission(PermissionMode::Ask, ToolAccess::Shell),
             PermissionDecision::Ask
         );
         assert_eq!(
-            permission(PermissionMode::FullAuto, ToolAccess::Edit),
+            permission(PermissionMode::AutoApprove, ToolAccess::Shell),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            permission(PermissionMode::FullAccess, ToolAccess::Edit),
             PermissionDecision::Allow
         );
+
+        let root = std::env::temp_dir().join(format!("meh-perm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("note.txt"), "hello").unwrap();
+        let mut policy = PermissionPolicy::from_mode(PermissionMode::AutoApprove);
+        policy.set_override_for_key("write_file", crate::ToolPermissionOverride::Deny);
+        policy.set_override_for_key("shell", crate::ToolPermissionOverride::Allow);
+        policy.set_override_for_key("read_file", crate::ToolPermissionOverride::Ask);
+        let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        assert_eq!(
+            engine.decision_for("write_file"),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            engine.decision_for("edit_file"),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            engine.decision_for("shell"),
+            Some(PermissionDecision::Allow)
+        );
+        assert!(engine.write_file("x.txt", b"no", true).is_err());
+        assert!(engine
+            .edit_file("note.txt", "hello", "world", false)
+            .is_ok());
+        assert!(engine.read_file("note.txt").is_err());
+        assert_eq!(
+            engine.read_file_with_approval("note.txt", true).unwrap(),
+            b"world"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn edit_undo_preserves_external_changes() {
         let root = std::env::temp_dir().join(format!("meh-tools-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let mut engine = ToolEngine::new(&root, PermissionMode::AutoEdit).unwrap();
+        let mut engine = ToolEngine::new(&root, PermissionMode::AutoApprove).unwrap();
         engine.write_file("a", b"one", false).unwrap();
         engine.edit_file("a", "one", "two", false).unwrap();
         engine.undo(false).unwrap();

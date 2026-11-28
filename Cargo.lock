@@ -2164,6 +2164,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2199,14 +2200,17 @@ dependencies = [
  "glob",
  "interprocess",
  "libc",
+ "meh-config",
  "meh-core",
  "meh-providers",
  "meh-storage",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
  "widestring",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

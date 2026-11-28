@@ -45,5 +45,17 @@ Each interactive `meh` instance registers a beacon (`<id>.json`) and socket (`<i
 - **ACP Server (`meh --acp`)**: Exposes `meh` over stdio ACP with session conversation history, permission approval forwarding to the ACP client, client-supplied stdio / Streamable HTTP MCP servers (legacy SSE rejected), and validated absolute additional workspace roots.
 
 ### MCP (`rmcp`)
-- **MCP Client**: Merges `~/.meh/mcp.json`, `<repo>/.mcp.json`, and `<repo>/.meh/mcp.json` (`stdio` and `Streamable HTTP`). Starts servers at conversation launch and fails fast if a configured server cannot connect. All external MCP tools obey the active permission mode (`plan` denies, `ask`/`auto-edit` prompt, `full-auto` allows).
+- **MCP Client**: Merges `~/.meh/mcp.json`, `<repo>/.mcp.json`, and `<repo>/.meh/mcp.json` (`stdio` and `Streamable HTTP`). Starts servers at conversation launch and fails fast if a configured server cannot connect. All external MCP tools obey the active permission policy (`Ask Me`/`Auto Approve` prompt, `Full Access` allows, or any per-tool Advanced override on `mcp`).
 - **MCP Server (`meh mcp serve`)**: Serves stdio (default) or loopback Streamable HTTP (`--http [--bind ADDR]`). Exposes `meh_providers_status`, `meh_usage_summary`, `meh_goal_status` (read-only), plus `meh_spawn_subagent` (`--allow-spawn`) and `meh_session_send` (`--allow-session-send`).
+
+---
+
+## 6. Permissions & Zero-Exposure Secret Vault
+
+- **Permissions (`/permissions`)**:
+  - **Standard tab**: 3 base modes — **Ask Me** (`ask`), **Auto Approve** (`auto_approve`, auto-allows workspace edits), and **Full Access** (`full_access`). Legacy aliases (`auto-edit`, `full-auto`, `plan`) remain supported.
+  - **Advanced tab**: Per-tool overrides (`Inherit` / `Allow` / `Ask` / `Deny`) layered over the base mode for `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `shell`, `mcp`, and `acp`, persisted in `[permissions]` of `config.toml`.
+- **Zero-Exposure Secrets (`/secrets` & `request_secret`)**:
+  - Agents can call the built-in `request_secret` tool (`name`, `prompt`, `delivery`: `env` | `file`, `scope`: `once` | `session` | `persistent`).
+  - The TUI opens a masked prompt where the user controls retention scope and delivery mode; the plaintext value is never returned to the agent, logged, or stored in `config.toml`.
+  - `shell` commands receive only child-process env bindings (`MEH_SECRET_<NAME>` or a `0600` temp file path in `MEH_SECRET_FILE_<NAME>` suitable for `sudo -S -p '' <cmd> < "$MEH_SECRET_FILE_..."`). Temp files are zeroized on drop, `once` secrets expire immediately after the next shell call, and all active secret values are redacted (`[REDACTED]`) from command stdout/stderr.

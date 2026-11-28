@@ -282,14 +282,13 @@ impl ConversationRunner {
         additional_roots: &[std::path::PathBuf],
         servers: Option<std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>>,
     ) -> anyhow::Result<Self> {
-        use meh_orchestrator::PermissionMode;
-        let mode = match config.general.default_permission_mode.as_str() {
-            "plan" => PermissionMode::Plan,
-            "ask" => PermissionMode::Ask,
-            "auto_edit" => PermissionMode::AutoEdit,
-            "full_auto" => PermissionMode::FullAuto,
-            other => anyhow::bail!("Unknown permission mode: {other}"),
-        };
+        let raw_mode = config.general.default_permission_mode.trim();
+        if !raw_mode.eq_ignore_ascii_case("plan")
+            && meh_core::PermissionMode::parse(raw_mode).is_none()
+        {
+            anyhow::bail!("Unknown permission mode: {raw_mode}");
+        }
+        let policy = config.effective_permissions();
         let mcp = match servers {
             Some(servers) if !servers.is_empty() => Some(McpTools(
                 meh_protocol::mcp_client::Clients::start_in_directory(
@@ -300,13 +299,14 @@ impl ConversationRunner {
             _ => None,
         };
         let registry = meh_config::skills::SkillRegistry::discover(Some(cwd), &config.skills);
+        let mut engine =
+            meh_orchestrator::tools::ToolEngine::with_policy(cwd, additional_roots, policy)?;
+        engine
+            .secrets_mut()
+            .set_persistent_store(Arc::new(KeyringCredentialStore::new()));
         Ok(Self {
             history: HashMap::new(),
-            engine: meh_orchestrator::tools::ToolEngine::with_additional_roots(
-                cwd,
-                additional_roots,
-                mode,
-            )?,
+            engine,
             system_prompt: skill_prompt(&registry, additional_roots),
             mcp,
         })
@@ -350,7 +350,7 @@ impl ConversationRunner {
             system_prompt: self.system_prompt.clone(),
             messages,
         };
-        let result = meh_orchestrator::tool_loop::run_with_external_streamed(
+        let result = meh_orchestrator::tool_loop::run_with_external_streamed_and_secrets(
             adapter,
             &mut request,
             &mut self.engine,
@@ -380,6 +380,42 @@ impl ConversationRunner {
             &mut |delta| {
                 if let Some(tx) = approval_tx {
                     let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                }
+            },
+            &mut |req| {
+                use meh_orchestrator::secrets::SecretGrant;
+                use meh_tui::SecretPromptResponse;
+                let Some(tx) = approval_tx else {
+                    return SecretGrant::Declined;
+                };
+                let (reply, rx) = mpsc::channel();
+                if tx
+                    .send(TuiEvent::SecretRequest {
+                        name: req.name.clone(),
+                        prompt: req.prompt.clone(),
+                        suggested_scope: req.suggested_scope,
+                        delivery: req.delivery,
+                        has_stored_persistent: req.has_stored_persistent,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return SecretGrant::Declined;
+                }
+                match rx.recv().unwrap_or(SecretPromptResponse::Declined) {
+                    SecretPromptResponse::Provided {
+                        ref value,
+                        scope,
+                        delivery,
+                    } => SecretGrant::Provided {
+                        value: zeroize::Zeroizing::new(value.clone()),
+                        scope,
+                        delivery,
+                    },
+                    SecretPromptResponse::UseStored { delivery } => {
+                        SecretGrant::UseStored { delivery }
+                    }
+                    SecretPromptResponse::Declined => SecretGrant::Declined,
                 }
             },
         );
@@ -573,13 +609,13 @@ fn start_oauth_worker(
 }
 
 pub fn run_tui(config: AppConfig) -> anyhow::Result<()> {
-    let provider = config.general.default_provider.as_deref().unwrap_or("");
-    let model = config
-        .providers
-        .iter()
-        .find(|p| p.id == provider)
-        .and_then(|p| p.default_model.as_deref())
+    let active = config.active_model_ref();
+    let provider = active
+        .as_ref()
+        .map(|a| a.provider_id.as_str())
+        .or(config.general.default_provider.as_deref())
         .unwrap_or("");
+    let model = active.as_ref().map(|a| a.model_id.as_str()).unwrap_or("");
     let history = crate::session_history::SessionHistory::start(
         &meh_config::global_meh_dir().join("history.db"),
         &std::env::current_dir()?,
@@ -624,14 +660,14 @@ fn dashboard_worker(
         }
     };
     let mut oauth_pending = false;
-    let mut permission_mode = config.general.default_permission_mode.clone();
+    let mut permission_policy = config.effective_permissions();
     while let Some(updated) = dashboard_run(
         &config,
         &tx,
         &rx,
         &actions,
         &mut oauth_pending,
-        &mut permission_mode,
+        &mut permission_policy,
         sessions.as_ref(),
         session_id,
     )? {
@@ -650,14 +686,14 @@ fn record_subagent_usage(
         session_id: session_id.to_string(),
         provider_id: provider.into(),
         model_id: model.into(),
+        estimated_cost_usd: meh_core::estimate_cost_usd(model, &usage),
         usage,
-        estimated_cost_usd: 0.0,
         covered_by_plan: false,
         recorded_at_unix: now(),
     })
 }
-fn preserve_permission_mode(config: &mut AppConfig, mode: &str) {
-    config.general.default_permission_mode = mode.to_owned();
+fn preserve_permission_policy(config: &mut AppConfig, policy: &meh_core::PermissionPolicy) {
+    config.set_permissions(policy.clone());
 }
 #[allow(clippy::too_many_arguments)]
 fn dashboard_run(
@@ -666,7 +702,7 @@ fn dashboard_run(
     rx: &Receiver<DashboardAction>,
     actions: &Sender<DashboardAction>,
     oauth_pending: &mut bool,
-    permission_mode: &mut String,
+    permission_policy: &mut meh_core::PermissionPolicy,
     sessions: Option<&crate::ipc_runtime::Sessions>,
     session_id: uuid::Uuid,
 ) -> anyhow::Result<Option<AppConfig>> {
@@ -674,16 +710,16 @@ fn dashboard_run(
     let db = store(&dir.join("history.db"))?;
     let snapshot_path = LastSessionSnapshot::default_path();
     let previous = LastSessionSnapshot::load(&snapshot_path)?;
-    let plan_mode = Arc::new(std::sync::atomic::AtomicBool::new(
-        permission_mode == "plan",
+    let acp_decision = Arc::new(std::sync::atomic::AtomicU8::new(
+        acp_approval::encode_decision(permission_policy.acp_decision()),
     ));
     let mut adapters = Vec::new();
     let mut unavailable = HashMap::new();
     for cfg in config.providers.iter().filter(|c| c.enabled) {
-        let permissions = Arc::new(acp_approval::TuiPermissionHandler {
-            tx: tx.clone(),
-            plan_mode: plan_mode.clone(),
-        });
+        let permissions = Arc::new(acp_approval::TuiPermissionHandler::new(
+            tx.clone(),
+            acp_decision.clone(),
+        ));
         match Adapter::new_with_permissions(cfg.clone(), permissions) {
             Ok(a) => adapters.push(a),
             Err(e) => {
@@ -760,22 +796,55 @@ fn dashboard_run(
                 conversation.history.clear();
                 report(tx, "Conversation history cleared.");
             }
-            Ok(DashboardAction::SetPermissionMode(mode)) => {
-                use meh_orchestrator::PermissionMode;
-                let parsed = match mode.as_str() {
-                    "ask" => Some(PermissionMode::Ask),
-                    "auto_edit" => Some(PermissionMode::AutoEdit),
-                    "plan" => Some(PermissionMode::Plan),
-                    "full_auto" => Some(PermissionMode::FullAuto),
-                    _ => None,
-                };
-                if let Some(parsed) = parsed {
-                    conversation.engine.set_mode(parsed);
-                    *permission_mode = mode.clone();
-                    plan_mode.store(mode == "plan", std::sync::atomic::Ordering::Release);
-                    report(tx, format!("Permission mode set to {mode}."));
-                } else {
-                    report(tx, format!("Unknown permission mode: {mode}"));
+            Ok(DashboardAction::SetPermissionPolicy(policy)) => {
+                conversation.engine.set_policy(policy.clone());
+                acp_decision.store(
+                    acp_approval::encode_decision(policy.acp_decision()),
+                    std::sync::atomic::Ordering::Release,
+                );
+                *permission_policy = policy;
+            }
+            Ok(DashboardAction::SelectModel { .. }) => {}
+            Ok(DashboardAction::RefreshSecrets) => {
+                let _ = tx.send(TuiEvent::Secrets(
+                    conversation.engine.secrets().list_metadata(),
+                ));
+            }
+            Ok(DashboardAction::SaveSecret(submission)) => {
+                match conversation.engine.secrets_mut().store(
+                    &submission.name,
+                    &submission.value,
+                    submission.scope,
+                    submission.delivery,
+                    &submission.prompt,
+                ) {
+                    Ok(meta) => {
+                        let _ = tx.send(TuiEvent::Secrets(
+                            conversation.engine.secrets().list_metadata(),
+                        ));
+                        report(
+                            tx,
+                            format!(
+                                "Secret '{}' saved ({} · ${}). Value is never exposed to agents.",
+                                meta.name,
+                                meta.scope.short_label(),
+                                meta.env_var
+                            ),
+                        );
+                    }
+                    Err(error) => report(tx, format!("Could not save secret: {error}")),
+                }
+            }
+            Ok(DashboardAction::DeleteSecret { name }) => {
+                match conversation.engine.secrets_mut().delete(&name) {
+                    Ok(true) => {
+                        let _ = tx.send(TuiEvent::Secrets(
+                            conversation.engine.secrets().list_metadata(),
+                        ));
+                        report(tx, format!("Secret '{name}' deleted."));
+                    }
+                    Ok(false) => report(tx, format!("Secret '{name}' was not found.")),
+                    Err(error) => report(tx, format!("Could not delete secret: {error}")),
                 }
             }
             Ok(DashboardAction::RefreshSessions) => match sessions {
@@ -920,7 +989,7 @@ fn dashboard_run(
                 match result {
                     Ok(()) => {
                         let mut updated = AppConfig::load_from_path(&dir.join("config.toml"))?;
-                        preserve_permission_mode(&mut updated, permission_mode);
+                        preserve_permission_policy(&mut updated, permission_policy);
                         let provider = updated
                             .providers
                             .iter()
@@ -929,7 +998,7 @@ fn dashboard_run(
                                 anyhow::anyhow!("ChatGPT provider registration missing")
                             })?;
                         let _ = tx.send(TuiEvent::OAuthProviderConfigured(provider.clone()));
-                        report(tx, "ChatGPT connected. Select a model using /providers.");
+                        report(tx, "ChatGPT connected. Select a model using /model.");
                         return Ok(Some(updated));
                     }
                     Err(error) => report(tx, format!("ChatGPT sign-in failed: {error}")),
@@ -943,7 +1012,7 @@ fn dashboard_run(
             ),
             Ok(DashboardAction::RegisterProvider(form)) => match register_provider(&form) {
                 Ok((mut updated, provider)) => {
-                    preserve_permission_mode(&mut updated, permission_mode);
+                    preserve_permission_policy(&mut updated, permission_policy);
                     let _ = tx.send(TuiEvent::ProviderConfigured(provider));
                     return Ok(Some(updated));
                 }
@@ -957,6 +1026,7 @@ fn dashboard_run(
                 prompt,
             }) => {
                 if let Some(adapter) = adapters.iter().find(|a| a.adapter().id() == provider_id) {
+                    let kind = adapter.adapter().kind();
                     match conversation.complete(adapter.adapter(), &model_id, &prompt, Some(tx)) {
                         Ok(response) => {
                             service.confirm_inference_recovery(&provider_id, now())?;
@@ -964,10 +1034,13 @@ fn dashboard_run(
                             db.record_token_event(&meh_storage::TokenUsageEvent {
                                 session_id: session_id.to_string(),
                                 provider_id,
+                                estimated_cost_usd: meh_core::estimate_cost_usd(
+                                    &model_id,
+                                    &response.usage,
+                                ),
                                 model_id,
                                 usage: response.usage,
-                                estimated_cost_usd: 0.0,
-                                covered_by_plan: false,
+                                covered_by_plan: meh_core::is_plan_covered_kind(kind),
                                 recorded_at_unix: now(),
                             })?;
                         }
@@ -997,9 +1070,10 @@ fn dashboard_run(
             Ok(DashboardAction::ShowContext) => {
                 let registry =
                     meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
+                let badge = permission_policy.display_badge();
                 report(
                     tx,
-                    dashboard_actions::context(&registry, &conversation, permission_mode),
+                    dashboard_actions::context(&registry, &conversation, &badge),
                 );
             }
             Ok(DashboardAction::CompactConversation) => {
@@ -1258,7 +1332,7 @@ impl meh_protocol::acp::Backend for ProtocolHost {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("no model selected"))?;
             let approval = Arc::new(acp_approval::SessionPermissionHandler::new(
-                config.general.default_permission_mode == "plan",
+                config.effective_permissions().acp_decision() == meh_core::PermissionDecision::Deny,
             ));
             let servers = merged_mcp_servers(&cwd, client_servers)?;
             let nested = cfg.kind == ProviderKind::AcpAgent;
@@ -1483,12 +1557,14 @@ fn run_goal_inner(
         .filter_map(|p| {
             let permissions: Arc<dyn meh_providers::acp::PermissionHandler> = match events.as_ref()
             {
-                Some(tx) => Arc::new(acp_approval::TuiPermissionHandler {
-                    tx: tx.clone(),
-                    plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(
-                        config.general.default_permission_mode == "plan",
+                Some(tx) => Arc::new(acp_approval::TuiPermissionHandler::new(
+                    tx.clone(),
+                    Arc::new(std::sync::atomic::AtomicU8::new(
+                        acp_approval::encode_decision(
+                            config.effective_permissions().acp_decision(),
+                        ),
                     )),
-                }),
+                )),
                 None => Arc::new(meh_providers::acp::DenyPermissions),
             };
             Adapter::new_with_permissions(p.clone(), permissions).ok()
@@ -1790,8 +1866,12 @@ mod tests {
     #[test]
     fn reload_preserves_permission_mode() {
         let mut config = AppConfig::default();
-        preserve_permission_mode(&mut config, "full_auto");
-        assert_eq!(config.general.default_permission_mode, "full_auto");
+        let mut policy =
+            meh_core::PermissionPolicy::from_mode(meh_core::PermissionMode::FullAccess);
+        policy.set_override_for_key("shell", meh_core::ToolPermissionOverride::Ask);
+        preserve_permission_policy(&mut config, &policy);
+        assert_eq!(config.general.default_permission_mode, "full_access");
+        assert_eq!(config.effective_permissions(), policy);
     }
 
     #[test]

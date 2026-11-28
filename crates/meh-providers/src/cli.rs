@@ -46,14 +46,24 @@ pub fn render_arguments(args: &[String], request: &CompletionRequest) -> Vec<Str
 }
 
 fn model(id: &str) -> ModelInfo {
-    ModelInfo {
-        id: id.into(),
-        display_name: None,
-        context_window: None,
-        supports_tools: false,
-        supports_vision: false,
-        supports_reasoning: false,
+    meh_core::model_info(id)
+}
+
+fn cli_models_with_defaults(config: &ProviderConfig) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    if let Some(default) = config
+        .default_model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        models.push(model(default.trim()));
     }
+    for candidate in meh_core::default_models_for_kind(config.kind) {
+        if !models.iter().any(|existing| existing.id == candidate.id) {
+            models.push(candidate);
+        }
+    }
+    models
 }
 fn failure(config: &ProviderConfig, message: &str) -> MehError {
     MehError::ProviderUnavailable {
@@ -199,13 +209,7 @@ impl ProviderAdapter for GenericCliAdapter {
         Ok(ProviderStatus::Ready)
     }
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(self
-            .config
-            .default_model
-            .as_deref()
-            .map(model)
-            .into_iter()
-            .collect())
+        Ok(cli_models_with_defaults(&self.config))
     }
     fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_with_directory(request, None)
@@ -284,13 +288,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
         Ok(ProviderStatus::Ready)
     }
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(self
-            .config
-            .default_model
-            .as_deref()
-            .map(model)
-            .into_iter()
-            .collect())
+        Ok(cli_models_with_defaults(&self.config))
     }
     fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_with_directory(request, None)
@@ -414,13 +412,7 @@ impl ProviderAdapter for CodexCliAdapter {
         }
     }
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(self
-            .config
-            .default_model
-            .as_deref()
-            .map(model)
-            .into_iter()
-            .collect())
+        Ok(cli_models_with_defaults(&self.config))
     }
     fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         self.complete_with_directory(request, None)

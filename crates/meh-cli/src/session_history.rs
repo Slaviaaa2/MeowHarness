@@ -50,14 +50,31 @@ impl SessionHistory {
     pub fn id(&self) -> Uuid {
         self.id
     }
+    #[cfg(test)]
     pub fn record(&self, provider: &str, model: &str, usage: TokenUsage) -> Result<()> {
+        self.record_with_cost(
+            provider,
+            model,
+            usage,
+            meh_core::estimate_cost_usd(model, &usage),
+            false,
+        )
+    }
+    pub fn record_with_cost(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: TokenUsage,
+        estimated_cost_usd: f64,
+        covered_by_plan: bool,
+    ) -> Result<()> {
         self.store.record_token_event(&TokenUsageEvent {
             session_id: self.id.to_string(),
             provider_id: provider.into(),
             model_id: model.into(),
             usage,
-            estimated_cost_usd: 0.0,
-            covered_by_plan: false,
+            estimated_cost_usd,
+            covered_by_plan,
             recorded_at_unix: now(),
         })
     }

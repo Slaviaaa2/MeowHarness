@@ -23,6 +23,7 @@ serde_json.workspace = true
 uuid.workspace = true
 agent-client-protocol = { version = "5.6", features = ["stdio"] }
 tokio = { version = "1", features = ["rt", "io-std", "net"] }
+zeroize = "1"
 
 [dev-dependencies]
 tempfile = "3"

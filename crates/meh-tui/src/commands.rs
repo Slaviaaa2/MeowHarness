@@ -83,12 +83,17 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef {
         name: "/model",
         aliases: &["/m"],
-        summary: "Switch active provider or model",
+        summary: "Browse and switch active provider:model with API pricing & specs",
     },
     SlashCommandDef {
         name: "/permissions",
         aliases: &["/mode"],
-        summary: "Switch permission mode (ask, auto-edit, plan, full-auto)",
+        summary: "Configure tool permissions (Ask Me / Auto Approve / Full Access + Advanced)",
+    },
+    SlashCommandDef {
+        name: "/secrets",
+        aliases: &["/secret", "/vault"],
+        summary: "Manage temporary & persistent secrets injected without exposing to agents",
     },
     SlashCommandDef {
         name: "/compact",

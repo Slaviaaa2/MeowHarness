@@ -921,13 +921,17 @@ impl crate::ProviderAdapter for ChatGptOAuthAdapter {
             .iter()
             .filter(|m| m["visibility"] == "list")
             .filter_map(|m| {
-                m["slug"].as_str().map(|id| meh_core::ModelInfo {
-                    id: id.into(),
-                    display_name: m["display_name"].as_str().map(str::to_owned),
-                    context_window: None,
-                    supports_tools: false,
-                    supports_vision: false,
-                    supports_reasoning: false,
+                m["slug"].as_str().map(|id| {
+                    meh_core::enrich_model_info(meh_core::ModelInfo {
+                        id: id.into(),
+                        display_name: m["display_name"].as_str().map(str::to_owned),
+                        context_window: None,
+                        supports_tools: false,
+                        supports_vision: false,
+                        supports_reasoning: false,
+                        pricing: None,
+                        summary: None,
+                    })
                 })
             })
             .collect())

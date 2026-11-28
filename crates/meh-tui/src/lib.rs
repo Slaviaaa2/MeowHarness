@@ -10,7 +10,7 @@ mod view;
 pub use timeline::TimelineEntry;
 pub use view::draw_ui;
 
-use completion::{CompletionKind, CompletionState};
+use completion::{CompletionContext, CompletionKind, CompletionState};
 use crossterm::{
     cursor::Show,
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -19,7 +19,10 @@ use crossterm::{
 };
 use dashboard::DashboardAction;
 use meh_config::{global_meh_dir, AppConfig};
-use meh_core::ResetEvent;
+use meh_core::{
+    format_model_ref, PermissionPolicy, ResetEvent, SecretDelivery, SecretMetadata, SecretScope,
+    ThemePreset,
+};
 use meh_providers::RecoveryAlert;
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use std::{
@@ -32,12 +35,16 @@ use std::{
 use theme::{ThemeSliderState, UiPalette, PRESETS};
 use timeline::TimelineView;
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroize;
 
 /// Active overlay modal in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     Providers,
+    Models,
+    Permissions,
+    Secrets,
     Login,
     Sessions,
     Usage,
@@ -55,6 +62,9 @@ impl CommandAction {
     fn dispatch(command: &commands::SlashCommandDef) -> Self {
         let modal = match command.name {
             "/providers" => ActiveModal::Providers,
+            "/model" => ActiveModal::Models,
+            "/permissions" => ActiveModal::Permissions,
+            "/secrets" => ActiveModal::Secrets,
             "/login" => ActiveModal::Login,
             "/sessions" => ActiveModal::Sessions,
             "/usage" => ActiveModal::Usage,
@@ -89,6 +99,47 @@ impl From<ResetEvent> for ToastNotification {
     }
 }
 
+/// User decision returned from the masked secret-entry modal.
+pub enum SecretPromptResponse {
+    Provided {
+        value: String,
+        scope: SecretScope,
+        delivery: SecretDelivery,
+    },
+    UseStored {
+        delivery: SecretDelivery,
+    },
+    Declined,
+}
+
+impl std::fmt::Debug for SecretPromptResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provided {
+                scope, delivery, ..
+            } => f
+                .debug_struct("SecretPromptResponse::Provided")
+                .field("value", &"[redacted]")
+                .field("scope", scope)
+                .field("delivery", delivery)
+                .finish(),
+            Self::UseStored { delivery } => f
+                .debug_struct("SecretPromptResponse::UseStored")
+                .field("delivery", delivery)
+                .finish(),
+            Self::Declined => write!(f, "SecretPromptResponse::Declined"),
+        }
+    }
+}
+
+impl Drop for SecretPromptResponse {
+    fn drop(&mut self) {
+        if let Self::Provided { value, .. } = self {
+            value.zeroize();
+        }
+    }
+}
+
 const TOAST_DURATION: Duration = Duration::from_secs(6);
 
 /// Updates the terminal shell can receive from a running session.
@@ -106,6 +157,7 @@ pub enum TuiEvent {
     OAuthProviderConfigured(meh_core::ProviderConfig),
     LoginError(String),
     Sessions(Vec<dashboard::SessionInfo>),
+    Secrets(Vec<SecretMetadata>),
     SessionMessage {
         from: String,
         body: String,
@@ -119,6 +171,14 @@ pub enum TuiEvent {
         name: String,
         arguments: String,
         reply: std::sync::mpsc::Sender<bool>,
+    },
+    SecretRequest {
+        name: String,
+        prompt: String,
+        suggested_scope: SecretScope,
+        delivery: SecretDelivery,
+        has_stored_persistent: bool,
+        reply: std::sync::mpsc::Sender<SecretPromptResponse>,
     },
 }
 
@@ -137,7 +197,8 @@ pub struct AppState {
     /// Data supplied by the application after probing providers and storage.
     pub dashboard: dashboard::DashboardState,
     pending_approval: Option<ToolApproval>,
-    input_cursor: usize,
+    pending_secret: Option<PendingSecretPrompt>,
+    pub(crate) input_cursor: usize,
     completion: CompletionState,
     theme_error: Option<String>,
     light_terminal: bool,
@@ -150,6 +211,24 @@ struct ToolApproval {
     arguments: String,
     reply: std::sync::mpsc::Sender<bool>,
     scroll: u16,
+}
+
+pub(crate) struct PendingSecretPrompt {
+    pub name: String,
+    pub prompt: String,
+    pub value: String,
+    pub scope: SecretScope,
+    pub delivery: SecretDelivery,
+    pub has_stored_persistent: bool,
+    pub use_stored: bool,
+    pub error: Option<String>,
+    reply: std::sync::mpsc::Sender<SecretPromptResponse>,
+}
+
+impl Drop for PendingSecretPrompt {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 
 impl AppState {
@@ -167,6 +246,7 @@ impl AppState {
             should_quit: false,
             dashboard: dashboard::DashboardState::default(),
             pending_approval: None,
+            pending_secret: None,
             input_cursor: 0,
             completion: CompletionState::default(),
             theme_error: None,
@@ -176,6 +256,15 @@ impl AppState {
             toast_queue: VecDeque::new(),
             active_toast: None,
         }
+    }
+
+    pub(crate) fn refresh_completion(&mut self) {
+        let ctx = CompletionContext {
+            config: &self.config,
+            models: &self.dashboard.models,
+            cwd: &self.working_directory,
+        };
+        self.completion.refresh(&self.input, self.input_cursor, ctx);
     }
 
     pub fn submit_input(&mut self) {
@@ -194,27 +283,22 @@ impl AppState {
         }
 
         self.timeline.push(TimelineEntry::User(raw.to_string()));
-        match self
-            .selected_provider_index()
-            .map(|index| &self.config.providers[index])
-        {
-            Some(provider) => match &provider.default_model {
-                Some(model) => {
-                    self.dashboard
-                        .actions
-                        .push_back(dashboard::DashboardAction::Complete {
-                            provider_id: provider.id.clone(),
-                            model_id: model.clone(),
-                            prompt: raw.to_string(),
-                        })
-                }
-                None => self.timeline.push(TimelineEntry::System(
-                    "Select a model using /providers before sending a message.".into(),
-                )),
-            },
-            None => self.timeline.push(TimelineEntry::System(
-                "Configure a provider before sending a message.".into(),
-            )),
+        if let Some(active) = self.config.active_model_ref() {
+            self.dashboard
+                .actions
+                .push_back(dashboard::DashboardAction::Complete {
+                    provider_id: active.provider_id,
+                    model_id: active.model_id,
+                    prompt: raw.to_string(),
+                });
+        } else if self.selected_provider_index().is_some() {
+            self.timeline.push(TimelineEntry::System(
+                "Select a model using /model before sending a message.".into(),
+            ));
+        } else {
+            self.timeline.push(TimelineEntry::System(
+                "Configure a provider with /login before sending a message.".into(),
+            ));
         }
         self.scroll_offset = 0;
     }
@@ -231,6 +315,7 @@ impl AppState {
             "/agents" => self.run_agents(raw, args),
             "/model" => self.run_model(raw, args),
             "/permissions" => self.run_permissions(raw, args),
+            "/theme" => self.run_theme(args),
             "/skills" => self.run_skills(raw, args),
             "/clear" => {
                 if args.is_empty() {
@@ -254,7 +339,7 @@ impl AppState {
             "/acp" => self.queue_no_args(raw, args, "/acp", DashboardAction::ShowAcp),
             "/diff" => self.queue_no_args(raw, args, "/diff", DashboardAction::ShowDiff),
             "/undo" => self.queue_no_args(raw, args, "/undo", DashboardAction::Undo),
-            "/providers" | "/login" | "/sessions" | "/history" | "/theme" | "/help" | "/quit" => {
+            "/providers" | "/login" | "/sessions" | "/history" | "/secrets" | "/help" | "/quit" => {
                 if args.is_empty() {
                     self.open_command(command);
                 } else {
@@ -270,19 +355,64 @@ impl AppState {
     fn open_command(&mut self, command: &commands::SlashCommandDef) {
         match CommandAction::dispatch(command) {
             CommandAction::Open(modal) => {
-                if modal == ActiveModal::Sessions {
-                    self.dashboard
-                        .actions
-                        .push_back(DashboardAction::RefreshSessions);
-                }
-                if modal == ActiveModal::ThemeSlider {
-                    self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
-                    self.theme_error = None;
+                match modal {
+                    ActiveModal::Sessions => {
+                        self.dashboard
+                            .actions
+                            .push_back(DashboardAction::RefreshSessions);
+                    }
+                    ActiveModal::Secrets => {
+                        self.dashboard.secret_form = None;
+                        self.dashboard.secret_error = None;
+                        self.dashboard
+                            .actions
+                            .push_back(DashboardAction::RefreshSecrets);
+                    }
+                    ActiveModal::Models => {
+                        dashboard::init_model_picker(self);
+                    }
+                    ActiveModal::Permissions => {
+                        dashboard::init_permissions_modal(self);
+                    }
+                    ActiveModal::ThemeSlider => {
+                        self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
+                        self.theme_error = None;
+                    }
+                    _ => {}
                 }
                 self.modal = modal;
             }
             CommandAction::Quit => self.should_quit = true,
         }
+    }
+
+    fn run_theme(&mut self, args: &str) {
+        if args.is_empty() {
+            self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
+            self.theme_error = None;
+            self.modal = ActiveModal::ThemeSlider;
+            return;
+        }
+        let preset = match args.trim().to_ascii_lowercase().as_str() {
+            "sakura-blush" | "sakura_blush" | "sakura" => Some(ThemePreset::SakuraBlush),
+            "rose-quartz" | "rose_quartz" | "rose" => Some(ThemePreset::RoseQuartz),
+            "peach-milk" | "peach_milk" | "peach" => Some(ThemePreset::PeachMilk),
+            "midnight-sakura" | "midnight_sakura" | "midnight" => Some(ThemePreset::MidnightSakura),
+            _ => None,
+        };
+        let Some(preset) = preset else {
+            self.push_usage("/theme [sakura-blush|rose-quartz|peach-milk|midnight-sakura]");
+            return;
+        };
+        let mut slider = ThemeSliderState::new(self.config.theme.clone());
+        slider.apply_preset(preset);
+        self.config.theme = slider.config.clone();
+        self.theme_slider = slider;
+        let _ = self.config.save_to_path(&self.config_path);
+        self.timeline.push(TimelineEntry::System(format!(
+            "Theme set to {}.",
+            theme::preset_name(preset)
+        )));
     }
 
     fn run_goal(&mut self, raw: &str, args: &str) {
@@ -392,45 +522,41 @@ impl AppState {
 
     fn run_permissions(&mut self, raw: &str, args: &str) {
         if args.is_empty() {
-            self.timeline.push(TimelineEntry::System(format!(
-                "Permission mode: {}. Allowed: ask, auto-edit, plan, full-auto.",
-                self.config
-                    .general
-                    .default_permission_mode
-                    .replace('_', "-")
-            )));
+            dashboard::init_permissions_modal(self);
+            self.modal = ActiveModal::Permissions;
             return;
         }
-        let normalized = match args.to_ascii_lowercase().as_str() {
-            "ask" => Some("ask"),
-            "auto-edit" | "auto_edit" => Some("auto_edit"),
-            "plan" => Some("plan"),
-            "full-auto" | "full_auto" => Some("full_auto"),
-            _ => None,
+        let parsed = if args.trim().eq_ignore_ascii_case("plan") {
+            Some(PermissionPolicy::read_only_plan())
+        } else {
+            meh_core::PermissionMode::parse(args).map(|mode| {
+                let mut policy = self.config.effective_permissions();
+                policy.mode = mode;
+                policy
+            })
         };
-        match normalized {
-            Some(mode) => {
-                self.config.general.default_permission_mode = mode.into();
-                self.queue_action(raw, DashboardAction::SetPermissionMode(mode.into()));
+        match parsed {
+            Some(policy) => {
+                let badge = policy.display_badge();
+                self.config.set_permissions(policy.clone());
+                let _ = self.config.save_to_path(&self.config_path);
+                self.queue_action(raw, DashboardAction::SetPermissionPolicy(policy));
                 self.timeline.push(TimelineEntry::System(format!(
-                    "Permission mode set to {mode}."
+                    "Permissions set to {badge}."
                 )));
             }
-            None => self.push_usage("/permissions [ask|auto-edit|plan|full-auto]"),
+            None => self.push_usage("/permissions [ask|auto-approve|full-access]"),
         }
     }
 
     fn run_model(&mut self, raw: &str, args: &str) {
-        let selected = self.selected_provider_index();
         if args.is_empty() {
-            let message = match selected {
-                Some(index) => self.model_summary(index),
-                None => "No provider configured.".into(),
-            };
-            self.timeline.push(TimelineEntry::System(message));
+            dashboard::init_model_picker(self);
+            self.modal = ActiveModal::Models;
             return;
         }
 
+        let selected = self.selected_provider_index();
         // `<provider>:<model>` applies only when the prefix names a configured provider, so
         // model ids that contain a colon (for example `llama3:8b`) stay whole.
         let prefixed = args.split_once(':').and_then(|(prefix, model)| {
@@ -461,12 +587,18 @@ impl AppState {
             return;
         }
 
-        let provider = &mut self.config.providers[index];
-        provider.default_model = Some(model.to_string());
-        let provider_id = provider.id.clone();
-        self.config.general.default_provider = Some(provider_id.clone());
+        let provider_id = self.config.providers[index].id.clone();
+        self.config.set_active_model(&provider_id, model);
+        let _ = self.config.save_to_path(&self.config_path);
+        self.dashboard
+            .actions
+            .push_back(DashboardAction::SelectModel {
+                provider_id: provider_id.clone(),
+                model_id: model.to_string(),
+            });
         self.timeline.push(TimelineEntry::User(raw.to_string()));
-        let mut message = format!("Model set to {model} on {provider_id}.");
+        let model_ref = format_model_ref(&provider_id, model);
+        let mut message = format!("Model set to {model_ref}.");
         let unlisted = self
             .dashboard
             .models
@@ -478,41 +610,27 @@ impl AppState {
         self.timeline.push(TimelineEntry::System(message));
     }
 
-    fn model_summary(&self, index: usize) -> String {
-        let provider = &self.config.providers[index];
-        let models = self
-            .dashboard
-            .models
-            .get(&provider.id)
-            .map(|models| {
-                models
-                    .iter()
-                    .map(|m| m.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "model list unavailable — run /providers".into());
-        format!(
-            "{} ({}) · model: {} · models: {}",
-            provider.id,
-            provider.kind.label(),
-            provider.default_model.as_deref().unwrap_or("unset"),
-            models
-        )
-    }
-
     /// Index of the default provider when it is enabled, otherwise the first enabled provider.
     fn selected_provider_index(&self) -> Option<usize> {
         self.config
-            .general
-            .default_provider
-            .as_deref()
-            .and_then(|id| {
+            .active_model_ref()
+            .and_then(|m| {
                 self.config
                     .providers
                     .iter()
-                    .position(|p| p.id == id && p.enabled)
+                    .position(|p| p.id == m.provider_id && p.enabled)
+            })
+            .or_else(|| {
+                self.config
+                    .general
+                    .default_provider
+                    .as_deref()
+                    .and_then(|id| {
+                        self.config
+                            .providers
+                            .iter()
+                            .position(|p| p.id == id && p.enabled)
+                    })
             })
             .or_else(|| self.config.providers.iter().position(|p| p.enabled))
     }
@@ -564,6 +682,30 @@ impl AppState {
                     });
                 }
             }
+            TuiEvent::SecretRequest {
+                name,
+                prompt,
+                suggested_scope,
+                delivery,
+                has_stored_persistent,
+                reply,
+            } => {
+                if self.pending_secret.is_some() {
+                    let _ = reply.send(SecretPromptResponse::Declined);
+                } else {
+                    self.pending_secret = Some(PendingSecretPrompt {
+                        name,
+                        prompt,
+                        value: String::new(),
+                        scope: suggested_scope,
+                        delivery,
+                        has_stored_persistent,
+                        use_stored: has_stored_persistent,
+                        error: None,
+                        reply,
+                    });
+                }
+            }
             TuiEvent::Entry(entry) => self.timeline.push(entry),
             TuiEvent::AssistantDelta(delta) => {
                 if let Some(TimelineEntry::Assistant(text)) = self.timeline.last_mut() {
@@ -578,6 +720,12 @@ impl AppState {
             TuiEvent::ProviderConfigured(provider) => {
                 if self.config.general.default_provider.is_none() {
                     self.config.general.default_provider = Some(provider.id.clone());
+                }
+                if self.config.general.default_model.is_none() {
+                    if let Some(model) = &provider.default_model {
+                        self.config.general.default_model =
+                            Some(format_model_ref(&provider.id, model));
+                    }
                 }
                 self.config.providers.push(provider);
                 self.dashboard.login_form = None;
@@ -610,6 +758,13 @@ impl AppState {
                     .dashboard
                     .selected_remote_session
                     .min(self.dashboard.sessions.len().saturating_sub(1));
+            }
+            TuiEvent::Secrets(secrets) => {
+                self.dashboard.secrets = secrets;
+                self.dashboard.selected_secret = self
+                    .dashboard
+                    .selected_secret
+                    .min(self.dashboard.secrets.len().saturating_sub(1));
             }
             TuiEvent::SessionMessage { from, body } => {
                 self.timeline
@@ -675,9 +830,100 @@ impl AppState {
             .unwrap_or(self.input.len())
     }
 
+    fn apply_completion(&mut self) {
+        let Some(popup) = self.completion.popup.take() else {
+            return;
+        };
+        let mut replacement = popup.replacement();
+        let append_space = (popup.kind == CompletionKind::File
+            && popup.range.end == self.input.len())
+            || (popup.should_append_space() && popup.range.end == self.input.len());
+        if append_space {
+            replacement.push(' ');
+        }
+        self.input_cursor = popup.range.start + replacement.len();
+        self.input.replace_range(popup.range.clone(), &replacement);
+        self.completion.close();
+        if popup.should_append_space() {
+            self.refresh_completion();
+        }
+    }
+
+    fn handle_secret_prompt_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let Some(prompt) = &mut self.pending_secret else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                if let Some(prompt) = self.pending_secret.take() {
+                    let _ = prompt.reply.send(SecretPromptResponse::Declined);
+                }
+            }
+            KeyCode::Tab => {
+                prompt.use_stored = false;
+                prompt.scope = prompt.scope.cycle_next();
+                prompt.error = None;
+            }
+            KeyCode::F(2) => {
+                prompt.delivery = prompt.delivery.toggle();
+                prompt.error = None;
+            }
+            KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.delivery = prompt.delivery.toggle();
+                prompt.error = None;
+            }
+            KeyCode::Char('u')
+                if modifiers.contains(KeyModifiers::CONTROL) && prompt.has_stored_persistent =>
+            {
+                prompt.use_stored = !prompt.use_stored;
+                if prompt.use_stored {
+                    prompt.value.zeroize();
+                    prompt.value.clear();
+                }
+                prompt.error = None;
+            }
+            KeyCode::Backspace => {
+                prompt.value.pop();
+                prompt.error = None;
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
+                prompt.use_stored = false;
+                prompt.value.push(c);
+                prompt.error = None;
+            }
+            KeyCode::Enter => {
+                if prompt.use_stored && prompt.value.is_empty() && prompt.has_stored_persistent {
+                    if let Some(prompt) = self.pending_secret.take() {
+                        let _ = prompt.reply.send(SecretPromptResponse::UseStored {
+                            delivery: prompt.delivery,
+                        });
+                    }
+                } else if prompt.value.is_empty() {
+                    prompt.error = Some("Enter a secret value, or press Esc to decline.".into());
+                } else if let Some(mut prompt) = self.pending_secret.take() {
+                    let value = std::mem::take(&mut prompt.value);
+                    let _ = prompt.reply.send(SecretPromptResponse::Provided {
+                        value,
+                        scope: prompt.scope,
+                        delivery: prompt.delivery,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers, viewport: Rect) {
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if self.pending_secret.is_some() {
+            self.handle_secret_prompt_key(code, modifiers);
             return;
         }
 
@@ -716,17 +962,15 @@ impl AppState {
             }
             ActiveModal::None => {}
             ActiveModal::Providers
+            | ActiveModal::Models
+            | ActiveModal::Permissions
+            | ActiveModal::Secrets
             | ActiveModal::Login
             | ActiveModal::Usage
             | ActiveModal::History
-            | ActiveModal::Sessions => {
+            | ActiveModal::Sessions
+            | ActiveModal::Help => {
                 dashboard::handle_key(self, code);
-                return;
-            }
-            _ => {
-                if matches!(code, KeyCode::Esc | KeyCode::Enter) {
-                    self.modal = ActiveModal::None;
-                }
                 return;
             }
         }
@@ -738,14 +982,17 @@ impl AppState {
                     return;
                 }
                 KeyCode::Tab => {
-                    let mut replacement = popup.replacement();
-                    if popup.kind == CompletionKind::File && popup.range.end == self.input.len() {
-                        replacement.push(' ');
-                    }
-                    self.input_cursor = popup.range.start + replacement.len();
-                    self.input.replace_range(popup.range.clone(), &replacement);
-                    self.completion.close();
+                    self.apply_completion();
                     return;
+                }
+                KeyCode::Enter => {
+                    let current = &self.input[popup.range.clone()];
+                    let replacement = popup.replacement();
+                    if current != replacement {
+                        self.apply_completion();
+                        return;
+                    }
+                    self.completion.close();
                 }
                 KeyCode::Esc => {
                     self.completion.close();
@@ -812,8 +1059,7 @@ impl AppState {
             _ => return,
         };
         self.input_cursor = self.cursor();
-        self.completion
-            .refresh(&self.input, self.input_cursor, &self.working_directory);
+        self.refresh_completion();
     }
 
     fn handle_theme_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
