@@ -22,7 +22,17 @@ pub struct ToolEngine {
     policy: PermissionPolicy,
     checkpoints: Vec<Checkpoint>,
     secrets: crate::secrets::SecretVault,
+    web_search: meh_config::WebSearchConfig,
+    web_search_store: Option<std::sync::Arc<dyn meh_config::credentials::CredentialStore>>,
+    web_search_endpoints: Option<crate::web_search::WebSearchEndpoints>,
+    /// Tests ignore real environment variables so a developer's keys/URLs never leak in.
+    #[cfg(test)]
+    pub(crate) web_search_ignore_env: bool,
 }
+
+/// Upper bound on `web_search` tool output returned to the model.
+const WEB_SEARCH_OUTPUT_LIMIT: usize = 32 * 1024;
+
 impl ToolEngine {
     pub fn set_mode(&mut self, mode: PermissionMode) {
         self.policy.mode = mode;
@@ -38,6 +48,58 @@ impl ToolEngine {
     }
     pub fn secrets_mut(&mut self) -> &mut crate::secrets::SecretVault {
         &mut self.secrets
+    }
+    /// Replace the `[web_search]` settings used by the `web_search` tool (live config sync).
+    pub fn set_web_search_config(&mut self, config: meh_config::WebSearchConfig) {
+        self.web_search = config;
+    }
+    pub fn web_search_config(&self) -> &meh_config::WebSearchConfig {
+        &self.web_search
+    }
+    /// Credential store holding `web_search:<provider>` API keys.
+    pub fn set_web_search_credentials(
+        &mut self,
+        store: std::sync::Arc<dyn meh_config::credentials::CredentialStore>,
+    ) {
+        self.web_search_store = Some(store);
+    }
+    /// Override backend endpoints (tests and self-hosted proxies).
+    pub fn set_web_search_endpoints(&mut self, endpoints: crate::web_search::WebSearchEndpoints) {
+        self.web_search_endpoints = Some(endpoints);
+    }
+    /// Permission-gated web search returning redacted, size-capped text for the model.
+    pub fn web_search(
+        &self,
+        request: &crate::web_search::WebSearchRequest,
+        approved: bool,
+    ) -> io::Result<String> {
+        #[cfg(test)]
+        if self.web_search_ignore_env {
+            return self.web_search_with_env(request, approved, &|_| None);
+        }
+        self.web_search_with_env(request, approved, &|k| std::env::var(k).ok())
+    }
+    fn web_search_with_env(
+        &self,
+        request: &crate::web_search::WebSearchRequest,
+        approved: bool,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> io::Result<String> {
+        use crate::web_search::{redact_keys, WebSearchClient, WebSearchKeys};
+        self.authorize_tool("web_search", approved)?;
+        let keys = WebSearchKeys::resolve_with(self.web_search_store.as_deref(), env);
+        let mut client = WebSearchClient::new_with_env(self.web_search.clone(), keys.clone(), env);
+        if let Some(endpoints) = &self.web_search_endpoints {
+            client = client.with_endpoints(endpoints.clone());
+        }
+        let scrub = |text: &str| self.secrets.redact_output(&redact_keys(text, &keys));
+        match client.search(request) {
+            Ok(response) => Ok(cap_output(
+                scrub(&response.to_text()),
+                WEB_SEARCH_OUTPUT_LIMIT,
+            )),
+            Err(error) => Err(io::Error::other(scrub(&error.message))),
+        }
     }
     pub fn new(root: impl AsRef<Path>, mode: PermissionMode) -> io::Result<Self> {
         Self::with_additional_roots(root, &[], mode)
@@ -87,6 +149,11 @@ impl ToolEngine {
             policy,
             checkpoints: Vec::new(),
             secrets: crate::secrets::SecretVault::default(),
+            web_search: meh_config::WebSearchConfig::default(),
+            web_search_store: None,
+            web_search_endpoints: None,
+            #[cfg(test)]
+            web_search_ignore_env: true,
         })
     }
     fn contains_resolved(&self, path: &Path) -> bool {
@@ -350,6 +417,20 @@ impl ToolEngine {
     }
 }
 
+/// Truncate `text` to at most `limit` bytes on a char boundary, marking the cut.
+fn cap_output(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("\n…[truncated]");
+    text
+}
+
 fn shell_command(command: &str, root: &Path) -> Command {
     #[cfg(unix)]
     let mut process = {
@@ -410,6 +491,11 @@ impl ToolEngine {
                     "exit: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
                 ))
             }
+            "web_search" => {
+                let request = crate::web_search::WebSearchRequest::from_tool_args(args)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                self.web_search(&request, approved)
+            }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown tool")),
         }
     }
@@ -435,6 +521,26 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         meh_providers::ToolDefinition { name: (*name).into(), description: (*description).into(), input_schema: json!({"type": "object", "properties": properties, "required": fields, "additionalProperties": false}) }
     }).collect();
     defs.push(meh_providers::ToolDefinition {
+        name: "web_search".into(),
+        description: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback). Returns numbered titles, URLs, snippets, and the backend used.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Number of results (default from config)"},
+                "provider": {"type": "string", "enum": ["auto", "rustxng", "tavily", "brave", "exa", "searxng", "duckduckgo"], "description": "Backend; omit or 'auto' for the configured fallback chain"},
+                "language": {"type": "string", "description": "Language code such as en or ja"},
+                "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                "engines": {"type": "array", "items": {"type": "string"}, "description": "RustXNG/SearXNG engine names"},
+                "include_domains": {"type": "array", "items": {"type": "string"}},
+                "exclude_domains": {"type": "array", "items": {"type": "string"}},
+                "include_raw_content": {"type": "boolean", "description": "Include page contents when the backend supports it"}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    });
+    defs.push(meh_providers::ToolDefinition {
         name: "request_secret".into(),
         description: "Request a sensitive credential (e.g. sudo password, token, PIN) from the user without exposing the value to the assistant. Returns only the env var name injected into subsequent shell commands (MEH_SECRET_<NAME> for delivery='env', or MEH_SECRET_FILE_<NAME> pointing to a 0600 temp file for delivery='file', usable e.g. as `sudo -S -p '' <cmd> < \"$MEH_SECRET_FILE_SUDO_PASSWORD\"`).".into(),
         input_schema: json!({
@@ -453,7 +559,7 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn additional_workspaces_support_absolute_paths_but_not_other_directories() {
@@ -603,5 +709,121 @@ mod tests {
             .execute("missing", &serde_json::json!({}), true)
             .is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+    /// Serve one canned HTTP response; returns base URL and the captured raw request.
+    pub(crate) fn one_shot_http(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0; 16384];
+            let n = stream.read(&mut buf).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (url, handle)
+    }
+
+    fn web_engine(policy: PermissionPolicy, rustxng_url: &str) -> (ToolEngine, PathBuf) {
+        let root = std::env::temp_dir().join(format!("meh-ws-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        engine.set_web_search_config(meh_config::WebSearchConfig {
+            provider: "rustxng".into(),
+            rustxng_url: rustxng_url.into(),
+            ..Default::default()
+        });
+        (engine, root)
+    }
+
+    #[test]
+    fn web_search_obeys_permission_overrides() {
+        use meh_core::ToolPermissionOverride;
+        let args = serde_json::json!({"query": "rust"});
+        for (override_, approved) in [
+            (ToolPermissionOverride::Deny, true),
+            (ToolPermissionOverride::Ask, false),
+        ] {
+            let mut policy = PermissionPolicy::from_mode(PermissionMode::FullAccess);
+            policy.tool_overrides.insert("web_search".into(), override_);
+            // Port 9 on localhost is never contacted: authorization fails first.
+            let (mut engine, root) = web_engine(policy, "http://127.0.0.1:9");
+            let err = engine.execute("web_search", &args, approved).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            fs::remove_dir_all(root).unwrap();
+        }
+        for override_ in [ToolPermissionOverride::Ask, ToolPermissionOverride::Allow] {
+            let (url, server) = one_shot_http(
+                r#"{"results":[{"title":"Rust","url":"https://www.rust-lang.org/","content":"A language"}]}"#,
+            );
+            let mut policy = PermissionPolicy::from_mode(PermissionMode::Ask);
+            policy.tool_overrides.insert("web_search".into(), override_);
+            let (mut engine, root) = web_engine(policy, &url);
+            let out = engine.execute("web_search", &args, true).unwrap();
+            assert!(out.contains("https://www.rust-lang.org/"), "{out}");
+            assert!(out.contains("rustxng"), "{out}");
+            assert!(server.join().unwrap().starts_with("GET /search?q=rust"));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn web_search_redacts_vault_secrets_and_caps_output() {
+        let (url, server) = one_shot_http(
+            r#"{"results":[{"title":"leak hunter2-secret-value","url":"https://e.com/","content":"x"}]}"#,
+        );
+        let (mut engine, root) = web_engine(
+            PermissionPolicy::from_mode(PermissionMode::FullAccess),
+            &url,
+        );
+        engine
+            .secrets_mut()
+            .store(
+                "token",
+                "hunter2-secret-value",
+                meh_core::SecretScope::Session,
+                meh_core::SecretDelivery::Env,
+                "test",
+            )
+            .unwrap();
+        let out = engine
+            .execute("web_search", &serde_json::json!({"query": "q"}), false)
+            .unwrap();
+        assert!(!out.contains("hunter2-secret-value"), "{out}");
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        let capped = cap_output("é".repeat(10), 5);
+        assert!(capped.starts_with("éé"));
+        assert!(capped.ends_with("…[truncated]"));
+    }
+
+    #[test]
+    fn web_search_rejects_bad_arguments_and_is_defined() {
+        let (mut engine, root) = web_engine(
+            PermissionPolicy::from_mode(PermissionMode::FullAccess),
+            "http://127.0.0.1:9",
+        );
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"query": "q", "bogus": 1}),
+        ] {
+            let err = engine.execute("web_search", &args, false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        fs::remove_dir_all(root).unwrap();
+        let def = definitions()
+            .into_iter()
+            .find(|d| d.name == "web_search")
+            .expect("web_search tool definition");
+        assert_eq!(def.input_schema["required"], serde_json::json!(["query"]));
+        assert_eq!(def.input_schema["properties"]["max_results"]["maximum"], 20);
     }
 }

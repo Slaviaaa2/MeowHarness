@@ -29,7 +29,7 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 
 ### Configuration
 All `meh config` keys accept either a dotted key (`keybindings.newline`) or a unique bare field name (`newline`). Secrets are never stored in or exposed via `config.toml` (use `/secrets`).
-- `meh config list [--json]` — List all 18 registered settings with their effective values and source layer (`project`, `global`, or `default`).
+- `meh config list [--json]` — List all 26 registered settings with their effective values and source layer (`project`, `global`, or `default`).
 - `meh config get <KEY>` — Print the effective value of a setting.
 - `meh config set <KEY> <VALUE> [--project]` — Validate and write a setting to `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`). Booleans accept `true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`; optional strings clear on `""`, `none`, or `unset`.
 - `meh config reset <KEY> [--project]` — Remove a setting override from `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`) so the default or other scope takes effect.
@@ -51,6 +51,10 @@ meh providers disable openai
 - `meh usage --use-ticket <PROVIDER> --ticket-id <ID> --yes` — Redeem a real provider reset ticket (`--yes` required), log a `ManualTicket` event, and print refreshed usage.
 - `meh usage --record-ticket <PROVIDER> --ticket-label <LABEL> [--note <TEXT>]` — Record a ticket already used outside `meh` (does not contact the provider).
 - `meh history [--provider <ID>] [--days <N>]` — Print token totals, provider/model breakdowns, and recent sessions (`N >= 1`).
+
+### Web Search
+- `meh search [OPTIONS] <QUERY>...` — Search the web from the command line (see [Web Search](#5-web-search)).
+- `meh search auth <tavily|brave|exa|rustxng> [--stdin | --clear]` — Store or remove a search API key/token in the OS credential store.
 
 ### Goals, Sessions & Protocols
 - `meh goal <OBJECTIVE> --verify <COMMAND>` — Run an autonomous goal loop; completes only when `--verify` succeeds (up to 10 retries, rate-limit pause & auto-resume).
@@ -79,6 +83,7 @@ meh providers disable openai
 | `/sessions` | `/sess` | Inspect live `meh` sessions and send messages (warns on same-repo conflict) |
 | `/agents [run <provider>[:<model>] <prompt>]` | `/subagents` | List subagent providers or run a background subagent |
 | `/skills [reload]` | `/sk` | List or reload skills from `~/.agents/`, `~/.meh/`, and `.meh/` |
+| `/search [options] <query...>` | `/web`, `/ws` | Search the web in the background and show results in the timeline (see [Web Search](#5-web-search)) |
 | `/mcp` | — | List configured MCP servers (secrets redacted) and connected tools |
 | `/acp` | — | List configured ACP agents and status |
 | `/permissions [ask\|auto-approve\|full-access]` | `/mode` | Open the interactive Permissions modal (**Standard** 3 modes + **Advanced** per-tool rules; `←`/`→` switch tabs, `Enter` edits a tool rule) or set mode directly |
@@ -120,7 +125,7 @@ Edits made in `/config` and `/providers` sync immediately to the running session
 
 | Modal | Key | Action |
 | --- | --- | --- |
-| `/config` (list) | `←` / `→` / `Tab` / `Shift+Tab` | Switch category tab (`General`, `Keybindings`, `Skills`, `Sessions`, `Orchestration`) |
+| `/config` (list) | `←` / `→` / `Tab` / `Shift+Tab` | Switch category tab (`General`, `Keybindings`, `Skills`, `Sessions`, `Orchestration`, `Web Search`) |
 | `/config` (list) | `↑` / `↓` (`k` / `j`) | Select setting row |
 | `/config` (list) | `Enter` | Enter edit mode for the selected setting |
 | `/config` (list) | `r` | Reset selected setting in the active scope (removes override) |
@@ -157,3 +162,124 @@ Every key below is editable via `meh config set <KEY> <VALUE>` or `/config` (uni
 | `orchestration.max_parallel_subagents` | Integer `1..=64` | `4` | Maximum parallel subagents |
 | `orchestration.auto_failover_on_rate_limit` | Bool (`true` / `false`) | `true` | Fail over on rate limit |
 | `orchestration.auto_resume_on_reset` | Bool (`true` / `false`) | `true` | Resume on rate-limit reset |
+| `web_search.*` | See [Web Search settings](#web-search-settings-web_search) | — | Built-in web search backends and defaults |
+
+---
+
+## 5. Web Search
+
+Meow Harness has one search stack with three entry points: the `meh search` CLI, the `/search` slash command, and the `web_search` agent tool.
+
+### CLI (`meh search [OPTIONS] <QUERY>...`)
+
+| Option | Description |
+| --- | --- |
+| `--provider <ID>` | `auto`, `rustxng`, `tavily`, `brave`, `exa`, `searxng`, or `duckduckgo` (default: `web_search.provider`) |
+| `-n, --max-results <N>` | Number of results, `1..=20` (default: `web_search.default_max_results`) |
+| `--language <CODE>` | Language code such as `en` or `ja` (default: `web_search.default_language`) |
+| `--time-range <RANGE>` | `day`, `week`, `month`, or `year` |
+| `--engine <ENGINE>` | RustXNG/SearXNG engine name (repeatable) |
+| `--include-domain <DOMAIN>` | Only keep results from this domain or its subdomains (repeatable) |
+| `--exclude-domain <DOMAIN>` | Drop results from this domain or its subdomains (repeatable) |
+| `--raw` | Include page contents when the backend supports it |
+| `--json` | Print the normalized response as JSON |
+
+```bash
+meh search "rust async runtime" -n 3
+meh search --provider tavily --time-range week "tokio release notes"
+meh search --include-domain docs.rs --include-domain rust-lang.org "pin projection"
+meh search --json --provider duckduckgo "ratatui table widget"
+```
+
+- Backends differ in what they accept: `--language` applies to RustXNG, SearXNG, and Brave (DuckDuckGo only uses region codes such as `jp-jp`); `--time-range` to RustXNG, SearXNG, Tavily, and Brave; `--engine` to RustXNG and SearXNG; `--raw` to RustXNG, Tavily, and Exa. Domain filters are also applied to the returned results of every backend, so fewer than `N` results may remain.
+- Use `--` to search for a query that starts with a subcommand name, for example `meh search -- auth tokens`.
+- `--json` prints `query`, `provider_used`, `results`, `answer`, `attempted`, `unresponsive_engines`, and `suspended_engines`. On failure it prints `{"error", "attempted"}` and exits non-zero.
+
+### API Keys (`meh search auth <PROVIDER>`)
+
+`<PROVIDER>` is `tavily`, `brave`, `exa`, or `rustxng` (the optional RustXNG auth token).
+
+```bash
+meh search auth tavily                             # hidden interactive prompt
+printf '%s\n' "$BRAVE_API_KEY" | meh search auth brave --stdin
+meh search auth tavily --clear                     # remove the stored key
+```
+
+Keys are stored in the OS credential store under `web_search:<provider>`, never in `config.toml`. Without a stored key, `meh` reads an environment variable; a stored key takes precedence.
+
+| Backend | Environment variable |
+| --- | --- |
+| Tavily | `TAVILY_API_KEY` |
+| Brave | `BRAVE_API_KEY` |
+| Exa | `EXA_API_KEY` |
+| RustXNG (token) | `RUSTXNG_AUTH_TOKEN` |
+
+`MEH_RUSTXNG_URL` / `RUSTXNG_URL` override `web_search.rustxng_url`, and `MEH_SEARXNG_URL` / `SEARXNG_URL` override `web_search.searxng_url` (the `MEH_` name wins).
+
+### TUI (`/search [options] <query...>`)
+
+Aliases: `/web`, `/ws`. Options go **before** the query; everything from the first query word on is searched as typed.
+
+| Option | Description |
+| --- | --- |
+| `--provider <ID>`, `-p <ID>` | Backend, as for the CLI |
+| `--max <N>`, `-n <N>` | Number of results, `1..=20` |
+| `--lang <CODE>` | Language code |
+| `--time <RANGE>` | `day`, `week`, `month`, or `year` |
+| `--raw` | Include page contents when the backend supports it |
+
+```text
+/search rust async runtime
+/web -p tavily -n 3 --time week tokio release
+```
+
+- Argument completion (`Tab` / `Enter`) offers the option names, provider ids after `--provider` / `-p`, and `day|week|month|year` after `--time`.
+- The search runs in the background and does not interrupt a running agent turn. Results, or the error, appear in the timeline.
+- `/search` is a user-initiated action, so no tool permission prompt appears.
+
+### Agent Tool (`web_search`)
+
+Agents call `web_search` with a JSON object. Only `query` is required; unknown fields are rejected.
+
+```json
+{
+  "query": "rust async runtime",
+  "max_results": 5,
+  "provider": "auto",
+  "language": "en",
+  "time_range": "month",
+  "engines": ["duckduckgo"],
+  "include_domains": ["docs.rs"],
+  "exclude_domains": ["example.com"],
+  "include_raw_content": false
+}
+```
+
+The permission key is `web_search`. It has **Read** access, so it is allowed by default; override it with Ask, Deny, or Allow in the `/permissions` **Advanced** tab. Output returned to the model is capped at 32 KiB, with known secrets redacted.
+
+### Web Search Settings (`[web_search]`)
+
+Edit these in the `/config` **Web Search** tab or with `meh config list|get|set|reset|validate`.
+
+| Key | Kind / Allowed Values | Default | Description |
+| --- | --- | --- | --- |
+| `web_search.provider` | Enum: `auto`, `rustxng`, `tavily`, `brave`, `exa`, `searxng`, `duckduckgo` | `auto` | Backend used when none is requested |
+| `web_search.fallback_order` | List of backend ids (comma-separated in `meh config set` and `/config`) | `rustxng,tavily,brave,exa,searxng,duckduckgo` | Order tried in `auto` mode |
+| `web_search.rustxng_url` | `http://` or `https://` URL | `http://127.0.0.1:29483` | RustXNG base URL |
+| `web_search.searxng_url` | OptionalString (`http://` or `https://` URL) | unset | SearXNG base URL |
+| `web_search.default_max_results` | Integer `1..=20` | `5` | Default result count |
+| `web_search.timeout_secs` | Integer `1..=120` | `15` | HTTP request timeout (seconds) |
+| `web_search.default_language` | OptionalString | unset | Default language code |
+| `web_search.include_raw_content` | Bool (`true` / `false`) | `false` | Request page contents by default |
+
+```bash
+meh config set web_search.fallback_order tavily,brave
+meh config set web_search.rustxng_url http://127.0.0.1:29483
+```
+
+### Backend Selection & Fallback
+
+- **`auto`** tries `fallback_order` from first to last, which by default starts with RustXNG. It skips unconfigured backends (Tavily, Brave, and Exa need a key; SearXNG needs a URL; DuckDuckGo needs no key), moves on when a backend returns an error, and reports `provider_used` along with every attempt.
+- **An explicit provider** never falls back: if it is unconfigured or fails, the search fails.
+- **RustXNG** is the preferred, self-hosted backend: [github.com/sahenjp/RustXNG](https://github.com/sahenjp/RustXNG) (mirror: [gitlab.com/sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)).
+- **DuckDuckGo** is a zero-key, best-effort fallback: it reads the HTML results, then tries the Instant Answer API. It never attempts to bypass bot challenges or CAPTCHAs, so it can come back empty; configure RustXNG or an API backend for reliable results.

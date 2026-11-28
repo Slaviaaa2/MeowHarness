@@ -1106,8 +1106,8 @@ fn permissions_modal_supports_standard_and_advanced_tool_overrides() {
     assert!(adv.contains("Base mode: Auto Approve"), "{adv}");
     assert!(adv.contains("shell"), "{adv}");
 
-    // Navigate to `shell` (index 5), press Enter to enter edit mode, pick Allow, test Esc discard first.
-    for _ in 0..5 {
+    // Navigate to `shell` (index 6), press Enter to enter edit mode, pick Allow, test Esc discard first.
+    for _ in 0..6 {
         key(&mut state, KeyCode::Down);
     }
     key(&mut state, KeyCode::Enter);
@@ -1549,8 +1549,8 @@ fn config_set_get_reset_persist_one_key_and_report_errors_without_changes() {
 
     run_command(&mut state, "/config list");
     let listing = last_system(&state);
-    assert_eq!(meh_config::setting_specs().len(), 18);
-    assert_eq!(listing.lines().count(), 18, "{listing}");
+    assert_eq!(meh_config::setting_specs().len(), 26);
+    assert_eq!(listing.lines().count(), 26, "{listing}");
     for spec in meh_config::setting_specs() {
         assert!(listing.contains(spec.key), "missing {}", spec.key);
     }
@@ -1893,4 +1893,67 @@ fn providers_arrows_and_tab_switch_panes_when_models_exist_and_a_opens_login() {
 
     key(&mut state, KeyCode::Char('a'));
     assert_eq!(state.modal, ActiveModal::Login);
+}
+
+#[test]
+fn config_modal_commits_fallback_order_typed_as_a_comma_separated_list() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut state = isolated_app(dir.path(), AppConfig::default());
+    run_command(&mut state, "/config");
+    assert_eq!(state.modal, ActiveModal::Config);
+    select_config_row(&mut state, "web_search.fallback_order");
+
+    key(&mut state, KeyCode::Enter);
+    // The editor opens pre-filled with the current list, so clear it before typing.
+    let current = state
+        .config
+        .get_setting("web_search.fallback_order")
+        .unwrap();
+    backspaces(&mut state, current.len());
+    type_text(&mut state, "tavily,exa");
+    key(&mut state, KeyCode::Enter);
+
+    assert_eq!(state.config.web_search.fallback_order, ["tavily", "exa"]);
+    assert_eq!(state.modal, ActiveModal::Config);
+    assert!(queued(&mut state).iter().any(is_apply_config));
+    assert_eq!(
+        AppConfig::load_from_path(&path)
+            .unwrap()
+            .web_search
+            .fallback_order,
+        ["tavily", "exa"]
+    );
+}
+
+#[test]
+fn config_modal_rejects_an_invalid_fallback_order_and_keeps_editing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut state = isolated_app(dir.path(), AppConfig::default());
+    run_command(&mut state, "/config");
+    select_config_row(&mut state, "web_search.fallback_order");
+
+    key(&mut state, KeyCode::Enter);
+    let current = state
+        .config
+        .get_setting("web_search.fallback_order")
+        .unwrap();
+    backspaces(&mut state, current.len());
+    type_text(&mut state, "tavily,,exa");
+    key(&mut state, KeyCode::Enter);
+
+    let shown = text(draw(&mut terminal(), &state));
+    assert!(shown.contains("unknown or empty backend"), "{shown}");
+    assert!(shown.contains('✎'), "{shown}");
+    assert_eq!(state.modal, ActiveModal::Config);
+    assert_eq!(
+        state
+            .config
+            .get_setting("web_search.fallback_order")
+            .unwrap(),
+        current
+    );
+    assert!(!path.exists());
+    assert!(queued(&mut state).is_empty());
 }

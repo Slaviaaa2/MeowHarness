@@ -95,6 +95,12 @@ mod tests {
             Some("original-session")
         );
         drop(guard);
+        // A concurrently forked test child (e.g. a shell tool test) can briefly hold an
+        // inherited copy of the lock fd until it execs, so allow a short grace period.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while store.lock(goal.id).is_err() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(store.lock(goal.id).is_ok());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(other).unwrap();

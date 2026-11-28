@@ -64,6 +64,10 @@ meh config set keybindings.newline ctrl+j
 meh config set general.startup_usage_check false --project
 meh providers disable <id>
 
+# Search the web (store an API key first, or run a local RustXNG)
+meh search auth tavily
+meh search "rust async runtime" -n 3
+
 # Run an autonomous goal loop with verification
 meh goal "Fix failing unit tests" --verify "cargo test --workspace"
 
@@ -85,9 +89,10 @@ meh mcp serve
   - Scrollable timeline, animated working activity bar (spinner, live tool status, elapsed timer, queue counter), auto-follow list scrolling in compact terminals, inline tool approval cards, `@file` / `/command` / model (`provider:model`) & argument autocomplete (`Tab` or `Enter`), `/diff` / `/undo` checkpoints, and live HSL `/theme` slider customizer.
   - Multiline auto-expanding composer (`Alt+Enter` / `Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` configurable via `[keybindings].newline`, trailing `\`, bracketed paste), input history (`↑`/`↓`), Readline shortcuts (`Ctrl+A/E/U/K/W/L`), `Esc` turn interruption, busy prompt queueing, and `Ctrl+S` force-send steering (`[keybindings].steer_send`).
   - Consistent 2-step modal navigation & editing (`←`/`→`/`Tab` stay at tab/pane level, `Enter` enters edit mode & confirms, `Esc` discards/steps back) across `/config`, `/permissions`, `/providers`, `/model`, `/usage`, and `/secrets`.
-  - In-app `/config` (`/settings`, `/cfg`) modal & `meh config` CLI for all 18 typed settings (Global & Project scopes), plus live `/providers` management (`e` edit, `t` toggle, `d` delete, `a` add) and `meh providers enable|disable|set|remove` — all syncing immediately without losing conversation history.
+  - In-app `/config` (`/settings`, `/cfg`) modal & `meh config` CLI for all 26 typed settings (Global & Project scopes), plus live `/providers` management (`e` edit, `t` toggle, `d` delete, `a` add) and `meh providers enable|disable|set|remove` — all syncing immediately without losing conversation history.
   - Live `/reload [validate]` and `meh config validate`, plus periodic background config validation & safe auto-reload (`config_watch_interval_secs`, `auto_reload_config`).
   - Categorized `/model` picker grouped by provider with API input/output/cache pricing, context window, and capability details.
+- **Built-in Web Search (`meh search`, `/search`, `web_search` tool)**: [RustXNG](https://github.com/sahenjp/RustXNG) ([mirror](https://gitlab.com/sahenjp/rustxng-mirror)) first, with automatic fallback to Tavily, Brave, Exa, SearXNG, and a zero-key best-effort DuckDuckGo backend. API keys stay in the OS keyring or environment variables. See [Web Search](./docs/COMMANDS.md#5-web-search).
 - **Agentic Harness & Security**:
   - Built-in file/search/shell tools with 3 standard permission modes (**Ask Me**, **Auto Approve**, **Full Access**) plus per-tool overrides in `/permissions` (**Standard** & **Advanced** tabs).
   - Zero-exposure secret vault (`/secrets` & `request_secret` tool): enter temporary (`once` / `session`) or `persistent` credentials (e.g., `sudo` passwords, tokens) in a masked prompt without ever revealing values to the LLM; secrets are injected only into shell child processes (`MEH_SECRET_*` or `0600` temp file `MEH_SECRET_FILE_*`) and automatically redacted from stdout/stderr.

@@ -15,6 +15,7 @@ pub enum TimelineEntry {
     Assistant(String),
     ToolCall { name: String, detail: String },
     System(String),
+    Error(String),
 }
 
 pub(crate) struct TimelineView<'a> {
@@ -50,6 +51,9 @@ impl<'a> TimelineView<'a> {
                 }
                 TimelineEntry::System(text) => {
                     lines.extend(plain_lines(text, Style::default().fg(palette.text_muted)));
+                }
+                TimelineEntry::Error(text) => {
+                    lines.extend(plain_lines(text, Style::default().fg(palette.error)));
                 }
             }
         }

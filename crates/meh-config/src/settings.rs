@@ -48,16 +48,18 @@ pub enum SettingCategory {
     Sessions,
     /// The `[orchestration]` section: subagent concurrency and rate-limit handling.
     Orchestration,
+    WebSearch,
 }
 
 impl SettingCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Keybindings,
         Self::Skills,
         Self::Sessions,
         Self::Orchestration,
+        Self::WebSearch,
     ];
 
     /// Human-readable heading for the category.
@@ -68,6 +70,7 @@ impl SettingCategory {
             Self::Skills => "Skills",
             Self::Sessions => "Sessions",
             Self::Orchestration => "Orchestration",
+            Self::WebSearch => "Web Search",
         }
     }
 
@@ -79,6 +82,7 @@ impl SettingCategory {
             Self::Skills => "skills",
             Self::Sessions => "sessions",
             Self::Orchestration => "orchestration",
+            Self::WebSearch => "web_search",
         }
     }
 }
@@ -99,6 +103,10 @@ pub enum SettingKind {
     },
     /// Free-form text that may be unset. Empty input, `none` or `unset` clears it.
     OptionalString,
+    /// Required non-empty free-form text.
+    Text,
+    /// Comma-separated list of strings.
+    StringList,
 }
 
 impl SettingKind {
@@ -109,6 +117,8 @@ impl SettingKind {
             Self::Enum(choices) => format!("enum: {}", choices.join("|")),
             Self::Integer { min, max } => format!("integer {min}..={max}"),
             Self::OptionalString => "string?".into(),
+            Self::Text => "string".into(),
+            Self::StringList => "list".into(),
         }
     }
 }
@@ -273,6 +283,57 @@ static SPECS: &[SettingSpec] = &[
         Bool,
         "Resume on reset"
     ),
+    spec!(
+        "web_search.provider",
+        WebSearch,
+        Enum(&[
+            "auto",
+            "rustxng",
+            "tavily",
+            "brave",
+            "exa",
+            "searxng",
+            "duckduckgo"
+        ]),
+        "Search provider"
+    ),
+    spec!(
+        "web_search.fallback_order",
+        WebSearch,
+        StringList,
+        "Search fallback order"
+    ),
+    spec!("web_search.rustxng_url", WebSearch, Text, "RustXNG URL"),
+    spec!(
+        "web_search.searxng_url",
+        WebSearch,
+        OptionalString,
+        "SearXNG URL"
+    ),
+    spec!(
+        "web_search.default_max_results",
+        WebSearch,
+        Integer { min: 1, max: 20 },
+        "Default maximum results"
+    ),
+    spec!(
+        "web_search.timeout_secs",
+        WebSearch,
+        Integer { min: 1, max: 120 },
+        "Search timeout"
+    ),
+    spec!(
+        "web_search.default_language",
+        WebSearch,
+        OptionalString,
+        "Default language"
+    ),
+    spec!(
+        "web_search.include_raw_content",
+        WebSearch,
+        Bool,
+        "Include raw content"
+    ),
 ];
 
 /// Returns the full registry of user-editable settings, in category order.
@@ -316,6 +377,11 @@ impl AppConfig {
             .and_then(|v| v.get(s.field()))
             .map(|v| match v {
                 toml::Value::String(x) => x.clone(),
+                toml::Value::Array(xs) => xs
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
                 _ => v.to_string(),
             })
             .unwrap_or_default())
@@ -371,6 +437,14 @@ impl AppConfig {
                 if input.is_empty() || matches!(lower.as_str(), "none" | "unset") {
                     return self.clear_optional(s);
                 }
+                if s.key.ends_with("_url")
+                    && !(input.starts_with("http://") || input.starts_with("https://"))
+                {
+                    return Err(MehError::Config(format!(
+                        "{}: expected http:// or https:// URL",
+                        s.key
+                    )));
+                }
                 if s.key == "general.default_provider"
                     && !self.providers.iter().any(|p| p.id == input)
                 {
@@ -390,9 +464,50 @@ impl AppConfig {
                     toml::Value::String(input.into())
                 }
             }
+            Text => {
+                if input.is_empty() {
+                    return Err(MehError::Config(format!("{}: must not be empty", s.key)));
+                }
+                if s.key == "web_search.rustxng_url"
+                    && !(input.starts_with("http://") || input.starts_with("https://"))
+                {
+                    return Err(MehError::Config(format!(
+                        "{}: expected http:// or https:// URL",
+                        s.key
+                    )));
+                }
+                toml::Value::String(input.into())
+            }
+            StringList => {
+                if input.is_empty() {
+                    return Err(MehError::Config(format!(
+                        "{}: list must not be empty",
+                        s.key
+                    )));
+                }
+                let mut values = Vec::new();
+                for item in input.split(',').map(str::trim) {
+                    let item = item.to_ascii_lowercase();
+                    if item.is_empty() || !super::WEB_SEARCH_PROVIDERS.contains(&item.as_str()) {
+                        return Err(MehError::Config(format!(
+                            "{}: unknown or empty backend '{item}'",
+                            s.key
+                        )));
+                    }
+                    if !values.contains(&item) {
+                        values.push(item);
+                    }
+                }
+                toml::Value::Array(values.into_iter().map(toml::Value::String).collect())
+            }
         };
         let canonical = match &value {
             toml::Value::String(v) => v.clone(),
+            toml::Value::Array(xs) => xs
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
             _ => value.to_string(),
         };
         let mut section = toml::Table::new();
@@ -412,6 +527,8 @@ impl AppConfig {
         match s.key {
             "general.default_provider" => self.general.default_provider = None,
             "general.default_model" => self.general.default_model = None,
+            "web_search.searxng_url" => self.web_search.searxng_url = None,
+            "web_search.default_language" => self.web_search.default_language = None,
             _ => return Err(MehError::Config("Not optional".into())),
         };
         Ok(String::new())
@@ -618,6 +735,12 @@ pub fn save_setting_to_scope(
     let v = match s.kind {
         Bool => toml::Value::Boolean(value == "true"),
         Integer { .. } => toml::Value::Integer(value.parse().unwrap()),
+        StringList => toml::Value::Array(
+            value
+                .split(',')
+                .map(|v| toml::Value::String(v.to_string()))
+                .collect(),
+        ),
         _ => toml::Value::String(value.clone()),
     };
     section.insert(s.field().into(), v);
@@ -766,7 +889,7 @@ mod tests {
     use super::*;
     #[test]
     fn registry_validation_and_sparse_persistence() {
-        assert_eq!(setting_specs().len(), 18);
+        assert_eq!(setting_specs().len(), 26);
         assert_eq!(
             find_setting(" NEWLINE ").unwrap().key,
             "keybindings.newline"
@@ -878,13 +1001,13 @@ mod tests {
     #[test]
     fn registry_has_18_unique_keys_in_category_order() {
         let specs = setting_specs();
-        assert_eq!(specs.len(), 18);
-        assert_eq!(AppConfig::setting_specs().len(), 18);
+        assert_eq!(specs.len(), 26);
+        assert_eq!(AppConfig::setting_specs().len(), 26);
 
         let mut keys: Vec<_> = specs.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 18, "keys must be unique");
+        assert_eq!(keys.len(), 26, "keys must be unique");
 
         let mut runs = Vec::new();
         for s in specs {
@@ -898,7 +1021,7 @@ mod tests {
             .iter()
             .map(|c| specs.iter().filter(|s| s.category == *c).count())
             .collect();
-        assert_eq!(counts, [7, 2, 4, 2, 3]);
+        assert_eq!(counts, [7, 2, 4, 2, 3, 8]);
 
         for s in specs {
             assert_eq!(s.key.split_once('.').unwrap().0, s.category.section());
@@ -1696,5 +1819,240 @@ mod tests {
         assert_eq!(config.providers.len(), 1);
         assert!(config.remove_provider("p").is_err());
         assert_eq!(config.get_setting("default_model").unwrap(), "other:m");
+    }
+
+    /// Every `web_search.*` key: a non-default value, its read-back, and the reset value.
+    const WEB_SEARCH_KEYS: [(&str, &str, &str, &str); 8] = [
+        ("web_search.provider", "exa", "exa", "auto"),
+        (
+            "web_search.fallback_order",
+            "exa,tavily",
+            "exa,tavily",
+            "rustxng,tavily,brave,exa,searxng,duckduckgo",
+        ),
+        (
+            "web_search.rustxng_url",
+            "https://search.local",
+            "https://search.local",
+            "http://127.0.0.1:29483",
+        ),
+        (
+            "web_search.searxng_url",
+            "https://searx.local",
+            "https://searx.local",
+            "",
+        ),
+        ("web_search.default_max_results", "9", "9", "5"),
+        ("web_search.timeout_secs", "30", "30", "15"),
+        ("web_search.default_language", "ja", "ja", ""),
+        ("web_search.include_raw_content", "on", "true", "false"),
+    ];
+
+    #[test]
+    fn web_search_keys_round_trip_through_get_set_and_reset() {
+        assert_eq!(
+            setting_specs()
+                .iter()
+                .filter(|s| s.category == SettingCategory::WebSearch)
+                .count(),
+            WEB_SEARCH_KEYS.len()
+        );
+        for (key, raw, stored, default) in WEB_SEARCH_KEYS {
+            let mut config = AppConfig::default();
+            assert_eq!(config.get_setting(key).unwrap(), default, "{key} default");
+            assert_eq!(config.set_setting(key, raw).unwrap(), stored, "{key} set");
+            assert_eq!(config.get_setting(key).unwrap(), stored, "{key} get");
+            config.reset_setting(key).unwrap();
+            assert_eq!(config.get_setting(key).unwrap(), default, "{key} reset");
+            assert_eq!(config.web_search, AppConfig::default().web_search, "{key}");
+        }
+    }
+
+    #[test]
+    fn fallback_order_canonicalizes_trims_lowercases_and_dedups() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            config
+                .set_setting("web_search.fallback_order", " Tavily, brave ,tavily ")
+                .unwrap(),
+            "tavily,brave"
+        );
+        assert_eq!(
+            config.get_setting("fallback_order").unwrap(),
+            "tavily,brave"
+        );
+        assert_eq!(config.web_search.fallback_order, ["tavily", "brave"]);
+    }
+
+    #[test]
+    fn fallback_order_rejects_bad_entries_and_leaves_config_unchanged() {
+        let mut config = AppConfig::default();
+        config
+            .set_setting("web_search.fallback_order", "exa")
+            .unwrap();
+        let before = config.web_search.clone();
+        for raw in ["auto", "bing", "", "tavily,,brave"] {
+            assert!(
+                config
+                    .set_setting("web_search.fallback_order", raw)
+                    .is_err(),
+                "{raw:?} must be rejected"
+            );
+            assert_eq!(config.web_search, before, "{raw:?} changed the config");
+        }
+    }
+
+    #[test]
+    fn rustxng_url_requires_http_scheme_and_non_empty_value() {
+        let mut config = AppConfig::default();
+        let before = config.web_search.clone();
+        assert!(config
+            .set_setting("web_search.rustxng_url", "ftp://x")
+            .is_err());
+        assert!(config.set_setting("web_search.rustxng_url", "").is_err());
+        assert_eq!(config.web_search, before);
+
+        assert_eq!(
+            config
+                .set_setting("web_search.rustxng_url", "https://search.local")
+                .unwrap(),
+            "https://search.local"
+        );
+        assert_eq!(config.web_search.rustxng_url, "https://search.local");
+    }
+
+    #[test]
+    fn searxng_url_is_optional_and_clears_with_none() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            config
+                .set_setting("web_search.searxng_url", "https://searx.local")
+                .unwrap(),
+            "https://searx.local"
+        );
+        assert_eq!(
+            config.web_search.searxng_url.as_deref(),
+            Some("https://searx.local")
+        );
+
+        assert_eq!(
+            config
+                .set_setting("web_search.searxng_url", "none")
+                .unwrap(),
+            ""
+        );
+        assert!(config.web_search.searxng_url.is_none());
+        assert_eq!(config.get_setting("web_search.searxng_url").unwrap(), "");
+
+        assert!(config.set_setting("web_search.searxng_url", "bad").is_err());
+        assert!(config.web_search.searxng_url.is_none());
+    }
+
+    #[test]
+    fn web_search_integer_settings_enforce_inclusive_bounds() {
+        let mut config = AppConfig::default();
+        for raw in ["0", "21"] {
+            assert!(
+                config
+                    .set_setting("web_search.default_max_results", raw)
+                    .is_err(),
+                "max_results {raw}"
+            );
+        }
+        for raw in ["0", "121"] {
+            assert!(
+                config.set_setting("web_search.timeout_secs", raw).is_err(),
+                "timeout {raw}"
+            );
+        }
+        assert_eq!(config.web_search.default_max_results, 5);
+        assert_eq!(config.web_search.timeout_secs, 15);
+
+        assert_eq!(
+            config
+                .set_setting("web_search.default_max_results", "20")
+                .unwrap(),
+            "20"
+        );
+        assert_eq!(
+            config.set_setting("web_search.timeout_secs", "1").unwrap(),
+            "1"
+        );
+        assert_eq!(config.web_search.default_max_results, 20);
+        assert_eq!(config.web_search.timeout_secs, 1);
+    }
+
+    #[test]
+    fn web_search_specs_resolve_by_full_key_and_bare_field() {
+        let fallback = find_setting("fallback_order").unwrap();
+        assert_eq!(fallback.key, "web_search.fallback_order");
+        assert_eq!(fallback.kind, SettingKind::StringList);
+        assert_eq!(find_setting("web_search.fallback_order").unwrap(), fallback);
+
+        let rustxng = find_setting("rustxng_url").unwrap();
+        assert_eq!(rustxng.key, "web_search.rustxng_url");
+        assert_eq!(rustxng.kind, SettingKind::Text);
+        assert_eq!(find_setting("WEB_SEARCH.RUSTXNG_URL").unwrap(), rustxng);
+
+        assert_eq!(
+            find_setting("searxng_url").unwrap().kind,
+            SettingKind::OptionalString
+        );
+        assert_eq!(
+            find_setting("web_search.provider").unwrap().kind,
+            SettingKind::Enum(&[
+                "auto",
+                "rustxng",
+                "tavily",
+                "brave",
+                "exa",
+                "searxng",
+                "duckduckgo"
+            ])
+        );
+    }
+
+    #[test]
+    fn text_and_list_kinds_describe_their_value_domain() {
+        assert_eq!(SettingKind::Text.describe(), "string");
+        assert_eq!(SettingKind::StringList.describe(), "list");
+        assert_eq!(SettingKind::OptionalString.describe(), "string?");
+        assert_eq!(
+            SettingKind::Integer { min: 1, max: 20 }.describe(),
+            "integer 1..=20"
+        );
+    }
+
+    #[test]
+    fn save_to_scope_writes_fallback_order_as_a_toml_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let effective = AppConfig::default();
+
+        assert_eq!(
+            save_setting_to_scope(
+                &effective,
+                &global,
+                None,
+                ConfigScope::Global,
+                "web_search.fallback_order",
+                " Exa, TAVILY ",
+            )
+            .unwrap(),
+            "exa,tavily"
+        );
+
+        let t = table(&global);
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert_eq!(t["web_search"].as_table().unwrap().len(), 1, "{t:?}");
+        let order = t["web_search"]["fallback_order"]
+            .as_array()
+            .expect("fallback_order must be stored as a TOML array");
+        let names: Vec<_> = order.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(names, ["exa", "tavily"]);
+
+        let loaded = AppConfig::load_merged_from_file(&global, None).unwrap();
+        assert_eq!(loaded.web_search.fallback_order, ["exa", "tavily"]);
+        assert!(!dir.path().join(".meh").exists());
     }
 }

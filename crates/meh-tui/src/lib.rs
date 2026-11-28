@@ -153,6 +153,14 @@ const TOAST_DURATION: Duration = Duration::from_secs(6);
 /// Updates the terminal shell can receive from a running session.
 #[derive(Debug, Clone)]
 pub enum TuiEvent {
+    WebSearchResult {
+        query: String,
+        text: String,
+    },
+    WebSearchError {
+        query: String,
+        message: String,
+    },
     GoalHeartbeat,
     Entry(TimelineEntry),
     /// Extends the trailing assistant entry, or starts one after another entry type.
@@ -444,6 +452,18 @@ impl AppState {
             "/compact" => {
                 self.queue_no_args(raw, args, "/compact", DashboardAction::CompactConversation)
             }
+            "/search" => match commands::parse_search_args(args) {
+                Ok(search) => {
+                    self.timeline.push(TimelineEntry::System(format!(
+                        "Searching the web for \"{}\"…",
+                        search.query
+                    )));
+                    self.dashboard
+                        .actions
+                        .push_back(DashboardAction::WebSearch(search));
+                }
+                Err(error) => self.timeline.push(TimelineEntry::Error(error)),
+            },
             "/mcp" => self.queue_no_args(raw, args, "/mcp", DashboardAction::ShowMcp),
             "/acp" => self.queue_no_args(raw, args, "/acp", DashboardAction::ShowAcp),
             "/diff" => self.queue_no_args(raw, args, "/diff", DashboardAction::ShowDiff),
@@ -952,6 +972,13 @@ impl AppState {
                 }
             }
             TuiEvent::Entry(entry) => self.timeline.push(entry),
+            // A system entry (not Assistant) so in-flight agent deltas never append to it.
+            TuiEvent::WebSearchResult { query: _, text } => {
+                self.timeline.push(TimelineEntry::System(text))
+            }
+            TuiEvent::WebSearchError { query, message } => self.timeline.push(
+                TimelineEntry::Error(format!("Web search failed for \"{query}\": {message}")),
+            ),
             TuiEvent::AssistantDelta(delta) => {
                 if let Some(TimelineEntry::Assistant(text)) = self.timeline.last_mut() {
                     text.push_str(&delta);
@@ -1754,5 +1781,7 @@ fn run(
     Ok(())
 }
 
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

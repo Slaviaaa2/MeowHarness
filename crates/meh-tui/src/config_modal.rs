@@ -75,14 +75,20 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyCode) {
             KeyCode::Backspace
                 if matches!(
                     spec.kind,
-                    SettingKind::Integer { .. } | SettingKind::OptionalString
+                    SettingKind::Integer { .. }
+                        | SettingKind::OptionalString
+                        | SettingKind::Text
+                        | SettingKind::StringList
                 ) =>
             {
                 buffer.pop();
             }
             KeyCode::Char(c)
-                if matches!(spec.kind, SettingKind::OptionalString)
-                    || (matches!(spec.kind, SettingKind::Integer { .. }) && c.is_ascii_digit()) =>
+                if matches!(
+                    spec.kind,
+                    SettingKind::OptionalString | SettingKind::Text | SettingKind::StringList
+                ) || (matches!(spec.kind, SettingKind::Integer { .. })
+                    && c.is_ascii_digit()) =>
             {
                 buffer.push(c)
             }

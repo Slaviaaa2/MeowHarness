@@ -301,6 +301,8 @@ impl ConversationRunner {
         let registry = meh_config::skills::SkillRegistry::discover(Some(cwd), &config.skills);
         let mut engine =
             meh_orchestrator::tools::ToolEngine::with_policy(cwd, additional_roots, policy)?;
+        engine.set_web_search_config(config.web_search.clone());
+        engine.set_web_search_credentials(Arc::new(KeyringCredentialStore::new()));
         engine
             .secrets_mut()
             .set_persistent_store(Arc::new(KeyringCredentialStore::new()));
@@ -870,6 +872,9 @@ fn dashboard_run(
         if refresh_conversation {
             if let Ok(mut guard) = conversation.try_lock() {
                 guard.engine.set_policy(permission_policy.clone());
+                guard
+                    .engine
+                    .set_web_search_config(config.web_search.clone());
                 let registry =
                     meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
                 guard.system_prompt = skill_prompt(&registry, &[]);
@@ -1573,6 +1578,32 @@ fn dashboard_run(
                         }
                     }
                 }
+            }
+            Ok(DashboardAction::WebSearch(search)) => {
+                let query = search.query.clone();
+                let request = crate::search_commands::tui_request(search);
+                let search_config = config.web_search.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    match meh_orchestrator::web_search::search_with_store(
+                        &search_config,
+                        Some(&KeyringCredentialStore::new()),
+                        &request,
+                    ) {
+                        Ok(response) => {
+                            let _ = tx.send(TuiEvent::WebSearchResult {
+                                query,
+                                text: response.to_text(),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = tx.send(TuiEvent::WebSearchError {
+                                query,
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

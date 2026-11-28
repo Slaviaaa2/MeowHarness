@@ -190,6 +190,12 @@ pub const MANAGED_TOOLS: &[ManagedToolSpec] = &[
         base_access: ToolAccess::Read,
     },
     ManagedToolSpec {
+        key: "web_search",
+        display_name: "web_search",
+        description: "Search the web via RustXNG/Tavily/Brave/Exa/SearXNG/DuckDuckGo",
+        base_access: ToolAccess::Read,
+    },
+    ManagedToolSpec {
         key: "write_file",
         display_name: "write_file",
         description: "Create or overwrite files in the workspace",
@@ -322,7 +328,7 @@ impl PermissionPolicy {
 
     pub fn decision_for_tool(&self, name: &str) -> Option<PermissionDecision> {
         let access = match name {
-            "read_file" | "glob" | "grep" => ToolAccess::Read,
+            "read_file" | "glob" | "grep" | "web_search" => ToolAccess::Read,
             "write_file" | "edit_file" => ToolAccess::Edit,
             "shell" => ToolAccess::Shell,
             _ => return None,
@@ -432,6 +438,81 @@ mod tests {
         assert_eq!(
             policy.decision_for_tool("shell"),
             Some(PermissionDecision::Ask)
+        );
+    }
+
+    #[test]
+    fn web_search_is_a_managed_read_tool() {
+        let spec = MANAGED_TOOLS
+            .iter()
+            .find(|tool| tool.key == "web_search")
+            .expect("web_search must be a managed tool");
+        assert_eq!(spec.base_access, ToolAccess::Read);
+        assert_eq!(spec.display_name, "web_search");
+        assert_eq!(
+            PermissionPolicy::base_decision_for_key(PermissionMode::Ask, "web_search"),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn web_search_decision_matches_read_file_in_every_mode() {
+        for mode in PermissionMode::ALL {
+            let policy = PermissionPolicy::from_mode(mode);
+            let read_file = policy.decision_for_tool("read_file");
+            assert_eq!(
+                policy.decision_for_tool("web_search"),
+                read_file,
+                "{mode:?}: decision_for_tool must know web_search"
+            );
+            assert_eq!(
+                policy.decision_for_tool("web_search"),
+                Some(policy.decision_for_key("web_search")),
+                "{mode:?}"
+            );
+            assert_eq!(
+                read_file,
+                Some(PermissionDecision::Allow),
+                "{mode:?}: reads are allowed in every standard mode"
+            );
+        }
+        let plan = PermissionPolicy::read_only_plan();
+        assert_eq!(
+            plan.decision_for_tool("web_search"),
+            Some(PermissionDecision::Allow),
+            "plan mode only restricts edit, shell, MCP and ACP"
+        );
+    }
+
+    #[test]
+    fn web_search_tool_overrides_apply_on_top_of_read_access() {
+        // Ask mode inherits Allow for reads, so each override must visibly change the decision.
+        let mut policy = PermissionPolicy::from_mode(PermissionMode::Ask);
+        assert_eq!(
+            policy.decision_for_tool("web_search"),
+            Some(PermissionDecision::Allow)
+        );
+
+        for (override_value, expected) in [
+            (ToolPermissionOverride::Deny, PermissionDecision::Deny),
+            (ToolPermissionOverride::Ask, PermissionDecision::Ask),
+            (ToolPermissionOverride::Allow, PermissionDecision::Allow),
+        ] {
+            policy.set_override_for_key("web_search", override_value);
+            assert_eq!(policy.tool_overrides["web_search"], override_value);
+            assert_eq!(
+                policy.decision_for_tool("web_search"),
+                Some(expected),
+                "{override_value:?}"
+            );
+            assert_eq!(policy.decision_for_key("web_search"), expected);
+        }
+
+        policy.set_override_for_key("web_search", ToolPermissionOverride::Inherit);
+        assert!(!policy.tool_overrides.contains_key("web_search"));
+        assert_eq!(
+            policy.decision_for_tool("web_search"),
+            Some(PermissionDecision::Allow)
         );
     }
 }

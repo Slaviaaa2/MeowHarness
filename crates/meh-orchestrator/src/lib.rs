@@ -7,6 +7,7 @@ pub mod secrets;
 pub mod supervisor;
 pub mod tool_loop;
 pub mod tools;
+pub mod web_search;
 
 use meh_core::{GoalPhase, GoalState};
 pub use meh_core::{

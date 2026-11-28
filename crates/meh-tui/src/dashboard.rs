@@ -65,6 +65,7 @@ impl Drop for SecretSubmission {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
+    WebSearch(commands::SearchCommand),
     /// Clear the runtime conversation history for this session.
     ClearConversation,
     /// Update the active permission policy (base mode + per-tool overrides).

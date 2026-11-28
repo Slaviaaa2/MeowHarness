@@ -5,6 +5,7 @@ mod config_commands;
 mod ipc_runtime;
 mod oauth_login;
 mod runtime;
+mod search_commands;
 mod session_history;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -130,6 +131,14 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
+    },
+    /// Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback)
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Search {
+        #[command(subcommand)]
+        command: Option<search_commands::SearchSubcommand>,
+        #[command(flatten)]
+        args: search_commands::SearchArgs,
     },
     /// Validate or inspect merged global + project configuration
     Config {
@@ -514,6 +523,9 @@ fn main() -> Result<()> {
         }
         Some(Commands::History { provider, days }) => {
             runtime::show_history(provider.as_deref(), days)?;
+        }
+        Some(Commands::Search { command, args }) => {
+            search_commands::dispatch(&config, command, args)?;
         }
         Some(Commands::Sessions {
             command: None | Some(SessionsCommand::List),

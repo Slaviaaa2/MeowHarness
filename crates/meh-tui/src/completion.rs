@@ -185,6 +185,47 @@ fn argument_suggestions(
     let prev_words: Vec<&str> = args_before_token.split_whitespace().collect();
     let query = &input[token_start..cursor];
 
+    if cmd.name == "/search" {
+        // Flags are only parsed before the first query word; stop suggesting once it appears.
+        let mut expects_value = false;
+        for word in &prev_words {
+            if expects_value {
+                expects_value = false;
+            } else if matches!(
+                *word,
+                "--provider" | "-p" | "--max" | "-n" | "--lang" | "--time"
+            ) {
+                expects_value = true;
+            } else if !word.starts_with('-') {
+                return Some((range, Vec::new()));
+            }
+        }
+        let candidates: Vec<(String, String, bool)> = match prev_words.last().copied() {
+            Some("--provider") | Some("-p") => [
+                "auto",
+                "rustxng",
+                "tavily",
+                "brave",
+                "exa",
+                "searxng",
+                "duckduckgo",
+            ]
+            .iter()
+            .map(|s| ((*s).into(), "Search provider".into(), true))
+            .collect(),
+            Some("--time") => ["day", "week", "month", "year"]
+                .iter()
+                .map(|s| ((*s).into(), "Time range".into(), true))
+                .collect(),
+            Some("--max") | Some("-n") | Some("--lang") => Vec::new(),
+            _ => ["--provider", "--max", "--lang", "--time", "--raw"]
+                .iter()
+                .map(|s| ((*s).into(), "Search option".into(), true))
+                .collect(),
+        };
+        return Some((range, filter_candidates(candidates, query)));
+    }
+
     let candidates: Vec<(String, String, bool)> = match (cmd.name, prev_words.as_slice()) {
         ("/config", []) => ["list", "get", "set", "reset", "validate"]
             .iter()
@@ -298,6 +339,18 @@ fn argument_suggestions(
 
     let suggestions = rank_suggestions(candidates, query);
     Some((range, suggestions))
+}
+
+fn filter_candidates(candidates: Vec<(String, String, bool)>, query: &str) -> Vec<Suggestion> {
+    candidates
+        .into_iter()
+        .filter(|(label, _, _)| label.starts_with(query))
+        .map(|(label, summary, append_space)| Suggestion {
+            label,
+            summary,
+            append_space,
+        })
+        .collect()
 }
 
 fn model_ref_candidates(

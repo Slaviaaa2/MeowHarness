@@ -33,6 +33,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub orchestration: OrchestrationConfig,
     #[serde(default)]
+    pub web_search: WebSearchConfig,
+    #[serde(default)]
     pub providers: Vec<ProviderConfig>,
 }
 
@@ -172,6 +174,79 @@ impl Default for OrchestrationConfig {
             auto_resume_on_reset: true,
         }
     }
+}
+
+/// Built-in `web_search` tool settings (`[web_search]` in `config.toml`).
+///
+/// API keys are never stored here: they resolve from the `CredentialStore`
+/// (see [`web_search_credential_key`]) or from environment variables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchConfig {
+    /// `auto` (walk [`Self::fallback_order`]) or one explicit backend from [`WEB_SEARCH_PROVIDERS`].
+    #[serde(default = "default_web_search_provider")]
+    pub provider: String,
+    /// Backend order tried in `auto` mode.
+    #[serde(default = "default_web_search_fallback_order")]
+    pub fallback_order: Vec<String>,
+    /// RustXNG base URL (overridden by `MEH_RUSTXNG_URL` / `RUSTXNG_URL`).
+    #[serde(default = "default_rustxng_url")]
+    pub rustxng_url: String,
+    /// Optional SearXNG base URL (overridden by `MEH_SEARXNG_URL` / `SEARXNG_URL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_url: Option<String>,
+    /// Default result count when the caller does not specify one (`1..=20`).
+    #[serde(default = "default_web_search_max_results")]
+    pub default_max_results: usize,
+    /// Per-backend HTTP timeout in seconds (`1..=120`).
+    #[serde(default = "default_web_search_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Optional default language code such as `ja` or `en`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    /// Request page contents (when the backend supports it) by default.
+    #[serde(default)]
+    pub include_raw_content: bool,
+}
+
+/// Every concrete web search backend id, in default fallback order.
+pub const WEB_SEARCH_PROVIDERS: &[&str] =
+    &["rustxng", "tavily", "brave", "exa", "searxng", "duckduckgo"];
+
+/// `CredentialStore` key holding the API key/token for a web search backend,
+/// e.g. `web_search:tavily`.
+pub fn web_search_credential_key(provider: &str) -> String {
+    format!("web_search:{provider}")
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_web_search_provider(),
+            fallback_order: default_web_search_fallback_order(),
+            rustxng_url: default_rustxng_url(),
+            searxng_url: None,
+            default_max_results: default_web_search_max_results(),
+            timeout_secs: default_web_search_timeout_secs(),
+            default_language: None,
+            include_raw_content: false,
+        }
+    }
+}
+
+fn default_web_search_provider() -> String {
+    "auto".into()
+}
+fn default_web_search_fallback_order() -> Vec<String> {
+    WEB_SEARCH_PROVIDERS.iter().map(|p| (*p).into()).collect()
+}
+fn default_rustxng_url() -> String {
+    "http://127.0.0.1:29483".into()
+}
+fn default_web_search_max_results() -> usize {
+    5
+}
+fn default_web_search_timeout_secs() -> u64 {
+    15
 }
 
 fn default_true() -> bool {
@@ -349,6 +424,51 @@ impl AppConfig {
     /// Validate structural and semantic invariants without mutating state.
     pub fn validate(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+        let ws = &self.web_search;
+        if !matches!(
+            ws.provider.as_str(),
+            "auto" | "rustxng" | "tavily" | "brave" | "exa" | "searxng" | "duckduckgo"
+        ) {
+            issues.push(ConfigIssue::error(format!(
+                "web_search.provider: unknown provider '{}'",
+                ws.provider
+            )));
+        }
+        if ws.fallback_order.is_empty() {
+            issues.push(ConfigIssue::warning(
+                "web_search.fallback_order: empty fallback order",
+            ));
+        }
+        for item in &ws.fallback_order {
+            if item.is_empty() || !WEB_SEARCH_PROVIDERS.contains(&item.as_str()) {
+                issues.push(ConfigIssue::error(format!(
+                    "web_search.fallback_order: invalid backend '{item}'"
+                )));
+            }
+        }
+        for (key, url) in [
+            ("rustxng_url", Some(ws.rustxng_url.as_str())),
+            (
+                "searxng_url",
+                ws.searxng_url.as_deref().filter(|u| !u.trim().is_empty()),
+            ),
+        ] {
+            if url.is_some_and(|u| !(u.starts_with("http://") || u.starts_with("https://"))) {
+                issues.push(ConfigIssue::error(format!(
+                    "web_search.{key}: expected http:// or https:// URL"
+                )));
+            }
+        }
+        if !(1..=20).contains(&ws.default_max_results) {
+            issues.push(ConfigIssue::error(
+                "web_search.default_max_results: expected 1..=20",
+            ));
+        }
+        if !(1..=120).contains(&ws.timeout_secs) {
+            issues.push(ConfigIssue::error(
+                "web_search.timeout_secs: expected 1..=120",
+            ));
+        }
         let raw_mode = self.general.default_permission_mode.trim();
         if !raw_mode.eq_ignore_ascii_case("plan") && PermissionMode::parse(raw_mode).is_none() {
             issues.push(ConfigIssue::error(format!(
@@ -777,5 +897,138 @@ kind = "custom_cli"
         let warnings: Vec<_> = issues.iter().filter(|i| !i.is_error()).collect();
         assert!(errors.len() >= 4, "{issues:?}");
         assert!(warnings.len() >= 2, "{issues:?}");
+    }
+
+    /// Parses `source` as a complete `AppConfig`, the same way a config file is read, and
+    /// returns the validation findings.
+    fn web_search_issues(source: &str) -> Vec<ConfigIssue> {
+        toml::from_str::<AppConfig>(source)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"))
+            .validate()
+    }
+
+    fn assert_error_mentions(issues: &[ConfigIssue], fragment: &str) {
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.is_error() && issue.message.contains(fragment)),
+            "expected an error containing {fragment:?}, got {issues:?}"
+        );
+    }
+
+    #[test]
+    fn web_search_defaults_are_valid_with_or_without_the_section() {
+        assert!(AppConfig::default().validate().is_empty());
+        assert!(web_search_issues("").is_empty());
+
+        let config: AppConfig = toml::from_str("[general]\nstartup_usage_check = true\n").unwrap();
+        assert_eq!(config.web_search, WebSearchConfig::default());
+        assert_eq!(config.web_search.provider, "auto");
+        let order: Vec<&str> = config
+            .web_search
+            .fallback_order
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(order, WEB_SEARCH_PROVIDERS);
+        assert_eq!(config.web_search.rustxng_url, "http://127.0.0.1:29483");
+        assert_eq!(config.web_search.searxng_url, None);
+        assert_eq!(config.web_search.default_max_results, 5);
+        assert_eq!(config.web_search.timeout_secs, 15);
+        assert_eq!(config.web_search.default_language, None);
+        assert!(!config.web_search.include_raw_content);
+    }
+
+    #[test]
+    fn valid_web_search_section_has_no_findings() {
+        let issues = web_search_issues(
+            r#"
+[web_search]
+provider = "tavily"
+fallback_order = ["tavily", "brave", "rustxng"]
+rustxng_url = "https://search.local"
+searxng_url = "https://searx.example/"
+default_max_results = 20
+timeout_secs = 120
+default_language = "ja"
+include_raw_content = true
+"#,
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn unknown_web_search_provider_is_an_error() {
+        let issues = web_search_issues("[web_search]\nprovider = \"bing\"\n");
+        assert_error_mentions(&issues, "web_search.provider");
+        assert!(
+            issues.iter().any(|i| i.message.contains("'bing'")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_or_empty_fallback_entries_are_errors() {
+        for source in [
+            "[web_search]\nfallback_order = [\"tavily\", \"bing\"]\n",
+            "[web_search]\nfallback_order = [\"tavily\", \"\"]\n",
+            // `auto` selects the mode, it is not a backend that can appear in the order.
+            "[web_search]\nfallback_order = [\"auto\"]\n",
+        ] {
+            assert_error_mentions(&web_search_issues(source), "web_search.fallback_order");
+        }
+    }
+
+    #[test]
+    fn empty_fallback_order_is_only_a_warning() {
+        let issues = web_search_issues("[web_search]\nfallback_order = []\n");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].severity, ConfigIssueSeverity::Warning);
+        assert!(issues[0].message.contains("empty fallback order"));
+    }
+
+    #[test]
+    fn web_search_urls_must_use_http_or_https() {
+        let rustxng = web_search_issues("[web_search]\nrustxng_url = \"ftp://x\"\n");
+        assert_error_mentions(&rustxng, "web_search.rustxng_url");
+        let searxng = web_search_issues("[web_search]\nsearxng_url = \"bad\"\n");
+        assert_error_mentions(&searxng, "web_search.searxng_url");
+
+        let ok = web_search_issues(
+            "[web_search]\nrustxng_url = \"http://127.0.0.1:29483\"\nsearxng_url = \"http://searx.local\"\n",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn web_search_numeric_bounds_are_reported() {
+        for (line, fragment) in [
+            ("default_max_results = 0", "web_search.default_max_results"),
+            ("default_max_results = 21", "web_search.default_max_results"),
+            ("timeout_secs = 0", "web_search.timeout_secs"),
+            ("timeout_secs = 121", "web_search.timeout_secs"),
+        ] {
+            let issues = web_search_issues(&format!("[web_search]\n{line}\n"));
+            assert_error_mentions(&issues, fragment);
+            assert_eq!(issues.len(), 1, "{line}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn every_invalid_web_search_field_is_reported_in_one_pass() {
+        let issues = web_search_issues(
+            r#"
+[web_search]
+provider = "bing"
+fallback_order = ["bing"]
+rustxng_url = "ftp://x"
+searxng_url = "bad"
+default_max_results = 0
+timeout_secs = 121
+"#,
+        );
+        let errors = issues.iter().filter(|i| i.is_error()).count();
+        assert_eq!(errors, 6, "{issues:?}");
+        assert!(issues.iter().all(ConfigIssue::is_error), "{issues:?}");
     }
 }

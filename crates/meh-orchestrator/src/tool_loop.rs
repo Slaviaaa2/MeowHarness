@@ -791,4 +791,103 @@ mod external_tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    struct SearchingProvider(ProviderConfig);
+    impl ProviderAdapter for SearchingProvider {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        fn health_check(&self) -> Result<ProviderStatus> {
+            Ok(ProviderStatus::Ready)
+        }
+        fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        fn complete(
+            &self,
+            _: meh_providers::CompletionRequest,
+        ) -> Result<meh_providers::CompletionResponse> {
+            unreachable!()
+        }
+        fn complete_conversation(
+            &self,
+            req: ConversationRequest,
+            tools: &[meh_providers::ToolDefinition],
+        ) -> Result<meh_providers::CompletionResponse> {
+            assert!(tools.iter().any(|t| t.name == "web_search"));
+            let (text, tool_calls) = match req.messages.last() {
+                Some(ConversationMessage::ToolResult {
+                    content, is_error, ..
+                }) => {
+                    assert!(!is_error, "{content}");
+                    assert!(content.contains("https://docs.rs/"), "{content}");
+                    ("found it".to_string(), vec![])
+                }
+                _ => (
+                    String::new(),
+                    vec![ToolCall {
+                        id: "ws".into(),
+                        name: "web_search".into(),
+                        arguments: r#"{"query":"docs","max_results":1}"#.into(),
+                    }],
+                ),
+            };
+            Ok(meh_providers::CompletionResponse {
+                text,
+                usage: TokenUsage::default(),
+                provider_items: vec![],
+                tool_calls,
+            })
+        }
+    }
+
+    #[test]
+    fn web_search_tool_result_returns_to_provider_without_prompt_in_ask_mode() {
+        let (url, server) = crate::tools::tests::one_shot_http(
+            r#"{"results":[{"title":"Docs","url":"https://docs.rs/","content":"Rust docs"}]}"#,
+        );
+        let root = std::env::temp_dir().join(format!("meh-loop-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut engine = ToolEngine::new(&root, crate::PermissionMode::Ask).unwrap();
+        engine.set_web_search_config(meh_config::WebSearchConfig {
+            rustxng_url: url,
+            ..Default::default()
+        });
+        let mut request = ConversationRequest {
+            model: "model".into(),
+            system_prompt: None,
+            messages: vec![ConversationMessage::User {
+                text: "search".into(),
+            }],
+        };
+        let config = ProviderConfig {
+            id: "mock".into(),
+            display_name: "mock".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: AuthMethod::None,
+            reset_ticket_supported: false,
+        };
+        let mut prompts = 0;
+        let result = run(
+            &SearchingProvider(config),
+            request.clone(),
+            &mut engine,
+            3,
+            |_, _| {
+                prompts += 1;
+                false
+            },
+        )
+        .unwrap();
+        request.messages.clear();
+        assert_eq!(result.text, "found it");
+        assert_eq!(prompts, 0, "read-access web_search is allowed in Ask mode");
+        assert!(server.join().unwrap().contains("max_results=1"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

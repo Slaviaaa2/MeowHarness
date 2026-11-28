@@ -13,6 +13,89 @@ pub struct ParsedCommand {
     pub args: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCommand {
+    pub query: String,
+    pub provider: Option<String>,
+    pub max_results: Option<usize>,
+    pub language: Option<String>,
+    pub time_range: Option<String>,
+    pub include_raw_content: bool,
+}
+
+pub fn parse_search_args(args: &str) -> Result<SearchCommand, String> {
+    let mut words = args.split_whitespace().peekable();
+    let (mut provider, mut max_results, mut language, mut time_range, mut raw) =
+        (None, None, None, None, false);
+    let mut query = Vec::new();
+    while let Some(word) = words.next() {
+        let target = match word {
+            "--provider" | "-p" => 0,
+            "--max" | "-n" => 1,
+            "--lang" => 2,
+            "--time" => 3,
+            "--raw" => {
+                raw = true;
+                continue;
+            }
+            _ if word.starts_with('-') => return Err(format!("Unknown search option: {word}")),
+            _ => {
+                query.push(word);
+                query.extend(words);
+                break;
+            }
+        };
+        let value = words
+            .next()
+            .ok_or_else(|| format!("Missing value for {word}"))?;
+        match target {
+            0 => {
+                if ![
+                    "auto",
+                    "rustxng",
+                    "tavily",
+                    "brave",
+                    "exa",
+                    "searxng",
+                    "duckduckgo",
+                ]
+                .contains(&value)
+                {
+                    return Err(format!("Unknown search provider: {value}"));
+                }
+                provider = Some(value.to_string());
+            }
+            1 => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| "Max results must be 1..=20".to_string())?;
+                if !(1..=20).contains(&n) {
+                    return Err("Max results must be 1..=20".into());
+                }
+                max_results = Some(n);
+            }
+            2 => language = Some(value.to_string()),
+            _ => {
+                if !["day", "week", "month", "year"].contains(&value) {
+                    return Err(format!("Invalid time range: {value}"));
+                }
+                time_range = Some(value.to_string());
+            }
+        }
+    }
+    if query.is_empty() {
+        return Err("Usage: /search [options] <query words...>".into());
+    }
+    Ok(SearchCommand {
+        query: query.join(" "),
+        provider,
+        max_results,
+        language,
+        time_range,
+        include_raw_content: raw,
+    })
+}
+
 /// Parse a command name or alias without interpreting its command-specific arguments.
 pub fn parse(input: &str) -> Option<ParsedCommand> {
     let input = input.trim();
@@ -136,6 +219,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         summary: "Save provider snapshot and exit",
     },
     SlashCommandDef { name: "/config", aliases: &["/settings", "/cfg"], summary: "Inspect and change settings: /config list|get|set|reset|validate" },
+    SlashCommandDef { name: "/search", aliases: &["/web", "/ws"], summary: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback)" },
 ];
 
 /// Match slash commands and aliases, preferring exact and prefix matches.
