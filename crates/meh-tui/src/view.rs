@@ -52,7 +52,7 @@ pub(crate) fn timeline_area(area: Rect, state: &AppState) -> Rect {
 
 /// Compute a vertical scroll offset that always keeps `selected` comfortably visible inside a
 /// viewport of `visible_height` lines (keeping 1 line of context above when possible).
-fn scroll_window(selected: usize, total: usize, visible_height: usize) -> u16 {
+pub(crate) fn scroll_window(selected: usize, total: usize, visible_height: usize) -> u16 {
     if visible_height == 0 || total <= visible_height {
         return 0;
     }
@@ -287,7 +287,7 @@ fn panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
         .border_style(Style::default().fg(palette.border))
 }
 
-fn popup_panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
+pub(crate) fn popup_panel<'a>(title: impl Into<Line<'a>>, palette: &UiPalette) -> Block<'a> {
     panel(title, palette)
         .style(
             Style::default()
@@ -682,6 +682,7 @@ fn draw_secret_prompt(frame: &mut Frame, prompt: &PendingSecretPrompt, palette: 
 fn draw_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
     match state.modal {
         ActiveModal::None => {}
+        ActiveModal::Config => crate::config_modal::draw(frame, state, palette),
         ActiveModal::ThemeSlider => draw_theme_modal(frame, state),
         ActiveModal::Models => draw_models_modal(frame, state, palette),
         ActiveModal::Permissions => draw_permissions_modal(frame, state, palette),
@@ -1558,7 +1559,7 @@ fn draw_theme_modal(frame: &mut Frame, state: &AppState) {
     }
 }
 
-fn centered(width: u16, height: u16, area: Rect) -> Rect {
+pub(crate) fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
     Rect::new(
@@ -1730,6 +1731,94 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 frame.render_widget(
                     Paragraph::new("No providers configured. Use /login."),
                     right_inner,
+                );
+            }
+            if let Some(form) = &d.provider_edit_form {
+                let rows = [
+                    (&form.display_name, "Display name"),
+                    (&form.base_url, "Base URL"),
+                    (&form.default_model, "Default model"),
+                ];
+                let lines: Vec<Line> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (value, label))| {
+                        Line::styled(
+                            format!(
+                                "{}: {}{}",
+                                label,
+                                terminal_text(value),
+                                if i == form.field { "▏" } else { "" }
+                            ),
+                            Style::default().fg(if i == form.field {
+                                palette.accent_glow
+                            } else {
+                                palette.text_primary
+                            }),
+                        )
+                    })
+                    .collect();
+                let overlay = Rect {
+                    x: right.x.saturating_add(1),
+                    y: right.y.saturating_add(1),
+                    width: right.width.saturating_sub(2),
+                    height: 5.min(right.height),
+                };
+                frame.render_widget(Clear, overlay);
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(panel(" Edit provider · Enter save · Esc cancel ", palette)),
+                    overlay,
+                );
+            }
+            if d.confirm_delete_provider {
+                let id = state
+                    .config
+                    .providers
+                    .get(d.selected_provider)
+                    .map(|p| p.id.as_str())
+                    .unwrap_or("");
+                let overlay = Rect {
+                    x: right.x.saturating_add(1),
+                    y: right.y.saturating_add(1),
+                    width: right.width.saturating_sub(2),
+                    height: 1,
+                };
+                frame.render_widget(Clear, overlay);
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "Delete provider {id}? d/Enter confirm · Esc cancel"
+                    ))
+                    .style(Style::default().fg(palette.accent_glow)),
+                    overlay,
+                );
+            }
+            if let Some(error) = &d.providers_error {
+                let overlay = Rect {
+                    x: left.x.saturating_add(1),
+                    y: left.bottom().saturating_sub(2),
+                    width: left.width.saturating_sub(2),
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new(terminal_text(error)).style(Style::default().fg(palette.error)),
+                    overlay,
+                );
+            }
+            if !d.providers_focus_models
+                && d.provider_edit_form.is_none()
+                && !d.confirm_delete_provider
+            {
+                let footer = Rect {
+                    x: left.x.saturating_add(1),
+                    y: left.bottom().saturating_sub(1),
+                    width: left.width.saturating_sub(2),
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new("e edit · t toggle · d delete · a add")
+                        .style(Style::default().fg(palette.accent_soft)),
+                    footer,
                 );
             }
         }

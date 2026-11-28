@@ -2,6 +2,7 @@
 //! `/usage`, `/history`, `/sessions`, `/login`, `/help`).
 use crate::{commands, ActiveModal, AppState};
 use crossterm::event::KeyCode;
+use meh_config::AppConfig;
 use meh_core::{
     default_models_for_kind, enrich_model_info, format_model_ref, model_info, validate_secret_name,
     HistorySummary, ModelInfo, PermissionMode, PermissionPolicy, ProviderConfig, ProviderKind,
@@ -130,12 +131,34 @@ pub enum DashboardAction {
     /// Completion of an OAuth attempt started by the application worker.
     OAuthFinished(Result<(), String>),
     RegisterProvider(LoginSubmission),
+    /// Apply an already-persisted, edited effective config to the live session (settings or
+    /// provider enable/edit/remove from `/config` & `/providers`) without restarting `meh`.
+    ApplyConfig(AppliedConfig),
     Complete {
         provider_id: String,
         model_id: String,
         prompt: String,
     },
 }
+
+/// Effective config snapshot carried by [`DashboardAction::ApplyConfig`].
+/// Equality compares the full debug representation (sufficient for action-queue tests).
+#[derive(Debug, Clone)]
+pub struct AppliedConfig(pub Box<AppConfig>);
+
+impl AppliedConfig {
+    pub fn new(config: AppConfig) -> Self {
+        Self(Box::new(config))
+    }
+}
+
+impl PartialEq for AppliedConfig {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
+impl Eq for AppliedConfig {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -230,6 +253,18 @@ pub struct DashboardState {
     pub secret_field: usize,
     pub secret_error: Option<String>,
     pub confirm_delete_secret: bool,
+    pub provider_edit_form: Option<ProviderEditForm>,
+    pub confirm_delete_provider: bool,
+    pub providers_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderEditForm {
+    pub id: String,
+    pub field: usize,
+    pub display_name: String,
+    pub base_url: String,
+    pub default_model: String,
 }
 
 impl DashboardState {
@@ -457,6 +492,13 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
         }
         if app.modal == ActiveModal::Providers && d.providers_focus_models {
             d.providers_focus_models = false;
+            return;
+        }
+        if app.modal == ActiveModal::Providers
+            && (d.provider_edit_form.is_some() || d.confirm_delete_provider)
+        {
+            d.provider_edit_form = None;
+            d.confirm_delete_provider = false;
             return;
         }
         if app.modal == ActiveModal::Sessions && d.session_message.is_some() {
@@ -805,6 +847,109 @@ fn apply_permissions_policy(app: &mut AppState, policy: PermissionPolicy, close_
 }
 
 fn handle_providers_key(app: &mut AppState, key: KeyCode) {
+    if app.dashboard.confirm_delete_provider {
+        app.dashboard.confirm_delete_provider = false;
+        if matches!(key, KeyCode::Char('d') | KeyCode::Enter) {
+            if let Some(p) = app.config.providers.get(app.dashboard.selected_provider) {
+                let change = meh_config::ProviderChange::Remove { id: p.id.clone() };
+                if let Err(e) = meh_config::apply_provider_change(
+                    &app.config_path,
+                    app.project_root.as_deref(),
+                    &change,
+                ) {
+                    app.dashboard.providers_error = Some(e.to_string());
+                    return;
+                }
+                if let Err(e) = app.config.apply_provider_change(&change) {
+                    app.dashboard.providers_error = Some(e.to_string());
+                    return;
+                }
+                app.dashboard.selected_provider = app
+                    .dashboard
+                    .selected_provider
+                    .min(app.config.providers.len().saturating_sub(1));
+                app.dashboard.selected_model = 0;
+                app.dashboard
+                    .actions
+                    .push_back(DashboardAction::ApplyConfig(AppliedConfig::new(
+                        app.config.clone(),
+                    )));
+                app.dashboard.providers_error = None;
+                app.timeline.push(crate::TimelineEntry::System(format!(
+                    "Provider {} deleted.",
+                    match &change {
+                        meh_config::ProviderChange::Remove { id } => id.as_str(),
+                        _ => "",
+                    }
+                )));
+            }
+        }
+        return;
+    }
+    if app.dashboard.provider_edit_form.is_some() {
+        let f = app.dashboard.provider_edit_form.as_mut().unwrap();
+        match key {
+            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
+            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
+            KeyCode::Backspace => match f.field {
+                0 => {
+                    f.display_name.pop();
+                }
+                1 => {
+                    f.base_url.pop();
+                }
+                _ => {
+                    f.default_model.pop();
+                }
+            },
+            KeyCode::Char(c) => match f.field {
+                0 => f.display_name.push(c),
+                1 => f.base_url.push(c),
+                _ => f.default_model.push(c),
+            },
+            KeyCode::Enter => {
+                let optional = |value: &str| {
+                    let value = value.trim();
+                    (!value.is_empty()).then(|| value.to_string())
+                };
+                let id = f.id.clone();
+                let change = meh_config::ProviderChange::Update {
+                    id: id.clone(),
+                    fields: meh_config::ProviderFieldsUpdate {
+                        display_name: Some(f.display_name.clone()),
+                        base_url: Some(optional(&f.base_url)),
+                        default_model: Some(optional(&f.default_model)),
+                    },
+                };
+                // Validate in memory first so an invalid form stays open with its edits.
+                let mut candidate = app.config.clone();
+                let result = candidate.apply_provider_change(&change).and_then(|()| {
+                    meh_config::apply_provider_change(
+                        &app.config_path,
+                        app.project_root.as_deref(),
+                        &change,
+                    )
+                });
+                if let Err(e) = result {
+                    app.dashboard.providers_error = Some(e.to_string());
+                    return;
+                }
+                app.config = candidate;
+                app.dashboard.provider_edit_form = None;
+                app.dashboard.providers_error = None;
+                app.dashboard
+                    .actions
+                    .push_back(DashboardAction::ApplyConfig(AppliedConfig::new(
+                        app.config.clone(),
+                    )));
+                app.timeline.push(crate::TimelineEntry::System(format!(
+                    "Provider {id} updated."
+                )));
+            }
+            _ => {}
+        }
+        return;
+    }
     let d = &mut app.dashboard;
     let provider_count = app.config.providers.len();
     let model_count = app
@@ -815,6 +960,56 @@ fn handle_providers_key(app: &mut AppState, key: KeyCode) {
         .unwrap_or(0);
 
     match key {
+        KeyCode::Char('e') if !d.providers_focus_models => {
+            if let Some(p) = app.config.providers.get(d.selected_provider) {
+                d.providers_error = None;
+                d.provider_edit_form = Some(ProviderEditForm {
+                    id: p.id.clone(),
+                    field: 0,
+                    display_name: p.display_name.clone(),
+                    base_url: p.base_url.clone().unwrap_or_default(),
+                    default_model: p.default_model.clone().unwrap_or_default(),
+                });
+            }
+        }
+        KeyCode::Char('d') if !d.providers_focus_models => d.confirm_delete_provider = true,
+        KeyCode::Char('a') if !d.providers_focus_models => {
+            app.dashboard.login_form = None;
+            app.dashboard.login_error = None;
+            app.dashboard.login_field = 0;
+            app.modal = ActiveModal::Login;
+        }
+        KeyCode::Char('t') if !d.providers_focus_models => {
+            if let Some(p) = app.config.providers.get(d.selected_provider) {
+                let p_id = p.id.clone();
+                let enabled = !p.enabled;
+                let change = meh_config::ProviderChange::SetEnabled {
+                    id: p_id.clone(),
+                    enabled,
+                };
+                if let Err(e) = meh_config::apply_provider_change(
+                    &app.config_path,
+                    app.project_root.as_deref(),
+                    &change,
+                ) {
+                    app.dashboard.providers_error = Some(e.to_string());
+                } else if let Err(e) = app.config.apply_provider_change(&change) {
+                    app.dashboard.providers_error = Some(e.to_string());
+                } else {
+                    app.dashboard
+                        .actions
+                        .push_back(DashboardAction::ApplyConfig(AppliedConfig::new(
+                            app.config.clone(),
+                        )));
+                    app.dashboard.providers_error = None;
+                    app.timeline.push(crate::TimelineEntry::System(format!(
+                        "Provider {} {}.",
+                        p_id,
+                        if enabled { "enabled" } else { "disabled" }
+                    )));
+                }
+            }
+        }
         KeyCode::Left | KeyCode::Char('h') => {
             d.providers_focus_models = false;
         }

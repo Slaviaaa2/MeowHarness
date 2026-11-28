@@ -2,6 +2,7 @@
 
 pub mod commands;
 mod completion;
+mod config_modal;
 pub mod dashboard;
 pub mod theme;
 mod timeline;
@@ -47,6 +48,7 @@ use zeroize::Zeroize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
+    Config,
     Providers,
     Models,
     Permissions,
@@ -198,6 +200,7 @@ pub enum TuiEvent {
 pub struct AppState {
     pub config: AppConfig,
     pub config_path: PathBuf,
+    pub project_root: Option<PathBuf>,
     pub working_directory: PathBuf,
     pub input: String,
     pub timeline: Vec<TimelineEntry>,
@@ -205,6 +208,7 @@ pub struct AppState {
     pub scroll_offset: usize,
     pub modal: ActiveModal,
     pub theme_slider: ThemeSliderState,
+    config_modal: config_modal::ConfigModal,
     pub should_quit: bool,
     /// Data supplied by the application after probing providers and storage.
     pub dashboard: dashboard::DashboardState,
@@ -271,12 +275,18 @@ impl AppState {
         Self {
             config,
             config_path,
+            project_root: if cfg!(test) {
+                None
+            } else {
+                std::env::current_dir().ok()
+            },
             working_directory: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             input: String::new(),
             timeline: Vec::new(),
             scroll_offset: 0,
             modal: ActiveModal::None,
             theme_slider,
+            config_modal: config_modal::ConfigModal::default(),
             should_quit: false,
             dashboard: dashboard::DashboardState::default(),
             agent_busy: false,
@@ -406,6 +416,7 @@ impl AppState {
         let command = parsed.definition;
         let args = parsed.args.as_str();
         match command.name {
+            "/config" => self.run_config(args),
             "/goal" => self.run_goal(raw, args),
             "/usage" if args.is_empty() => self.open_command(command),
             "/usage" => self.run_record_ticket(raw, args),
@@ -447,6 +458,122 @@ impl AppState {
             other => self
                 .timeline
                 .push(TimelineEntry::System(format!("{other} is not available."))),
+        }
+    }
+
+    fn run_config(&mut self, args: &str) {
+        use meh_config::{find_setting, setting_specs};
+        if args.trim().is_empty() {
+            self.config_modal = config_modal::ConfigModal::default();
+            self.modal = ActiveModal::Config;
+            return;
+        }
+        let mut parts = args
+            .splitn(3, char::is_whitespace)
+            .filter(|s| !s.is_empty());
+        let verb = parts.next().unwrap_or("");
+        let key = parts.next();
+        let value = parts.next().map(str::trim);
+        let message = match (verb, key, value) {
+            ("list", None, None) => setting_specs()
+                .iter()
+                .map(|s| {
+                    let value = self.config.get_setting(s.key).unwrap_or_default();
+                    format!(
+                        "{}: {} = {}{}",
+                        s.category.label(),
+                        s.key,
+                        value,
+                        if value != s.default_value() { " *" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ("get", Some(key), None) => match find_setting(key) {
+                Some(spec) => format!(
+                    "{} = {} (default: {}; {}) — {}",
+                    spec.key,
+                    self.config.get_setting(spec.key).unwrap_or_default(),
+                    spec.default_value(),
+                    spec.kind.describe(),
+                    spec.description
+                ),
+                None => format!("Unknown setting: {key}"),
+            },
+            ("set", Some(key), Some(value)) => {
+                self.persist_config_setting(meh_config::ConfigScope::Global, key, Some(value))
+            }
+            ("reset", Some(key), None) => {
+                self.persist_config_setting(meh_config::ConfigScope::Global, key, None)
+            }
+            ("validate", None, None) => {
+                self.dashboard
+                    .actions
+                    .push_back(DashboardAction::ReloadConfig {
+                        validate_only: true,
+                    });
+                "Validating configuration.".into()
+            }
+            _ => "Usage: /config list|get <key>|set <key> <value>|reset <key>|validate".into(),
+        };
+        self.timeline.push(TimelineEntry::System(message));
+    }
+
+    fn persist_config_setting(
+        &mut self,
+        scope: meh_config::ConfigScope,
+        key: &str,
+        value: Option<&str>,
+    ) -> String {
+        let Some(spec) = meh_config::find_setting(key) else {
+            return format!("Unknown setting: {key}");
+        };
+        let result = match value {
+            Some(raw) => meh_config::save_setting_to_scope(
+                &self.config,
+                &self.config_path,
+                self.project_root.as_deref(),
+                scope,
+                spec.key,
+                raw,
+            ),
+            None => meh_config::reset_setting_in_scope(
+                &self.config_path,
+                self.project_root.as_deref(),
+                scope,
+                spec.key,
+            )
+            .map(|()| spec.default_value()),
+        };
+        match result {
+            Ok(canonical) => {
+                let effective = AppConfig::load_merged_from_file(
+                    &self.config_path,
+                    self.project_root.as_deref(),
+                )
+                .ok()
+                .and_then(|c| c.get_setting(spec.key).ok())
+                .unwrap_or_else(|| canonical.clone());
+                if let Err(e) = self.config.set_setting(spec.key, &effective) {
+                    return e.to_string();
+                }
+                self.dashboard
+                    .actions
+                    .push_back(DashboardAction::ApplyConfig(dashboard::AppliedConfig::new(
+                        self.config.clone(),
+                    )));
+                format!(
+                    "{} = {}{}",
+                    spec.key,
+                    effective,
+                    if effective != canonical {
+                        " (project override)"
+                    } else {
+                        ""
+                    }
+                )
+            }
+            Err(e) => e.to_string(),
         }
     }
 
@@ -1266,6 +1393,10 @@ impl AppState {
         }
 
         match self.modal {
+            ActiveModal::Config => {
+                config_modal::handle_key(self, code);
+                return;
+            }
             ActiveModal::ThemeSlider => {
                 self.handle_theme_key(code, modifiers);
                 return;

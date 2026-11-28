@@ -1,8 +1,10 @@
 //! Configuration loading, skill discovery, credential storage, and startup snapshot diffing.
 
 pub mod credentials;
+pub mod settings;
 pub mod skills;
 pub mod startup;
+pub use settings::*;
 
 use meh_core::{
     format_model_ref, MehError, ModelRef, PermissionMode, PermissionPolicy, ProviderConfig, Result,
@@ -220,6 +222,19 @@ impl AppConfig {
     /// Load merged settings with an explicit global Meow directory.
     pub fn load_merged_from(global_dir: &Path, project_root: Option<&Path>) -> Result<Self> {
         let mut config = Self::load(&global_dir.join("config.toml"), true)?;
+        if let Some(root) = project_root {
+            config.apply_file(&root.join(".meh/config.toml"))?;
+        }
+        Ok(config)
+    }
+
+    /// Load merged settings from an explicit global `config.toml` path (never created when
+    /// missing) plus the optional project's `.meh/config.toml` overrides.
+    pub fn load_merged_from_file(
+        global_config_path: &Path,
+        project_root: Option<&Path>,
+    ) -> Result<Self> {
+        let mut config = Self::load(global_config_path, false)?;
         if let Some(root) = project_root {
             config.apply_file(&root.join(".meh/config.toml"))?;
         }

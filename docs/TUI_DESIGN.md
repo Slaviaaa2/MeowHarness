@@ -62,7 +62,7 @@ Computed dynamically via `ThemeConfig::to_palette()` from default HSL `(H=342, S
 - **Right Pane (66% width, horizontally paired)**:
   - **Status Header**: Live state, auth pathway, latency, rate-limit countdown if limited, reset ticket count.
   - **Available Models List**: Horizontal/grid or scrollable table of models for the selected provider (`id`, `context_window`, `tools/vision/reasoning` capability badges, `[DEFAULT]` marker).
-  - **Keybinds**: `Enter` = set active provider & model, `t` = test/ping, `l` = re-auth, `d` = disable/enable.
+  - **Keybinds**: `←` / `→` / `Tab` = switch Providers ↔ Models panes, `Enter` = focus models / set active provider & model; on Providers pane: `e` = edit Display name / Base URL / Default model, `t` = enable/disable, `d` = delete (2-step confirm), `a` = add via `/login`.
 
 ### 3.2 `/usage` — Quotas, Reset Tickets & Reset Event Log
 Two tabs (`[1] Quotas & Tickets` | `[2] Reset Event Log`):

@@ -135,6 +135,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         aliases: &["/exit", "/q"],
         summary: "Save provider snapshot and exit",
     },
+    SlashCommandDef { name: "/config", aliases: &["/settings", "/cfg"], summary: "Inspect and change settings: /config list|get|set|reset|validate" },
 ];
 
 /// Match slash commands and aliases, preferring exact and prefix matches.

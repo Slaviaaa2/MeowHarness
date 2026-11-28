@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use meh_config::AppConfig;
+mod config_commands;
 mod ipc_runtime;
 mod oauth_login;
 mod runtime;
@@ -69,10 +70,13 @@ enum Commands {
         /// Optional provider kind (openai_compat, anthropic_compat, claude_cli, chatgpt_oauth, etc.)
         kind: Option<String>,
     },
-    /// Show registered providers, status, recovery flags, and models
+    /// Show registered providers, status, recovery flags, and models; manage them with a subcommand
     Providers {
+        /// Print the provider list as JSON (when no subcommand is given)
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        command: Option<ProvidersCommand>,
     },
     /// Show quota usage, reset tickets, and reset event logs
     Usage {
@@ -134,10 +138,79 @@ enum Commands {
     },
 }
 
+/// `meh config` subcommands. Keys are dotted (`general.default_model`) or bare (`default_model`).
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
+    /// List every setting with effective value and source
+    List {
+        /// Print a JSON array instead of grouped text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the effective value of one setting
+    Get {
+        /// Setting key, dotted (general.default_model) or bare (default_model)
+        key: String,
+    },
+    /// Set one setting in ~/.meh/config.toml, or in the project with --project
+    Set {
+        /// Setting key, dotted (general.default_model) or bare (default_model)
+        key: String,
+        /// New value; booleans accept on/off/yes/no/1/0, and an empty value clears optional settings
+        value: String,
+        /// Write to <cwd>/.meh/config.toml instead of ~/.meh/config.toml
+        #[arg(long)]
+        project: bool,
+    },
+    /// Remove one setting override so the default or the other scope applies
+    Reset {
+        /// Setting key, dotted (general.default_model) or bare (default_model)
+        key: String,
+        /// Remove from <cwd>/.meh/config.toml instead of ~/.meh/config.toml
+        #[arg(long)]
+        project: bool,
+    },
+    /// Show the global and project config file locations
+    Path,
     /// Validate ~/.meh/config.toml and .meh/config.toml without modifying them
     Validate,
+}
+
+/// `meh providers` management subcommands. Changes apply to every config file that defines the provider.
+#[derive(Debug, Subcommand)]
+enum ProvidersCommand {
+    /// Enable a provider
+    Enable {
+        /// Provider ID
+        id: String,
+    },
+    /// Disable a provider
+    Disable {
+        /// Provider ID
+        id: String,
+    },
+    /// Update a provider's display name, base URL, or default model
+    Set {
+        /// Provider ID
+        id: String,
+        /// New display name (must not be empty)
+        #[arg(long)]
+        display_name: Option<String>,
+        /// New base URL (http:// or https://); an empty string clears it
+        #[arg(long)]
+        base_url: Option<String>,
+        /// New default model ID; an empty string clears it
+        #[arg(long)]
+        default_model: Option<String>,
+    },
+    /// Remove a provider and any default that references it (requires --yes)
+    Remove {
+        /// Provider ID
+        id: String,
+        /// Confirm removal
+        #[arg(long, required = true)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -224,9 +297,149 @@ mod usage_args_tests {
     }
 }
 
+#[cfg(test)]
+mod config_provider_args_tests {
+    use super::*;
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("meh").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn providers_without_subcommand_lists() {
+        let cli = parse(&["providers"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Providers {
+                json: false,
+                command: None
+            })
+        ));
+        let cli = parse(&["providers", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Providers {
+                json: true,
+                command: None
+            })
+        ));
+    }
+
+    #[test]
+    fn providers_enable_disable_parse() {
+        assert!(matches!(
+            parse(&["providers", "enable", "x"]).unwrap().command,
+            Some(Commands::Providers {
+                command: Some(ProvidersCommand::Enable { ref id }),
+                ..
+            }) if id == "x"
+        ));
+        assert!(matches!(
+            parse(&["providers", "disable", "x"]).unwrap().command,
+            Some(Commands::Providers {
+                command: Some(ProvidersCommand::Disable { ref id }),
+                ..
+            }) if id == "x"
+        ));
+    }
+
+    #[test]
+    fn providers_set_keeps_empty_base_url_as_some_empty() {
+        let cli = parse(&["providers", "set", "x", "--base-url", ""]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Providers {
+                command: Some(ProvidersCommand::Set {
+                    base_url: Some(ref url),
+                    display_name: None,
+                    default_model: None,
+                    ..
+                }),
+                ..
+            }) if url.is_empty()
+        ));
+    }
+
+    #[test]
+    fn providers_remove_requires_yes() {
+        assert!(parse(&["providers", "remove", "x"]).is_err());
+        assert!(matches!(
+            parse(&["providers", "remove", "x", "--yes"])
+                .unwrap()
+                .command,
+            Some(Commands::Providers {
+                command: Some(ProvidersCommand::Remove { yes: true, .. }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_subcommands_parse() {
+        assert!(matches!(
+            parse(&["config", "list", "--json"]).unwrap().command,
+            Some(Commands::Config {
+                command: ConfigCommand::List { json: true }
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "get", "k"]).unwrap().command,
+            Some(Commands::Config {
+                command: ConfigCommand::Get { ref key }
+            }) if key == "k"
+        ));
+        assert!(matches!(
+            parse(&["config", "set", "k", "v", "--project"]).unwrap().command,
+            Some(Commands::Config {
+                command: ConfigCommand::Set { project: true, ref value, .. }
+            }) if value == "v"
+        ));
+        assert!(matches!(
+            parse(&["config", "reset", "k", "--project"])
+                .unwrap()
+                .command,
+            Some(Commands::Config {
+                command: ConfigCommand::Reset { project: true, .. }
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "path"]).unwrap().command,
+            Some(Commands::Config {
+                command: ConfigCommand::Path
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "validate"]).unwrap().command,
+            Some(Commands::Config {
+                command: ConfigCommand::Validate
+            })
+        ));
+    }
+}
+
+/// Prints a subcommand report followed by a newline.
+fn print_report(report: String) {
+    println!("{report}");
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cwd = std::env::current_dir()?;
+    let global_path = meh_config::global_meh_dir().join("config.toml");
+    // These run before the merged config is loaded, because loading it can initialize ~/.meh/config.toml.
+    match &cli.command {
+        Some(Commands::Config { command }) => {
+            print_report(config_commands::dispatch(command, &global_path, &cwd)?);
+            return Ok(());
+        }
+        Some(Commands::Providers {
+            command: Some(command),
+            ..
+        }) => {
+            print_report(config_commands::providers(command, &global_path, &cwd)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     let mut config = AppConfig::load_merged(Some(&cwd))?;
     if let Some(mode) = cli.permission_mode {
         let policy = match mode {
@@ -261,7 +474,14 @@ fn main() -> Result<()> {
                 "Use `meh login chatgpt` for ChatGPT, or /login in the TUI for other providers."
             ),
         },
-        Some(Commands::Providers { json }) => runtime::show_providers(&config, json)?,
+        Some(Commands::Providers {
+            json,
+            command: None,
+        }) => runtime::show_providers(&config, json)?,
+        Some(Commands::Providers {
+            command: Some(command),
+            ..
+        }) => print_report(config_commands::providers(&command, &global_path, &cwd)?),
         Some(Commands::Usage {
             logs,
             provider,
@@ -350,9 +570,9 @@ fn main() -> Result<()> {
                 runtime::serve_mcp(config, allow_spawn, allow_session_send)?;
             }
         }
-        Some(Commands::Config {
-            command: ConfigCommand::Validate,
-        }) => runtime::validate_config(&cwd)?,
+        Some(Commands::Config { command }) => {
+            print_report(config_commands::dispatch(&command, &global_path, &cwd)?)
+        }
         None if cli.print => {
             runtime::print_completion(
                 &config,

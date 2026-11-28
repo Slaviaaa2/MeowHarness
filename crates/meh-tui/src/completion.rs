@@ -186,6 +186,38 @@ fn argument_suggestions(
     let query = &input[token_start..cursor];
 
     let candidates: Vec<(String, String, bool)> = match (cmd.name, prev_words.as_slice()) {
+        ("/config", []) => ["list", "get", "set", "reset", "validate"]
+            .iter()
+            .map(|s| {
+                (
+                    s.to_string(),
+                    "Configuration".into(),
+                    matches!(*s, "get" | "set" | "reset"),
+                )
+            })
+            .collect(),
+        ("/config", [verb]) if matches!(*verb, "get" | "set" | "reset") => {
+            meh_config::setting_specs()
+                .iter()
+                .map(|s| (s.key.to_string(), s.description.to_string(), *verb == "set"))
+                .collect()
+        }
+        ("/config", ["set", key]) => match meh_config::find_setting(key) {
+            Some(spec) if spec.key == "general.default_provider" => config
+                .providers
+                .iter()
+                .map(|p| (p.id.clone(), p.display_name.clone(), false))
+                .collect(),
+            Some(spec) if spec.key == "general.default_model" => {
+                model_ref_candidates(config, models, false)
+            }
+            Some(spec) => spec
+                .choices()
+                .iter()
+                .map(|v| (v.to_string(), "Setting value".into(), false))
+                .collect(),
+            None => Vec::new(),
+        },
         ("/model", []) => model_ref_candidates(config, models, false),
         ("/permissions", []) => PermissionMode::ALL
             .iter()

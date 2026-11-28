@@ -1380,3 +1380,517 @@ fn busy_agent_supports_queueing_steer_interrupt_activity_bar_and_smart_ctrl_c() 
     state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL, VIEWPORT);
     assert!(state.should_quit);
 }
+
+// ---------------------------------------------------------------------------------------------
+// `/config` (slash command, modal, argument autocomplete) and `/providers` edit/toggle/delete.
+// Every test redirects `state.config_path` into its own tempdir, so ~/.meh is never touched.
+// ---------------------------------------------------------------------------------------------
+
+/// App whose global config file lives in `dir`, so nothing is written to the real `~/.meh`.
+fn isolated_app(dir: &std::path::Path, config: AppConfig) -> AppState {
+    let mut state = app(config);
+    state.config_path = dir.join("config.toml");
+    state
+}
+
+/// Types a command line and submits it. Esc first dismisses any completion popup, so Enter
+/// sends the text as typed instead of accepting a suggestion.
+fn run_command(state: &mut AppState, line: &str) {
+    type_text(state, line);
+    key(state, KeyCode::Esc);
+    key(state, KeyCode::Enter);
+}
+
+/// Labels of the open completion popup, sorted. Empty when no popup is open.
+fn completion_labels(state: &AppState) -> Vec<String> {
+    let mut labels: Vec<String> = state
+        .completion
+        .popup
+        .as_ref()
+        .map(|popup| popup.suggestions.iter().map(|s| s.label.clone()).collect())
+        .unwrap_or_default();
+    labels.sort();
+    labels
+}
+
+/// Moves the open `/config` modal with the arrow keys onto the tab and row holding `setting`.
+fn select_config_row(state: &mut AppState, setting: &str) {
+    let spec = meh_config::find_setting(setting).unwrap();
+    let tab = meh_config::SettingCategory::ALL
+        .iter()
+        .position(|c| *c == spec.category)
+        .unwrap();
+    let row = meh_config::setting_specs()
+        .iter()
+        .filter(|s| s.category == spec.category)
+        .position(|s| s.key == spec.key)
+        .unwrap();
+    for _ in 0..tab {
+        key(state, KeyCode::Right);
+    }
+    for _ in 0..row {
+        key(state, KeyCode::Down);
+    }
+}
+
+fn backspaces(state: &mut AppState, count: usize) {
+    for _ in 0..count {
+        key(state, KeyCode::Backspace);
+    }
+}
+
+fn is_apply_config(action: &DashboardAction) -> bool {
+    matches!(action, DashboardAction::ApplyConfig(_))
+}
+
+fn provider_enabled_on_disk(path: &std::path::Path, id: &str) -> bool {
+    AppConfig::load_from_path(path)
+        .unwrap()
+        .providers
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap()
+        .enabled
+}
+
+/// Two saved providers: `alpha` (selected first) and `beta`, both enabled with a default model.
+fn two_providers() -> AppConfig {
+    let mut alpha = provider("alpha", true, Some("a-model"));
+    alpha.display_name = "Alpha".into();
+    alpha.base_url = Some("https://alpha.example/v1".into());
+    let mut beta = provider("beta", true, Some("b-model"));
+    beta.display_name = "Beta".into();
+    beta.base_url = Some("https://beta.example/v1".into());
+    AppConfig {
+        providers: vec![alpha, beta],
+        ..AppConfig::default()
+    }
+}
+
+/// Writes `config` to the isolated file, then opens `/providers` the way a user does.
+fn providers_modal(dir: &std::path::Path, config: AppConfig) -> AppState {
+    let mut state = isolated_app(dir, config);
+    state.config.save_to_path(&state.config_path).unwrap();
+    run_command(&mut state, "/providers");
+    assert_eq!(state.modal, ActiveModal::Providers);
+    state
+}
+
+#[test]
+fn config_aliases_open_the_modal_and_typed_text_stays_out_of_the_composer() {
+    for command in ["/config", "/settings", "/cfg"] {
+        let dir = tempdir().unwrap();
+        let mut state = isolated_app(dir.path(), AppConfig::default());
+        run_command(&mut state, command);
+        assert_eq!(state.modal, ActiveModal::Config, "{command}");
+        assert!(state.input.is_empty(), "{command}");
+
+        type_text(&mut state, "abcxyz");
+        assert!(
+            state.input.is_empty(),
+            "{command}: typed text reached the composer"
+        );
+        assert_eq!(state.modal, ActiveModal::Config, "{command}");
+        assert!(!dir.path().join("config.toml").exists(), "{command}");
+
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.modal, ActiveModal::None, "{command}");
+    }
+}
+
+#[test]
+fn config_set_get_reset_persist_one_key_and_report_errors_without_changes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut state = isolated_app(dir.path(), AppConfig::default());
+
+    run_command(&mut state, "/config set keybindings.newline ctrl+j");
+    assert_eq!(state.config.keybindings.newline, "ctrl+j");
+    // The file holds only the one key. `toml` is not a dependency of this crate, so the check
+    // compares the written text, which is the serialized single-key table.
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().trim(),
+        "[keybindings]\nnewline = \"ctrl+j\""
+    );
+    assert!(queued(&mut state).iter().any(is_apply_config));
+
+    run_command(&mut state, "/config get newline");
+    assert!(
+        last_system(&state).starts_with("keybindings.newline = ctrl+j"),
+        "{}",
+        last_system(&state)
+    );
+
+    run_command(&mut state, "/config reset keybindings.newline");
+    assert_eq!(state.config.keybindings.newline, "alt+enter");
+    assert!(
+        last_system(&state).starts_with("keybindings.newline = alt+enter"),
+        "{}",
+        last_system(&state)
+    );
+    // Resetting the only key leaves a file with no content.
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "");
+    assert!(queued(&mut state).iter().any(is_apply_config));
+
+    // Rejected input leaves the config, the file and the action queue untouched.
+    let config_before = format!("{:?}", state.config);
+    let file_before = std::fs::read_to_string(&path).unwrap();
+    run_command(&mut state, "/config set nope 1");
+    assert_eq!(last_system(&state), "Unknown setting: nope");
+    run_command(&mut state, "/config set heartbeat_interval_secs 0");
+    assert!(
+        last_system(&state).contains("expected integer 1..=300"),
+        "{}",
+        last_system(&state)
+    );
+    assert_eq!(format!("{:?}", state.config), config_before);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), file_before);
+    assert!(queued(&mut state).is_empty());
+
+    run_command(&mut state, "/config list");
+    let listing = last_system(&state);
+    assert_eq!(meh_config::setting_specs().len(), 18);
+    assert_eq!(listing.lines().count(), 18, "{listing}");
+    for spec in meh_config::setting_specs() {
+        assert!(listing.contains(spec.key), "missing {}", spec.key);
+    }
+
+    run_command(&mut state, "/config validate");
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::ReloadConfig {
+            validate_only: true
+        }]
+    );
+}
+
+#[test]
+fn config_modal_enum_escape_discards_while_enter_persists() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut state = isolated_app(dir.path(), AppConfig::default());
+    run_command(&mut state, "/config");
+    assert_eq!(state.modal, ActiveModal::Config);
+    select_config_row(&mut state, "general.default_permission_mode");
+
+    // Enter opens the editor, Right cycles the choice, Esc abandons it.
+    key(&mut state, KeyCode::Enter);
+    key(&mut state, KeyCode::Right);
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.modal, ActiveModal::Config);
+    assert_eq!(
+        state
+            .config
+            .get_setting("general.default_permission_mode")
+            .unwrap(),
+        "ask"
+    );
+    assert!(!path.exists());
+    assert!(queued(&mut state).is_empty());
+
+    // Enter, Right, Enter saves the chosen value.
+    key(&mut state, KeyCode::Enter);
+    key(&mut state, KeyCode::Right);
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.modal, ActiveModal::Config);
+    assert_eq!(
+        state
+            .config
+            .get_setting("general.default_permission_mode")
+            .unwrap(),
+        "auto_approve"
+    );
+    assert_eq!(
+        AppConfig::load_from_path(&path)
+            .unwrap()
+            .general
+            .default_permission_mode,
+        "auto_approve"
+    );
+    assert!(queued(&mut state).iter().any(is_apply_config));
+
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.modal, ActiveModal::None);
+}
+
+#[test]
+fn config_modal_integer_edit_rejects_out_of_range_and_keeps_editing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut state = isolated_app(dir.path(), AppConfig::default());
+    run_command(&mut state, "/config");
+    select_config_row(&mut state, "general.live_recovery_polling_secs");
+
+    key(&mut state, KeyCode::Enter);
+    let current = state
+        .config
+        .get_setting("general.live_recovery_polling_secs")
+        .unwrap();
+    backspaces(&mut state, current.len());
+    type_text(&mut state, "9999");
+    key(&mut state, KeyCode::Enter);
+
+    // 9999 is outside 1..=3600: the error is shown and the editor stays open.
+    let shown = text(draw(&mut terminal(), &state));
+    assert!(shown.contains("expected integer 1..=3600"), "{shown}");
+    assert!(shown.contains('✎'), "{shown}");
+    assert_eq!(state.modal, ActiveModal::Config);
+    assert_eq!(
+        state
+            .config
+            .get_setting("general.live_recovery_polling_secs")
+            .unwrap(),
+        current
+    );
+    assert!(!path.exists());
+    assert!(queued(&mut state).is_empty());
+
+    // Correcting the buffer and pressing Enter persists the digits.
+    backspaces(&mut state, "9999".len());
+    type_text(&mut state, "60");
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        state
+            .config
+            .get_setting("general.live_recovery_polling_secs")
+            .unwrap(),
+        "60"
+    );
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("live_recovery_polling_secs = 60"));
+    assert_eq!(
+        AppConfig::load_from_path(&path)
+            .unwrap()
+            .general
+            .live_recovery_polling_secs,
+        60
+    );
+    assert!(queued(&mut state).iter().any(is_apply_config));
+}
+
+#[test]
+fn config_slash_arguments_autocomplete_verbs_keys_and_values() {
+    fn labels_after(input: &str) -> Vec<String> {
+        let dir = tempdir().unwrap();
+        let mut state = isolated_app(dir.path(), AppConfig::default());
+        type_text(&mut state, input);
+        completion_labels(&state)
+    }
+
+    assert_eq!(
+        labels_after("/config "),
+        ["get", "list", "reset", "set", "validate"]
+    );
+
+    let keys = labels_after("/config set keyb");
+    assert!(
+        keys.contains(&"keybindings.newline".to_string()),
+        "{keys:?}"
+    );
+    assert!(
+        keys.contains(&"keybindings.steer_send".to_string()),
+        "{keys:?}"
+    );
+
+    assert_eq!(
+        labels_after("/config set keybindings.newline "),
+        ["alt+enter", "ctrl+enter", "ctrl+j", "shift+enter"]
+    );
+    assert_eq!(
+        labels_after("/config set general.startup_usage_check "),
+        ["false", "true"]
+    );
+}
+
+#[test]
+fn providers_t_toggles_enabled_on_disk_and_queues_apply() {
+    let dir = tempdir().unwrap();
+    let mut state = providers_modal(dir.path(), two_providers());
+
+    key(&mut state, KeyCode::Char('t'));
+    assert!(!provider_enabled_on_disk(&state.config_path, "alpha"));
+    assert!(provider_enabled_on_disk(&state.config_path, "beta"));
+    assert!(!state.config.providers[0].enabled);
+    assert!(state.dashboard.providers_error.is_none());
+    assert!(queued(&mut state).iter().any(is_apply_config));
+
+    key(&mut state, KeyCode::Char('t'));
+    assert!(provider_enabled_on_disk(&state.config_path, "alpha"));
+    assert!(state.config.providers[0].enabled);
+    assert!(queued(&mut state).iter().any(is_apply_config));
+}
+
+#[test]
+fn providers_e_edits_fields_with_typed_letters_and_enter_saves_blank_optionals() {
+    let dir = tempdir().unwrap();
+    let mut state = providers_modal(dir.path(), two_providers());
+
+    key(&mut state, KeyCode::Char('e'));
+    let form = state
+        .dashboard
+        .provider_edit_form
+        .clone()
+        .expect("edit form");
+    assert_eq!((form.id.as_str(), form.field), ("alpha", 0));
+
+    // h, l, t and d are text inside the form, not navigation keys.
+    backspaces(&mut state, form.display_name.len() + 2);
+    type_text(&mut state, "New hltd");
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(
+        state.dashboard.provider_edit_form.as_ref().unwrap().field,
+        1
+    );
+    backspaces(&mut state, form.base_url.len() + 2);
+    assert_eq!(
+        state
+            .dashboard
+            .provider_edit_form
+            .as_ref()
+            .unwrap()
+            .display_name,
+        "New hltd"
+    );
+    key(&mut state, KeyCode::Enter);
+
+    assert!(state.dashboard.provider_edit_form.is_none());
+    assert!(state.dashboard.providers_error.is_none());
+    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
+    let alpha = saved.providers.iter().find(|p| p.id == "alpha").unwrap();
+    assert_eq!(alpha.display_name, "New hltd");
+    assert_eq!(alpha.base_url, None);
+    assert_eq!(alpha.default_model.as_deref(), Some("a-model"));
+    assert_eq!(state.config.providers[0].display_name, "New hltd");
+    assert_eq!(state.config.providers[0].base_url, None);
+    assert!(queued(&mut state).iter().any(is_apply_config));
+}
+
+#[test]
+fn providers_e_esc_discards_typed_edits_without_touching_disk() {
+    let dir = tempdir().unwrap();
+    let mut state = providers_modal(dir.path(), two_providers());
+    let file_before = std::fs::read(&state.config_path).unwrap();
+
+    key(&mut state, KeyCode::Char('e'));
+    type_text(&mut state, "zzz");
+    assert_eq!(
+        state
+            .dashboard
+            .provider_edit_form
+            .as_ref()
+            .unwrap()
+            .display_name,
+        "Alphazzz"
+    );
+    key(&mut state, KeyCode::Esc);
+
+    assert!(state.dashboard.provider_edit_form.is_none());
+    assert_eq!(state.modal, ActiveModal::Providers);
+    assert_eq!(state.config.providers[0].display_name, "Alpha");
+    assert_eq!(std::fs::read(&state.config_path).unwrap(), file_before);
+    assert!(queued(&mut state).is_empty());
+}
+
+#[test]
+fn providers_e_invalid_base_url_keeps_form_open_with_error_and_file_unchanged() {
+    let dir = tempdir().unwrap();
+    let mut state = providers_modal(dir.path(), two_providers());
+    let file_before = std::fs::read(&state.config_path).unwrap();
+
+    key(&mut state, KeyCode::Char('e'));
+    key(&mut state, KeyCode::Tab);
+    backspaces(&mut state, "https://alpha.example/v1".len() + 2);
+    type_text(&mut state, "ftp://x");
+    key(&mut state, KeyCode::Enter);
+
+    let form = state
+        .dashboard
+        .provider_edit_form
+        .as_ref()
+        .expect("form stays open after a rejected save");
+    assert_eq!(form.base_url, "ftp://x");
+    let error = state.dashboard.providers_error.as_deref().unwrap_or("");
+    assert!(error.contains("Invalid base_url"), "{error}");
+    assert_eq!(std::fs::read(&state.config_path).unwrap(), file_before);
+    assert_eq!(
+        state.config.providers[0].base_url.as_deref(),
+        Some("https://alpha.example/v1")
+    );
+    assert!(queued(&mut state).is_empty());
+
+    key(&mut state, KeyCode::Esc);
+    assert!(state.dashboard.provider_edit_form.is_none());
+    assert_eq!(state.modal, ActiveModal::Providers);
+}
+
+#[test]
+fn providers_d_then_esc_cancels_and_d_again_removes_provider_and_its_defaults() {
+    let dir = tempdir().unwrap();
+    let mut config = two_providers();
+    config.general.default_provider = Some("beta".into());
+    config.general.default_model = Some("beta:b-model".into());
+    let mut state = providers_modal(dir.path(), config);
+
+    key(&mut state, KeyCode::Char('d'));
+    assert!(state.dashboard.confirm_delete_provider);
+    key(&mut state, KeyCode::Esc);
+    assert!(!state.dashboard.confirm_delete_provider);
+    assert_eq!(
+        AppConfig::load_from_path(&state.config_path)
+            .unwrap()
+            .providers
+            .len(),
+        2
+    );
+    assert!(queued(&mut state).is_empty());
+
+    key(&mut state, KeyCode::Down);
+    assert_eq!(state.dashboard.selected_provider, 1);
+    key(&mut state, KeyCode::Char('d'));
+    key(&mut state, KeyCode::Char('d'));
+
+    let ids = |config: &AppConfig| {
+        config
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&state.config), ["alpha"]);
+    assert_eq!(state.config.general.default_provider, None);
+    assert_eq!(state.config.general.default_model, None);
+    // The selection was on the removed row, so it moves back onto the remaining provider.
+    assert_eq!(state.dashboard.selected_provider, 0);
+
+    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
+    assert_eq!(ids(&saved), ["alpha"]);
+    assert_eq!(saved.general.default_provider, None);
+    assert_eq!(saved.general.default_model, None);
+    assert!(queued(&mut state).iter().any(is_apply_config));
+    assert_eq!(last_system(&state), "Provider beta deleted.");
+}
+
+#[test]
+fn providers_arrows_and_tab_switch_panes_when_models_exist_and_a_opens_login() {
+    let dir = tempdir().unwrap();
+    let mut state = providers_modal(dir.path(), two_providers());
+    // `alpha` has a default model, so its model pane is populated.
+    let focus = |state: &AppState| state.dashboard.providers_focus_models;
+
+    key(&mut state, KeyCode::Right);
+    assert!(focus(&state));
+    key(&mut state, KeyCode::Left);
+    assert!(!focus(&state));
+    key(&mut state, KeyCode::Tab);
+    assert!(focus(&state));
+    key(&mut state, KeyCode::Tab);
+    assert!(!focus(&state));
+    key(&mut state, KeyCode::Right);
+    assert!(focus(&state));
+    key(&mut state, KeyCode::Left);
+    assert!(!focus(&state));
+
+    key(&mut state, KeyCode::Char('a'));
+    assert_eq!(state.modal, ActiveModal::Login);
+}

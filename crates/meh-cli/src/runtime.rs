@@ -6,7 +6,6 @@ mod cli_commands;
 mod mcp_actions;
 pub use cli_commands::{
     print_completion, show_history, show_mcp_list, show_providers, show_usage, use_reset_ticket,
-    validate_config,
 };
 use meh_config::{
     credentials::{CredentialStore, InMemoryCredentialStore, KeyringCredentialStore},
@@ -733,6 +732,10 @@ fn dashboard_worker(
             None
         }
     };
+    let cwd = std::env::current_dir()?;
+    let conversation = Arc::new(std::sync::Mutex::new(ConversationRunner::new(
+        &config, &cwd,
+    )?));
     let mut oauth_pending = false;
     let mut permission_policy = config.effective_permissions();
     while let Some(updated) = dashboard_run(
@@ -742,6 +745,7 @@ fn dashboard_worker(
         &actions,
         &mut oauth_pending,
         &mut permission_policy,
+        &conversation,
         sessions.as_ref(),
         session_id,
     )? {
@@ -769,6 +773,14 @@ fn record_subagent_usage(
 fn preserve_permission_policy(config: &mut AppConfig, policy: &meh_core::PermissionPolicy) {
     config.set_permissions(policy.clone());
 }
+fn config_requires_restart(old: &AppConfig, new: &AppConfig) -> bool {
+    format!("{:?}", old.providers) != format!("{:?}", new.providers)
+        || old.general.live_recovery_polling_secs != new.general.live_recovery_polling_secs
+        || old.general.config_watch_interval_secs != new.general.config_watch_interval_secs
+        || format!("{:?}", old.sessions) != format!("{:?}", new.sessions)
+        || format!("{:?}", old.orchestration) != format!("{:?}", new.orchestration)
+        || format!("{:?}", old.skills) != format!("{:?}", new.skills)
+}
 #[allow(clippy::too_many_arguments)]
 fn dashboard_run(
     config: &AppConfig,
@@ -777,9 +789,11 @@ fn dashboard_run(
     actions: &Sender<DashboardAction>,
     oauth_pending: &mut bool,
     permission_policy: &mut meh_core::PermissionPolicy,
+    conversation: &Arc<std::sync::Mutex<ConversationRunner>>,
     sessions: Option<&crate::ipc_runtime::Sessions>,
     session_id: uuid::Uuid,
 ) -> anyhow::Result<Option<AppConfig>> {
+    let mut config = config.clone();
     let dir = meh_config::global_meh_dir();
     let db = store(&dir.join("history.db"))?;
     let snapshot_path = LastSessionSnapshot::default_path();
@@ -820,10 +834,6 @@ fn dashboard_run(
     service.subscribe(recovery_tx);
     let mut data = DashboardData::default();
     let mut first = true;
-    let conversation = Arc::new(std::sync::Mutex::new(ConversationRunner::new(
-        config,
-        &std::env::current_dir()?,
-    )?));
     enum TurnOutcome {
         Completed {
             provider_id: String,
@@ -849,7 +859,23 @@ fn dashboard_run(
     let mut last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
     let mut last_config_check = std::time::Instant::now();
     let mut last_config_error: Option<String> = None;
+    let mut refresh_conversation = true;
+    // A config rebuild requested while a turn is in flight waits for that turn to finish, so
+    // its completion accounting and Esc-interrupt tracking stay owned by this loop.
+    let mut pending_restart: Option<AppConfig> = None;
     loop {
+        let turn_idle = active_turn
+            .as_ref()
+            .is_none_or(|(_, emitted)| emitted.load(std::sync::atomic::Ordering::Acquire));
+        if refresh_conversation {
+            if let Ok(mut guard) = conversation.try_lock() {
+                guard.engine.set_policy(permission_policy.clone());
+                let registry =
+                    meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
+                guard.system_prompt = skill_prompt(&registry, &[]);
+                refresh_conversation = false;
+            }
+        }
         for outcome in turn_done_rx.try_iter() {
             match outcome {
                 TurnOutcome::Completed {
@@ -875,6 +901,11 @@ fn dashboard_run(
                 } => {
                     service.observe_rate_limit(&provider_id, retry_after_secs, now());
                 }
+            }
+        }
+        if turn_idle {
+            if let Some(updated) = pending_restart.take() {
+                return Ok(Some(updated));
             }
         }
         let captured_at = now();
@@ -948,6 +979,7 @@ fn dashboard_run(
                     std::sync::atomic::Ordering::Release,
                 );
                 *permission_policy = policy;
+                refresh_conversation = true;
                 last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
             }
             Ok(DashboardAction::SelectModel { .. }) => {
@@ -1095,7 +1127,7 @@ fn dashboard_run(
                 note,
             }) => {
                 match record_external_ticket_in_store(
-                    config,
+                    &config,
                     &db,
                     &provider_id,
                     &label,
@@ -1234,6 +1266,34 @@ fn dashboard_run(
                     let _ = tx.send(TuiEvent::LoginError(error.to_string()));
                 }
             },
+            Ok(DashboardAction::ApplyConfig(applied)) => {
+                let updated = *applied.0;
+                let policy = updated.effective_permissions();
+                if let Ok(mut guard) = conversation.try_lock() {
+                    guard.engine.set_policy(policy.clone());
+                }
+                acp_decision.store(
+                    acp_approval::encode_decision(policy.acp_decision()),
+                    std::sync::atomic::Ordering::Release,
+                );
+                *permission_policy = policy;
+                refresh_conversation = true;
+                last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+                last_config_error = None;
+                let busy = active_turn.as_ref().is_some_and(|(_, emitted)| {
+                    !emitted.load(std::sync::atomic::Ordering::Acquire)
+                });
+                if config_requires_restart(&config, &updated) {
+                    if !busy {
+                        return Ok(Some(updated));
+                    }
+                    pending_restart = Some(updated.clone());
+                } else if let Some(pending) = pending_restart.as_mut() {
+                    // Keep a queued rebuild in sync with later non-structural edits.
+                    *pending = updated.clone();
+                }
+                config = updated;
+            }
             Ok(DashboardAction::Complete {
                 provider_id,
                 model_id,
@@ -1381,10 +1441,10 @@ fn dashboard_run(
                 Err(e) => report(tx, format!("Failed to load MCP configuration: {e}")),
             },
             Ok(DashboardAction::ShowAcp) => {
-                report(tx, dashboard_actions::providers(config, &data, true))
+                report(tx, dashboard_actions::providers(&config, &data, true))
             }
             Ok(DashboardAction::ShowAgents) => {
-                report(tx, dashboard_actions::providers(config, &data, false))
+                report(tx, dashboard_actions::providers(&config, &data, false))
             }
             Ok(DashboardAction::ShowGoals) => match db.list_goals() {
                 Ok(goals) => {
@@ -2215,6 +2275,33 @@ fn run_goal_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_restart_rules() {
+        let old = AppConfig::default();
+        let mut changed = old.clone();
+        changed.general.auto_reload_config = !changed.general.auto_reload_config;
+        changed.general.default_permission_mode = "full_access".into();
+        changed.keybindings.newline = "ctrl+j".into();
+        assert!(!config_requires_restart(&old, &changed));
+        changed.general.live_recovery_polling_secs += 1;
+        assert!(config_requires_restart(&old, &changed));
+        changed = old.clone();
+        changed.general.config_watch_interval_secs += 1;
+        assert!(config_requires_restart(&old, &changed));
+        let provider: meh_core::ProviderConfig =
+            toml::from_str("id = 'test'\ndisplay_name = 'Test'\nkind = 'open_ai_compat'").unwrap();
+        changed = old.clone();
+        changed.providers.push(provider);
+        assert!(config_requires_restart(&old, &changed));
+        let with_provider = changed.clone();
+        changed.providers[0].enabled = false;
+        assert!(config_requires_restart(&with_provider, &changed));
+        changed.providers[0].display_name = "Edited".into();
+        assert!(config_requires_restart(&with_provider, &changed));
+        changed.providers.clear();
+        assert!(config_requires_restart(&with_provider, &changed));
+    }
 
     #[test]
     fn reload_preserves_permission_mode() {
