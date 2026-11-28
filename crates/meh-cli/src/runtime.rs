@@ -1,0 +1,2729 @@
+#[path = "acp_approval.rs"]
+mod acp_approval;
+#[path = "cli_commands.rs"]
+mod cli_commands;
+#[path = "mcp_actions.rs"]
+mod mcp_actions;
+pub use cli_commands::{
+    print_completion, show_history, show_mcp_list, show_providers, show_usage, use_reset_ticket,
+};
+use meh_config::{
+    credentials::{CredentialStore, InMemoryCredentialStore, KeyringCredentialStore},
+    startup::LastSessionSnapshot,
+    AppConfig,
+};
+#[cfg(test)]
+use meh_core::ResetEventKind;
+use meh_core::{MehError, ProviderConfig, ProviderKind, ProviderStatus, ResetEvent};
+use meh_providers::{
+    usage_service::{Provider, ResetEventSink, UsageService},
+    AcpAgentAdapter, AnthropicCompatAdapter, ClaudeCliAdapter, CodexCliAdapter, GeminiAdapter,
+    GenericCliAdapter, GrokAdapter, OpenAiCompatAdapter, ProviderAdapter, UsageTracker,
+};
+use meh_storage::{HistoryStore, SqliteHistoryStore};
+use meh_tui::{
+    dashboard::{DashboardAction, DashboardData},
+    TimelineEntry, TuiEvent,
+};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[path = "dashboard_actions.rs"]
+mod dashboard_actions;
+
+fn skill_prompt(
+    registry: &meh_config::skills::SkillRegistry,
+    roots: &[std::path::PathBuf],
+) -> Option<String> {
+    let mut context = registry.system_context();
+    if !roots.is_empty() {
+        context.push_str("\n\n# Additional workspace directories\n");
+        for root in roots {
+            context.push_str(&format!("- {}\n", root.display()));
+        }
+    }
+    (!context.is_empty()).then_some(context)
+}
+
+enum Adapter {
+    OpenAi(OpenAiCompatAdapter),
+    Anthropic(AnthropicCompatAdapter),
+    Grok(GrokAdapter),
+    Gemini(GeminiAdapter),
+    ChatGpt(meh_providers::chatgpt_oauth::ChatGptOAuthAdapter),
+    Claude(ClaudeCliAdapter),
+    Codex(CodexCliAdapter),
+    Generic(GenericCliAdapter),
+    Acp(AcpAgentAdapter),
+}
+impl Adapter {
+    fn new(config: ProviderConfig) -> meh_core::Result<Self> {
+        Self::new_with_permissions(config, Arc::new(meh_providers::acp::DenyPermissions))
+    }
+    fn new_with_permissions(
+        config: ProviderConfig,
+        permissions: Arc<dyn meh_providers::acp::PermissionHandler>,
+    ) -> meh_core::Result<Self> {
+        let store: Arc<dyn CredentialStore> = if config.auth_method == meh_core::AuthMethod::None {
+            Arc::new(InMemoryCredentialStore::default())
+        } else {
+            Arc::new(KeyringCredentialStore::new())
+        };
+        Self::with_store_and_permissions_at(config, store, permissions, None, None, &[])
+    }
+    fn new_with_permissions_at(
+        config: ProviderConfig,
+        permissions: Arc<dyn meh_providers::acp::PermissionHandler>,
+        cwd: &Path,
+        acp_servers: Option<Vec<agent_client_protocol::v1::schema::McpServer>>,
+        additional_roots: &[std::path::PathBuf],
+    ) -> meh_core::Result<Self> {
+        let store: Arc<dyn CredentialStore> = if config.auth_method == meh_core::AuthMethod::None {
+            Arc::new(InMemoryCredentialStore::default())
+        } else {
+            Arc::new(KeyringCredentialStore::new())
+        };
+        Self::with_store_and_permissions_at(
+            config,
+            store,
+            permissions,
+            Some(cwd),
+            acp_servers,
+            additional_roots,
+        )
+    }
+    fn with_store(
+        config: ProviderConfig,
+        store: Arc<dyn CredentialStore>,
+    ) -> meh_core::Result<Self> {
+        Self::with_store_and_permissions_at(
+            config,
+            store,
+            Arc::new(meh_providers::acp::DenyPermissions),
+            None,
+            None,
+            &[],
+        )
+    }
+    fn with_store_and_permissions_at(
+        config: ProviderConfig,
+        store: Arc<dyn CredentialStore>,
+        permissions: Arc<dyn meh_providers::acp::PermissionHandler>,
+        cwd: Option<&Path>,
+        acp_servers: Option<Vec<agent_client_protocol::v1::schema::McpServer>>,
+        additional_roots: &[std::path::PathBuf],
+    ) -> meh_core::Result<Self> {
+        Ok(match config.kind {
+            ProviderKind::OpenAiCompat => Self::OpenAi(OpenAiCompatAdapter::new(config, store)?),
+            ProviderKind::AnthropicCompat => {
+                Self::Anthropic(AnthropicCompatAdapter::new(config, store)?)
+            }
+            ProviderKind::Grok => Self::Grok(GrokAdapter::new(config, store)?),
+            ProviderKind::Gemini => Self::Gemini(GeminiAdapter::new(config, store)?),
+            ProviderKind::ChatGptOAuth => {
+                Self::ChatGpt(meh_providers::chatgpt_oauth::ChatGptOAuthAdapter::new(
+                    config,
+                    store,
+                    meh_config::global_meh_dir(),
+                )?)
+            }
+            ProviderKind::ClaudeCli => Self::Claude(ClaudeCliAdapter::new(config)),
+            ProviderKind::CodexCli => Self::Codex(CodexCliAdapter::new(config)),
+            ProviderKind::CustomCli => Self::Generic(GenericCliAdapter::new(config)),
+            ProviderKind::AcpAgent => {
+                let cwd = match cwd {
+                    Some(cwd) => cwd.to_path_buf(),
+                    None => std::env::current_dir()?,
+                };
+                let servers = match acp_servers {
+                    Some(servers) => servers,
+                    None => acp_mcp_servers(&cwd).map_err(|e| MehError::Config(e.to_string()))?,
+                };
+                Self::Acp(AcpAgentAdapter::new_with_additional_roots(
+                    config,
+                    cwd,
+                    additional_roots.to_vec(),
+                    servers,
+                    permissions,
+                )?)
+            }
+        })
+    }
+    fn adapter(&self) -> &dyn ProviderAdapter {
+        match self {
+            Self::OpenAi(x) => x,
+            Self::Anthropic(x) => x,
+            Self::Grok(x) => x,
+            Self::Gemini(x) => x,
+            Self::ChatGpt(x) => x,
+            Self::Claude(x) => x,
+            Self::Codex(x) => x,
+            Self::Generic(x) => x,
+            Self::Acp(x) => x,
+        }
+    }
+    fn tracker(&self) -> Option<&dyn UsageTracker> {
+        match self {
+            Self::OpenAi(x) => Some(x),
+            Self::Anthropic(x) => Some(x),
+            Self::Grok(x) => Some(x),
+            Self::Gemini(x) => Some(x),
+            Self::ChatGpt(x) => Some(x),
+            Self::Claude(x) => Some(x),
+            Self::Codex(x) => Some(x),
+            _ => None,
+        }
+    }
+}
+fn acp_mcp_servers(
+    cwd: &Path,
+) -> anyhow::Result<Vec<agent_client_protocol::v1::schema::McpServer>> {
+    Ok(to_acp_mcp_servers(merged_mcp_servers(
+        cwd,
+        Default::default(),
+    )?))
+}
+fn merged_mcp_servers(
+    cwd: &Path,
+    client_servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
+) -> anyhow::Result<std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>> {
+    let mut servers = meh_protocol::mcp::load_servers(&[
+        meh_config::global_meh_dir().join("mcp.json"),
+        cwd.join(".mcp.json"),
+        cwd.join(".meh/mcp.json"),
+    ])?;
+    for (name, server) in client_servers {
+        if servers.insert(name, server).is_some() {
+            anyhow::bail!("client MCP server name conflicts with configured server");
+        }
+    }
+    Ok(servers)
+}
+fn to_acp_mcp_servers(
+    servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
+) -> Vec<agent_client_protocol::v1::schema::McpServer> {
+    use agent_client_protocol::v1::schema::{
+        EnvVariable, McpServer, McpServerHttp, McpServerStdio,
+    };
+    use meh_protocol::mcp::ServerConfig;
+    servers
+        .into_iter()
+        .map(|(name, server)| match server {
+            ServerConfig::Stdio { command, args, env } => McpServer::Stdio(
+                McpServerStdio::new(name, command).args(args).env(
+                    env.into_iter()
+                        .map(|(name, value)| EnvVariable::new(name, value))
+                        .collect(),
+                ),
+            ),
+            ServerConfig::Http { url } => McpServer::Http(McpServerHttp::new(name, url)),
+            ServerConfig::HttpWithHeaders { url, headers } => McpServer::Http(
+                McpServerHttp::new(name, url).headers(
+                    headers
+                        .into_iter()
+                        .map(|(name, value)| {
+                            agent_client_protocol::v1::schema::HttpHeader::new(name, value)
+                        })
+                        .collect(),
+                ),
+            ),
+        })
+        .collect()
+}
+
+struct McpTools(meh_protocol::mcp_client::Clients);
+impl meh_orchestrator::tool_loop::ExternalTools for McpTools {
+    fn definitions(&self) -> Vec<meh_providers::ToolDefinition> {
+        self.0
+            .tools()
+            .iter()
+            .map(|t| meh_providers::ToolDefinition {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+            })
+            .collect()
+    }
+    fn call(&self, name: &str, args: serde_json::Value) -> std::result::Result<String, String> {
+        self.0.call(name, args).map_err(|e| e.to_string())
+    }
+}
+
+/// Conversation history and tool permissions for a single client session.
+struct ConversationRunner {
+    history: HashMap<(String, String), Vec<meh_providers::ConversationMessage>>,
+    engine: meh_orchestrator::tools::ToolEngine,
+    system_prompt: Option<String>,
+    mcp: Option<McpTools>,
+}
+impl ConversationRunner {
+    fn new(config: &AppConfig, cwd: &Path) -> anyhow::Result<Self> {
+        Self::new_with_mcp(config, cwd, std::collections::BTreeMap::new())
+    }
+    fn new_with_mcp(
+        config: &AppConfig,
+        cwd: &Path,
+        client_servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
+    ) -> anyhow::Result<Self> {
+        let servers = merged_mcp_servers(cwd, client_servers)?;
+        Self::new_with_resolved_mcp(config, cwd, &[], Some(servers))
+    }
+    fn new_with_resolved_mcp(
+        config: &AppConfig,
+        cwd: &Path,
+        additional_roots: &[std::path::PathBuf],
+        servers: Option<std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>>,
+    ) -> anyhow::Result<Self> {
+        use meh_orchestrator::PermissionMode;
+        let mode = match config.general.default_permission_mode.as_str() {
+            "plan" => PermissionMode::Plan,
+            "ask" => PermissionMode::Ask,
+            "auto_edit" => PermissionMode::AutoEdit,
+            "full_auto" => PermissionMode::FullAuto,
+            other => anyhow::bail!("Unknown permission mode: {other}"),
+        };
+        let mcp = match servers {
+            Some(servers) if !servers.is_empty() => Some(McpTools(
+                meh_protocol::mcp_client::Clients::start_in_directory(
+                    servers,
+                    Some(cwd.to_path_buf()),
+                )?,
+            )),
+            _ => None,
+        };
+        let registry = meh_config::skills::SkillRegistry::discover(Some(cwd), &config.skills);
+        Ok(Self {
+            history: HashMap::new(),
+            engine: meh_orchestrator::tools::ToolEngine::with_additional_roots(
+                cwd,
+                additional_roots,
+                mode,
+            )?,
+            system_prompt: skill_prompt(&registry, additional_roots),
+            mcp,
+        })
+    }
+    fn complete(
+        &mut self,
+        adapter: &dyn ProviderAdapter,
+        model: &str,
+        prompt: &str,
+        approval_tx: Option<&Sender<TuiEvent>>,
+    ) -> meh_core::Result<meh_providers::CompletionResponse> {
+        use meh_providers::{ConversationMessage, ConversationRequest};
+        if !matches!(
+            adapter.kind(),
+            ProviderKind::OpenAiCompat
+                | ProviderKind::AnthropicCompat
+                | ProviderKind::Grok
+                | ProviderKind::Gemini
+                | ProviderKind::ChatGptOAuth
+        ) {
+            return adapter.complete_streamed(
+                meh_providers::CompletionRequest {
+                    model: model.into(),
+                    system_prompt: self.system_prompt.clone(),
+                    prompt: prompt.into(),
+                },
+                &mut |delta| {
+                    if let Some(tx) = approval_tx {
+                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                    }
+                },
+            );
+        }
+        let key = (adapter.id().to_string(), model.to_string());
+        let mut messages = self.history.get(&key).cloned().unwrap_or_default();
+        messages.push(ConversationMessage::User {
+            text: prompt.into(),
+        });
+        let mut request = ConversationRequest {
+            model: model.into(),
+            system_prompt: self.system_prompt.clone(),
+            messages,
+        };
+        let result = meh_orchestrator::tool_loop::run_with_external_streamed(
+            adapter,
+            &mut request,
+            &mut self.engine,
+            16,
+            |call, args| {
+                let Some(tx) = approval_tx else {
+                    return false;
+                };
+                let (reply, rx) = mpsc::channel();
+                let arguments = serde_json::to_string_pretty(args)
+                    .unwrap_or_else(|_| "<invalid arguments>".into());
+                if tx
+                    .send(TuiEvent::ToolApproval {
+                        name: call.name.clone(),
+                        arguments,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                rx.recv().unwrap_or(false)
+            },
+            self.mcp
+                .as_ref()
+                .map(|m| m as &dyn meh_orchestrator::tool_loop::ExternalTools),
+            &mut |delta| {
+                if let Some(tx) = approval_tx {
+                    let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                }
+            },
+        );
+        // Tool effects may have happened before a later provider error. Keep their results.
+        self.history.insert(key, request.messages);
+        let result = result?;
+        Ok(meh_providers::CompletionResponse {
+            text: result.text,
+            usage: result.usage,
+            provider_items: vec![],
+            tool_calls: Vec::new(),
+        })
+    }
+}
+
+fn register_provider(
+    form: &meh_tui::dashboard::LoginSubmission,
+) -> anyhow::Result<(AppConfig, ProviderConfig)> {
+    register_provider_at(
+        form,
+        &meh_config::global_meh_dir().join("config.toml"),
+        Arc::new(KeyringCredentialStore::new()),
+    )
+}
+fn register_provider_at(
+    form: &meh_tui::dashboard::LoginSubmission,
+    path: &Path,
+    credentials: Arc<dyn CredentialStore>,
+) -> anyhow::Result<(AppConfig, ProviderConfig)> {
+    use meh_core::AuthMethod;
+    if form.id.is_empty()
+        || !form
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        anyhow::bail!("Invalid provider ID");
+    }
+    let kind = match form.template {
+        0 => ProviderKind::OpenAiCompat,
+        1 => ProviderKind::AnthropicCompat,
+        2 => ProviderKind::ClaudeCli,
+        4 => ProviderKind::CodexCli,
+        5 => ProviderKind::Grok,
+        6 => ProviderKind::Gemini,
+        7 => ProviderKind::AcpAgent,
+        8 => ProviderKind::CustomCli,
+        3 => anyhow::bail!("ChatGPT uses the browser sign-in flow"),
+        _ => anyhow::bail!("Unknown login template"),
+    };
+    let is_cli = matches!(
+        kind,
+        ProviderKind::ClaudeCli
+            | ProviderKind::CodexCli
+            | ProviderKind::CustomCli
+            | ProviderKind::AcpAgent
+    );
+    if !is_cli && form.endpoint.contains(['@', '?', '#']) {
+        anyhow::bail!("Base URL cannot contain user information, query, or fragment");
+    }
+    if kind == ProviderKind::CustomCli && form.endpoint.trim().is_empty() {
+        anyhow::bail!("CLI command is required");
+    }
+    if kind == ProviderKind::AcpAgent && form.endpoint.trim().is_empty() {
+        anyhow::bail!("Agent command is required");
+    }
+    let mut config = AppConfig::load_from_path(path)?;
+    if config.providers.iter().any(|p| p.id == form.id) {
+        anyhow::bail!("Provider ID already exists");
+    }
+    let has_secret = kind != ProviderKind::AcpAgent && !form.secret.is_empty();
+    let auth_method = if kind == ProviderKind::AcpAgent {
+        AuthMethod::None
+    } else if is_cli {
+        AuthMethod::CliSession
+    } else if has_secret {
+        AuthMethod::ApiKey
+    } else {
+        AuthMethod::None
+    };
+    let optional_endpoint =
+        (!form.endpoint.trim().is_empty()).then(|| form.endpoint.trim().to_string());
+    let provider = ProviderConfig {
+        id: form.id.clone(),
+        display_name: form.id.clone(),
+        kind,
+        enabled: true,
+        base_url: if is_cli {
+            None
+        } else {
+            optional_endpoint.clone()
+        },
+        default_model: (!form.model.trim().is_empty()).then(|| form.model.trim().to_string()),
+        command: if kind == ProviderKind::AcpAgent {
+            // `npx some-agent --acp` → program `npx`, args `["some-agent", "--acp"]`.
+            form.endpoint.split_whitespace().next().map(str::to_string)
+        } else if is_cli {
+            optional_endpoint
+        } else {
+            None
+        },
+        args: match kind {
+            ProviderKind::CustomCli => vec!["{{prompt}}".into()],
+            ProviderKind::AcpAgent => form
+                .endpoint
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_string)
+                .collect(),
+            _ => vec![],
+        },
+        auth_method,
+        reset_ticket_supported: false,
+    };
+    if has_secret {
+        if credentials.get_secret(&provider.id)?.is_some() {
+            anyhow::bail!("A credential for this provider ID already exists");
+        }
+        credentials.set_secret(&provider.id, &form.secret)?;
+    }
+    let probe_store: Arc<dyn CredentialStore> = if has_secret {
+        credentials.clone()
+    } else {
+        Arc::new(InMemoryCredentialStore::default())
+    };
+    let result = (|| -> anyhow::Result<()> {
+        let adapter = Adapter::with_store(provider.clone(), probe_store)?;
+        let mut status = adapter.adapter().health_check()?;
+        if kind == ProviderKind::AcpAgent {
+            for _ in 0..100 {
+                if matches!(status, ProviderStatus::Ready) {
+                    break;
+                }
+                if matches!(&adapter, Adapter::Acp(acp) if acp.is_closed()) {
+                    anyhow::bail!("Provider probe returned Offline: ACP session closed");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                status = adapter.adapter().health_check()?;
+            }
+        }
+        match status {
+            ProviderStatus::Ready => {}
+            status => anyhow::bail!("Provider probe returned {status:?}"),
+        }
+        config.providers.push(provider.clone());
+        if config.general.default_provider.is_none() {
+            config.general.default_provider = Some(provider.id.clone());
+        }
+        config.save_to_path(path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if has_secret {
+            credentials.delete_secret(&provider.id).map_err(|_| anyhow::anyhow!("Setup failed and credential cleanup failed; remove the credential for {} manually", provider.id))?;
+        }
+        return Err(error);
+    }
+    Ok((config, provider))
+}
+struct Sink<'a>(&'a SqliteHistoryStore);
+impl ResetEventSink for Sink<'_> {
+    fn record(&self, event: &ResetEvent) -> meh_core::Result<()> {
+        self.0.record_reset_event(event.clone())
+    }
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+fn store(path: &Path) -> meh_core::Result<SqliteHistoryStore> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    SqliteHistoryStore::open(path)
+}
+fn report(tx: &Sender<TuiEvent>, message: impl Into<String>) {
+    let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(message.into())));
+}
+
+fn start_oauth_worker(
+    events: Sender<TuiEvent>,
+    actions: Sender<DashboardAction>,
+    work: impl FnOnce(Sender<TuiEvent>) -> anyhow::Result<()> + Send + 'static,
+) {
+    thread::spawn(move || {
+        let result = work(events).map_err(|error| error.to_string());
+        let _ = actions.send(DashboardAction::OAuthFinished(result));
+    });
+}
+
+pub fn run_tui(config: AppConfig) -> anyhow::Result<()> {
+    let provider = config.general.default_provider.as_deref().unwrap_or("");
+    let model = config
+        .providers
+        .iter()
+        .find(|p| p.id == provider)
+        .and_then(|p| p.default_model.as_deref())
+        .unwrap_or("");
+    let history = crate::session_history::SessionHistory::start(
+        &meh_config::global_meh_dir().join("history.db"),
+        &std::env::current_dir()?,
+        provider,
+        model,
+        "Interactive session",
+    )?;
+    let session_id = history.id();
+    let (events_tx, events_rx) = mpsc::channel();
+    let (actions_tx, actions_rx) = mpsc::channel();
+    let worker_config = config.clone();
+    let worker_actions = actions_tx.clone();
+    thread::spawn(move || {
+        if let Err(e) = dashboard_worker(
+            worker_config,
+            events_tx.clone(),
+            actions_rx,
+            worker_actions,
+            session_id,
+        ) {
+            report(&events_tx, format!("Dashboard service: {e}"));
+        }
+    });
+    let result = meh_tui::run_tui_with_dashboard(config, events_rx, actions_tx);
+    let finish = history.finish();
+    result?;
+    finish?;
+    Ok(())
+}
+fn dashboard_worker(
+    mut config: AppConfig,
+    tx: Sender<TuiEvent>,
+    rx: Receiver<DashboardAction>,
+    actions: Sender<DashboardAction>,
+    session_id: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let sessions = match crate::ipc_runtime::Sessions::start(&config, tx.clone(), session_id) {
+        Ok(sessions) => Some(sessions),
+        Err(error) => {
+            report(&tx, format!("Session IPC unavailable: {error}"));
+            None
+        }
+    };
+    let mut oauth_pending = false;
+    let mut permission_mode = config.general.default_permission_mode.clone();
+    while let Some(updated) = dashboard_run(
+        &config,
+        &tx,
+        &rx,
+        &actions,
+        &mut oauth_pending,
+        &mut permission_mode,
+        sessions.as_ref(),
+        session_id,
+    )? {
+        config = updated;
+    }
+    Ok(())
+}
+fn record_subagent_usage(
+    path: &Path,
+    session_id: uuid::Uuid,
+    provider: &str,
+    model: &str,
+    usage: meh_core::TokenUsage,
+) -> meh_core::Result<()> {
+    store(path)?.record_token_event(&meh_storage::TokenUsageEvent {
+        session_id: session_id.to_string(),
+        provider_id: provider.into(),
+        model_id: model.into(),
+        usage,
+        estimated_cost_usd: 0.0,
+        covered_by_plan: false,
+        recorded_at_unix: now(),
+    })
+}
+fn preserve_permission_mode(config: &mut AppConfig, mode: &str) {
+    config.general.default_permission_mode = mode.to_owned();
+}
+#[allow(clippy::too_many_arguments)]
+fn dashboard_run(
+    config: &AppConfig,
+    tx: &Sender<TuiEvent>,
+    rx: &Receiver<DashboardAction>,
+    actions: &Sender<DashboardAction>,
+    oauth_pending: &mut bool,
+    permission_mode: &mut String,
+    sessions: Option<&crate::ipc_runtime::Sessions>,
+    session_id: uuid::Uuid,
+) -> anyhow::Result<Option<AppConfig>> {
+    let dir = meh_config::global_meh_dir();
+    let db = store(&dir.join("history.db"))?;
+    let snapshot_path = LastSessionSnapshot::default_path();
+    let previous = LastSessionSnapshot::load(&snapshot_path)?;
+    let plan_mode = Arc::new(std::sync::atomic::AtomicBool::new(
+        permission_mode == "plan",
+    ));
+    let mut adapters = Vec::new();
+    let mut unavailable = HashMap::new();
+    for cfg in config.providers.iter().filter(|c| c.enabled) {
+        let permissions = Arc::new(acp_approval::TuiPermissionHandler {
+            tx: tx.clone(),
+            plan_mode: plan_mode.clone(),
+        });
+        match Adapter::new_with_permissions(cfg.clone(), permissions) {
+            Ok(a) => adapters.push(a),
+            Err(e) => {
+                unavailable.insert(
+                    cfg.id.clone(),
+                    ProviderStatus::Offline {
+                        reason: e.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    let refs = adapters
+        .iter()
+        .map(|a| Provider {
+            adapter: a.adapter(),
+            tracker: a.tracker(),
+        })
+        .collect();
+    let sink = Sink(&db);
+    let mut service = UsageService::new(refs, &sink);
+    service.restore_inference_limits(&previous);
+    let (recovery_tx, recovery_rx) = mpsc::channel();
+    service.subscribe(recovery_tx);
+    let mut data = DashboardData::default();
+    let mut first = true;
+    let mut conversation = ConversationRunner::new(config, &std::env::current_dir()?)?;
+    let cwd = std::env::current_dir()?;
+    let interval = Duration::from_secs(config.general.live_recovery_polling_secs.max(1));
+    loop {
+        let captured_at = now();
+        let readings = service.poll(captured_at)?;
+        data.statuses = unavailable.clone();
+        data.usage.clear();
+        if first {
+            data.startup =
+                service.startup_report_for_readings(&previous, &readings, captured_at)?;
+        }
+        for reading in readings {
+            data.statuses.insert(reading.provider_id, reading.status);
+            if let Some(usage) = reading.usage {
+                data.usage.push(usage);
+            }
+        }
+        for (id, status) in &data.statuses {
+            db.upsert_provider_status(id, status, now())?;
+        }
+        if first {
+            for adapter in &adapters {
+                if let Ok(models) = adapter.adapter().list_models() {
+                    data.models.insert(adapter.adapter().id().into(), models);
+                }
+            }
+        }
+        first = false;
+        for alert in recovery_rx.try_iter() {
+            let _ = tx.send(TuiEvent::Recovery(alert));
+        }
+        data.history = db.history_summary()?;
+        data.history_models = db.usage_by_model()?;
+        data.history_daily = db.daily_usage()?;
+        data.reset_events = db.list_reset_events(None, None, 500)?;
+        let saved_at = now();
+        let saved = LastSessionSnapshot {
+            captured_at_unix: saved_at,
+            statuses: service.snapshot_statuses(data.statuses.clone(), saved_at),
+        };
+        saved.save(&snapshot_path)?;
+        if tx.send(TuiEvent::Dashboard(data.clone())).is_err() {
+            break;
+        }
+        match rx.recv_timeout(interval) {
+            Ok(DashboardAction::ClearConversation) => {
+                conversation.history.clear();
+                report(tx, "Conversation history cleared.");
+            }
+            Ok(DashboardAction::SetPermissionMode(mode)) => {
+                use meh_orchestrator::PermissionMode;
+                let parsed = match mode.as_str() {
+                    "ask" => Some(PermissionMode::Ask),
+                    "auto_edit" => Some(PermissionMode::AutoEdit),
+                    "plan" => Some(PermissionMode::Plan),
+                    "full_auto" => Some(PermissionMode::FullAuto),
+                    _ => None,
+                };
+                if let Some(parsed) = parsed {
+                    conversation.engine.set_mode(parsed);
+                    *permission_mode = mode.clone();
+                    plan_mode.store(mode == "plan", std::sync::atomic::Ordering::Release);
+                    report(tx, format!("Permission mode set to {mode}."));
+                } else {
+                    report(tx, format!("Unknown permission mode: {mode}"));
+                }
+            }
+            Ok(DashboardAction::RefreshSessions) => match sessions {
+                Some(sessions) => match sessions.discover() {
+                    Ok(list) => {
+                        let _ = tx.send(TuiEvent::Sessions(list));
+                    }
+                    Err(error) => report(tx, format!("Session discovery failed: {error}")),
+                },
+                None => report(tx, "Session IPC is unavailable."),
+            },
+            Ok(DashboardAction::SendSession { id, text }) => match sessions {
+                Some(sessions) => match sessions.send(&id, text) {
+                    Ok(()) => report(tx, format!("Message sent to session {id}.")),
+                    Err(error) => report(tx, format!("Session message failed: {error}")),
+                },
+                None => report(tx, "Session IPC is unavailable."),
+            },
+            Ok(DashboardAction::StartGoal {
+                objective,
+                verification,
+            }) => {
+                let config = config.clone();
+                let events = tx.clone();
+                thread::spawn(move || {
+                    if let Err(error) =
+                        run_goal(config, objective, verification, Some(events.clone()))
+                    {
+                        report(&events, format!("Goal stopped: {error}"));
+                    }
+                });
+            }
+            Ok(DashboardAction::ResumeGoal { id }) => match uuid::Uuid::parse_str(&id) {
+                Ok(id) => {
+                    let config = config.clone();
+                    let events = tx.clone();
+                    thread::spawn(move || {
+                        if let Err(error) = resume_goal(config, id, Some(events.clone())) {
+                            report(&events, format!("Goal stopped: {error}"));
+                        }
+                    });
+                }
+                Err(_) => report(tx, "Invalid goal ID."),
+            },
+            Ok(DashboardAction::RecordExternalTicket {
+                provider_id,
+                label,
+                note,
+            }) => {
+                match record_external_ticket_in_store(
+                    config,
+                    &db,
+                    &provider_id,
+                    &label,
+                    &note,
+                    now(),
+                ) {
+                    Ok(event) => {
+                        let _ = tx.send(TuiEvent::Reset(event));
+                        report(
+                            tx,
+                            "External ticket use recorded. No provider reset was triggered.",
+                        );
+                    }
+                    Err(error) => report(tx, format!("Could not record ticket use: {error}")),
+                }
+            }
+            Ok(DashboardAction::ShowDiff) => {
+                report(
+                    tx,
+                    conversation
+                        .engine
+                        .diff()
+                        .unwrap_or_else(|| "No file changes to show.".into()),
+                );
+            }
+            Ok(DashboardAction::Undo) => {
+                use meh_orchestrator::tools::PermissionDecision;
+                let decision = conversation.engine.decision_for("write_file");
+                let approved = match decision {
+                    Some(PermissionDecision::Allow) => true,
+                    Some(PermissionDecision::Ask) => {
+                        let (reply, answer) = mpsc::channel();
+                        tx.send(TuiEvent::ToolApproval {
+                            name: "undo".into(),
+                            arguments: "Restore the most recent file checkpoint".into(),
+                            reply,
+                        })
+                        .is_ok()
+                            && answer.recv().unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                match conversation.engine.undo(approved) {
+                    Ok(()) => report(tx, "Last file change undone."),
+                    Err(error) => report(tx, format!("Undo failed: {error}")),
+                }
+            }
+            Ok(DashboardAction::RefreshUsage) => {}
+            Ok(DashboardAction::UseResetTicket {
+                provider_id,
+                ticket_id,
+            }) => match service
+                .prepare_reset(&provider_id, &ticket_id)
+                .and_then(|c| service.execute_reset(&c, now()))
+            {
+                Ok(_) => report(tx, "Reset ticket executed and recorded."),
+                Err(e) => report(tx, format!("Reset ticket failed: {e}")),
+            },
+            Ok(DashboardAction::InspectSession(id)) => match db.get_session(&id)? {
+                Some(s) => report(
+                    tx,
+                    format!(
+                        "Session {} · {} · {} / {} · {}",
+                        s.id, s.title, s.default_provider, s.default_model, s.cwd
+                    ),
+                ),
+                None => report(tx, "Session not found."),
+            },
+            Ok(DashboardAction::LoginTemplate(3)) => {
+                if *oauth_pending {
+                    report(tx, "ChatGPT sign-in is already in progress.");
+                } else {
+                    *oauth_pending = true;
+                    let events = tx.clone();
+                    let actions = actions.clone();
+                    start_oauth_worker(events, actions, |events| {
+                        crate::oauth_login::login_with(|url| {
+                            events.send(TuiEvent::Entry(TimelineEntry::System(format!(
+                                "Open this link to sign in with ChatGPT (waiting up to five minutes):\n{url}"
+                            )))).map_err(|_| anyhow::anyhow!("TUI disconnected"))?;
+                            Ok(())
+                        })
+                    });
+                }
+            }
+            Ok(DashboardAction::OAuthFinished(result)) => {
+                if !*oauth_pending {
+                    continue;
+                }
+                *oauth_pending = false;
+                match result {
+                    Ok(()) => {
+                        let mut updated = AppConfig::load_from_path(&dir.join("config.toml"))?;
+                        preserve_permission_mode(&mut updated, permission_mode);
+                        let provider = updated
+                            .providers
+                            .iter()
+                            .find(|p| p.id == "chatgpt")
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("ChatGPT provider registration missing")
+                            })?;
+                        let _ = tx.send(TuiEvent::OAuthProviderConfigured(provider.clone()));
+                        report(tx, "ChatGPT connected. Select a model using /providers.");
+                        return Ok(Some(updated));
+                    }
+                    Err(error) => report(tx, format!("ChatGPT sign-in failed: {error}")),
+                }
+            }
+            // Only ChatGPT OAuth (3) has a background flow; every other template is a
+            // `/login` form submitted as `RegisterProvider`.
+            Ok(DashboardAction::LoginTemplate(index)) => report(
+                tx,
+                format!("Login template {index} is configured through the /login form."),
+            ),
+            Ok(DashboardAction::RegisterProvider(form)) => match register_provider(&form) {
+                Ok((mut updated, provider)) => {
+                    preserve_permission_mode(&mut updated, permission_mode);
+                    let _ = tx.send(TuiEvent::ProviderConfigured(provider));
+                    return Ok(Some(updated));
+                }
+                Err(error) => {
+                    let _ = tx.send(TuiEvent::LoginError(error.to_string()));
+                }
+            },
+            Ok(DashboardAction::Complete {
+                provider_id,
+                model_id,
+                prompt,
+            }) => {
+                if let Some(adapter) = adapters.iter().find(|a| a.adapter().id() == provider_id) {
+                    match conversation.complete(adapter.adapter(), &model_id, &prompt, Some(tx)) {
+                        Ok(response) => {
+                            service.confirm_inference_recovery(&provider_id, now())?;
+
+                            db.record_token_event(&meh_storage::TokenUsageEvent {
+                                session_id: session_id.to_string(),
+                                provider_id,
+                                model_id,
+                                usage: response.usage,
+                                estimated_cost_usd: 0.0,
+                                covered_by_plan: false,
+                                recorded_at_unix: now(),
+                            })?;
+                        }
+                        Err(e) => {
+                            if let MehError::RateLimited {
+                                retry_after_secs, ..
+                            } = &e
+                            {
+                                service.observe_rate_limit(&provider_id, *retry_after_secs, now());
+                            }
+                            report(tx, format!("Completion failed: {e}"));
+                        }
+                    }
+                } else {
+                    report(tx, "Selected provider is unavailable.");
+                }
+            }
+            Ok(DashboardAction::ShowSkills { reload }) => {
+                let registry =
+                    meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
+                if reload {
+                    conversation.system_prompt = skill_prompt(&registry, &[]);
+                    report(tx, "Skills reloaded");
+                }
+                report(tx, dashboard_actions::skills(&registry));
+            }
+            Ok(DashboardAction::ShowContext) => {
+                let registry =
+                    meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills);
+                report(
+                    tx,
+                    dashboard_actions::context(&registry, &conversation, permission_mode),
+                );
+            }
+            Ok(DashboardAction::CompactConversation) => {
+                let before: usize = conversation.history.values().map(Vec::len).sum();
+                for messages in conversation.history.values_mut() {
+                    *messages = dashboard_actions::compact_messages(std::mem::take(messages), 8).0;
+                }
+                let after: usize = conversation.history.values().map(Vec::len).sum();
+                if before == after {
+                    report(tx, "Nothing to compact.");
+                } else {
+                    report(
+                        tx,
+                        format!("Conversation compacted: {before} → {after} messages."),
+                    );
+                }
+            }
+            Ok(DashboardAction::ShowMcp) => match merged_mcp_servers(&cwd, Default::default()) {
+                Ok(servers) => report(tx, dashboard_actions::mcp(&servers, &conversation)),
+                Err(e) => report(tx, format!("Failed to load MCP configuration: {e}")),
+            },
+            Ok(DashboardAction::ShowAcp) => {
+                report(tx, dashboard_actions::providers(config, &data, true))
+            }
+            Ok(DashboardAction::ShowAgents) => {
+                report(tx, dashboard_actions::providers(config, &data, false))
+            }
+            Ok(DashboardAction::ShowGoals) => match db.list_goals() {
+                Ok(goals) => {
+                    let goals: Vec<_> = goals
+                        .into_iter()
+                        .filter(|g| {
+                            cwd.join(".meh/goals")
+                                .join(format!("{}.json", g.id))
+                                .is_file()
+                        })
+                        .collect();
+                    report(tx, dashboard_actions::goals(&goals));
+                }
+                Err(e) => report(tx, format!("Could not load goals: {e}")),
+            },
+            Ok(DashboardAction::RunSubagent {
+                provider_id,
+                model_id,
+                prompt,
+            }) => {
+                if let Some(cfg) = config
+                    .providers
+                    .iter()
+                    .find(|p| p.id == provider_id && p.enabled)
+                    .cloned()
+                {
+                    if let Some(model) = model_id
+                        .or_else(|| cfg.default_model.clone())
+                        .filter(|m| !m.is_empty())
+                    {
+                        report(tx, format!("Subagent {provider_id}/{model} started…"));
+                        let tx = tx.clone();
+                        let db_path = dir.join("history.db");
+                        thread::spawn(move || {
+                            // The supervisor owns adapters; direct completion avoids a forwarding wrapper.
+                            let result = Adapter::new(cfg).and_then(|a| {
+                                a.adapter().complete(meh_providers::CompletionRequest {
+                                    model: model.clone(),
+                                    system_prompt: None,
+                                    prompt,
+                                })
+                            });
+                            let text = match result {
+                                Ok(response) => {
+                                    let total = response.usage.total();
+                                    if let Err(error) = record_subagent_usage(
+                                        &db_path,
+                                        session_id,
+                                        &provider_id,
+                                        &model,
+                                        response.usage,
+                                    ) {
+                                        report(
+                                            &tx,
+                                            format!("Could not record subagent usage: {error}"),
+                                        );
+                                    }
+                                    if total > 0 {
+                                        format!("{}\nTokens: {total}", response.text)
+                                    } else {
+                                        response.text
+                                    }
+                                }
+                                Err(e) => format!("Error: {e}"),
+                            };
+                            let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(format!(
+                                "[subagent {provider_id}/{model}]\n{text}"
+                            ))));
+                        });
+                    } else {
+                        report(tx, format!("No model configured for {provider_id}."));
+                    }
+                } else {
+                    report(
+                        tx,
+                        format!("Provider {provider_id} is missing or disabled."),
+                    );
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(None)
+}
+
+fn record_external_ticket_in_store(
+    config: &AppConfig,
+    db: &SqliteHistoryStore,
+    provider_id: &str,
+    label: &str,
+    note: &str,
+    now_unix: i64,
+) -> meh_core::Result<ResetEvent> {
+    let provider = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .ok_or_else(|| MehError::Config("provider is not configured".into()))?;
+    meh_providers::usage_service::record_external_ticket(&Sink(db), provider, label, note, now_unix)
+}
+
+pub fn record_external_ticket(
+    config: &AppConfig,
+    provider_id: &str,
+    label: &str,
+    note: &str,
+) -> anyhow::Result<()> {
+    let db = store(&meh_config::global_meh_dir().join("history.db"))?;
+    record_external_ticket_in_store(config, &db, provider_id, label, note, now())?;
+    Ok(())
+}
+
+struct AcpSession {
+    approval: Arc<acp_approval::SessionPermissionHandler>,
+    adapter: Adapter,
+    model: String,
+    conversation: ConversationRunner,
+}
+
+struct ProtocolHost {
+    config: AppConfig,
+    sessions: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<AcpSession>>>>,
+    mcp_policy: mcp_actions::Policy,
+}
+impl ProtocolHost {
+    fn new(config: AppConfig) -> Self {
+        Self {
+            config,
+            sessions: Default::default(),
+            mcp_policy: mcp_actions::Policy::default(),
+        }
+    }
+    fn with_mcp_policy(config: AppConfig, policy: mcp_actions::Policy) -> Self {
+        Self {
+            config,
+            sessions: Default::default(),
+            mcp_policy: policy,
+        }
+    }
+}
+impl meh_protocol::acp::Backend for ProtocolHost {
+    fn new_session(
+        &self,
+        request: agent_client_protocol::v1::schema::NewSessionRequest,
+    ) -> anyhow::Result<String> {
+        if !request.cwd.is_absolute() {
+            anyhow::bail!("session working directory must be absolute");
+        }
+        if request.system_prompt.is_some() {
+            anyhow::bail!("client-supplied system prompts are not supported");
+        }
+        let mut client_servers = std::collections::BTreeMap::new();
+        for server in request.mcp_servers {
+            match server {
+                agent_client_protocol::v1::schema::McpServer::Stdio(server) => {
+                    if server.name.trim().is_empty() || !server.command.is_absolute() {
+                        anyhow::bail!("MCP server requires a name and an absolute command path");
+                    }
+                    let command = server
+                        .command
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("MCP command path is not valid UTF-8"))?
+                        .to_owned();
+                    let mut env = std::collections::BTreeMap::new();
+                    for var in server.env {
+                        if env.insert(var.name, var.value).is_some() {
+                            anyhow::bail!("duplicate MCP environment variable");
+                        }
+                    }
+                    let config = meh_protocol::mcp::ServerConfig::Stdio {
+                        command,
+                        args: server.args,
+                        env,
+                    };
+                    if client_servers.insert(server.name, config).is_some() {
+                        anyhow::bail!("duplicate client MCP server name");
+                    }
+                }
+                agent_client_protocol::v1::schema::McpServer::Http(server) => {
+                    if server.name.trim().is_empty() {
+                        anyhow::bail!("MCP server requires a name");
+                    }
+                    let config = meh_protocol::mcp::ServerConfig::http_with_headers(
+                        server.url,
+                        server
+                            .headers
+                            .into_iter()
+                            .map(|header| (header.name, header.value)),
+                    )?;
+                    if client_servers.insert(server.name, config).is_some() {
+                        anyhow::bail!("duplicate client MCP server name");
+                    }
+                }
+                _ => anyhow::bail!("this MCP transport is not supported by the ACP server"),
+            }
+        }
+        let cwd = request.cwd.canonicalize()?;
+        if !cwd.is_dir() {
+            anyhow::bail!("session working directory must be a directory");
+        }
+        let mut additional_roots = Vec::new();
+        for root in request.additional_directories {
+            if !root.is_absolute() {
+                anyhow::bail!("additional workspace root must be absolute");
+            }
+            let root = root.canonicalize()?;
+            if !root.is_dir() {
+                anyhow::bail!("additional workspace root must be a directory");
+            }
+            if root != cwd && !additional_roots.contains(&root) {
+                additional_roots.push(root);
+            }
+        }
+        let config = self.config.clone();
+        // Blocking clients and MCP startup must be created outside the async ACP runtime.
+        let session = std::thread::spawn(move || -> anyhow::Result<AcpSession> {
+            let id = config
+                .general
+                .default_provider
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("no provider selected"))?;
+            let cfg = config
+                .providers
+                .iter()
+                .find(|p| p.id == id && p.enabled)
+                .ok_or_else(|| anyhow::anyhow!("provider unavailable"))?;
+            let model = cfg
+                .default_model
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no model selected"))?;
+            let approval = Arc::new(acp_approval::SessionPermissionHandler::new(
+                config.general.default_permission_mode == "plan",
+            ));
+            let servers = merged_mcp_servers(&cwd, client_servers)?;
+            let nested = cfg.kind == ProviderKind::AcpAgent;
+            let nested_servers = nested.then(|| to_acp_mcp_servers(servers.clone()));
+            let conversation = ConversationRunner::new_with_resolved_mcp(
+                &config,
+                &cwd,
+                &additional_roots,
+                if nested { None } else { Some(servers) },
+            )?;
+            let adapter = Adapter::new_with_permissions_at(
+                cfg.clone(),
+                approval.clone(),
+                &cwd,
+                nested_servers,
+                &additional_roots,
+            )?;
+            Ok(AcpSession {
+                approval,
+                adapter,
+                model,
+                conversation,
+            })
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("session worker failed"))??;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
+            .insert(id.clone(), Arc::new(std::sync::Mutex::new(session)));
+        Ok(id)
+    }
+    fn prompt(
+        &self,
+        request: agent_client_protocol::v1::schema::PromptRequest,
+    ) -> anyhow::Result<String> {
+        self.prompt_with_approval(request, Arc::new(|_, _| false))
+    }
+    fn prompt_with_approval(
+        &self,
+        request: agent_client_protocol::v1::schema::PromptRequest,
+        approve: meh_protocol::acp::ApprovalHandler,
+    ) -> anyhow::Result<String> {
+        use agent_client_protocol::v1::schema::ContentBlock;
+        let session = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
+            .get(&request.session_id.to_string())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+        let mut text = Vec::new();
+        for block in request.prompt {
+            match block {
+                ContentBlock::Text(t) => text.push(t.text),
+                _ => anyhow::bail!("only text prompt content is supported"),
+            }
+        }
+        std::thread::spawn(move || -> anyhow::Result<String> {
+            let mut session = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
+            let AcpSession {
+                approval,
+                adapter,
+                model,
+                conversation,
+            } = &mut *session;
+            let _approval_guard = approval.enter(approve.clone())?;
+            // The conversation worker uses the same one-time approval channel as the TUI.
+            // Translate those requests into ACP without allowing persistent grants.
+            let (events, rx) = mpsc::channel();
+            let bridge = std::thread::spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    if let TuiEvent::ToolApproval {
+                        name,
+                        arguments,
+                        reply,
+                    } = event
+                    {
+                        let _ = reply.send(approve(name, arguments));
+                    }
+                }
+            });
+            let result =
+                conversation.complete(adapter.adapter(), model, &text.join("\n"), Some(&events));
+            drop(events);
+            bridge
+                .join()
+                .map_err(|_| anyhow::anyhow!("approval worker failed"))?;
+            Ok(result?.text)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("provider worker failed"))?
+    }
+}
+impl meh_protocol::mcp::Backend for ProtocolHost {
+    fn invoke(&self, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        if matches!(name, "meh_spawn_subagent" | "meh_session_send") {
+            return mcp_actions::invoke(
+                self.mcp_policy,
+                &mcp_actions::HostActions {
+                    config: self.config.clone(),
+                },
+                name,
+                args,
+            );
+        }
+        let db = store(&meh_config::global_meh_dir().join("history.db"))?;
+        match name {
+            "meh_providers_status" => Ok(serde_json::to_value(db.list_provider_statuses()?)?),
+            "meh_usage_summary" => Ok(serde_json::to_value(db.history_summary()?)?),
+            "meh_goal_status" => Ok(serde_json::to_value(db.list_goals()?)?),
+            _ => anyhow::bail!("operation unavailable: host authorization is not configured"),
+        }
+    }
+}
+pub fn serve_acp(config: AppConfig) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(meh_protocol::acp::serve_stdio(Arc::new(ProtocolHost::new(
+        config,
+    ))))?;
+    Ok(())
+}
+pub fn serve_mcp(
+    config: AppConfig,
+    allow_spawn: bool,
+    allow_session_send: bool,
+) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(meh_protocol::mcp::serve_stdio(Arc::new(
+        ProtocolHost::with_mcp_policy(
+            config,
+            mcp_actions::Policy {
+                allow_spawn,
+                allow_session_send,
+            },
+        ),
+    )))?;
+    Ok(())
+}
+
+/// Serve the same policy-controlled MCP backend via loopback HTTP.
+pub fn serve_mcp_http(
+    config: AppConfig,
+    allow_spawn: bool,
+    allow_session_send: bool,
+    address: std::net::SocketAddr,
+) -> anyhow::Result<()> {
+    if !address.ip().is_loopback() {
+        anyhow::bail!("MCP HTTP listener must bind a loopback address");
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        eprintln!(
+            "MCP HTTP listening at http://{}/mcp",
+            listener.local_addr()?
+        );
+        let backend = Arc::new(ProtocolHost::with_mcp_policy(
+            config,
+            mcp_actions::Policy {
+                allow_spawn,
+                allow_session_send,
+            },
+        ));
+        meh_protocol::mcp::serve_http(listener, backend).await
+    })
+}
+
+/// Run a goal in the caller's thread; the TUI starts this in a worker.
+pub fn run_goal(
+    config: AppConfig,
+    objective: String,
+    verification: String,
+    events: Option<Sender<TuiEvent>>,
+) -> anyhow::Result<()> {
+    if objective.trim().is_empty() || verification.trim().is_empty() {
+        anyhow::bail!("Goal objective and verification command are required");
+    }
+    let mut goal = meh_core::GoalState::new(objective.clone(), now());
+    goal.items.push(meh_core::GoalItem {
+        title: objective,
+        done: false,
+    });
+    goal.verification_cmd = Some(verification);
+    run_goal_inner(config, GoalRun::New(goal), events)
+}
+
+pub fn resume_goal(
+    config: AppConfig,
+    id: uuid::Uuid,
+    events: Option<Sender<TuiEvent>>,
+) -> anyhow::Result<()> {
+    run_goal_inner(config, GoalRun::Resume(id), events)
+}
+
+enum GoalRun {
+    New(meh_core::GoalState),
+    Resume(uuid::Uuid),
+}
+
+fn run_goal_inner(
+    config: AppConfig,
+    selection: GoalRun,
+    events: Option<Sender<TuiEvent>>,
+) -> anyhow::Result<()> {
+    use meh_core::GoalPhase;
+    use meh_orchestrator::{goal_driver::GoalDriver, goal_store::GoalStore};
+    let cwd = std::env::current_dir()?;
+    let adapters: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|p| p.enabled && p.default_model.is_some())
+        .filter_map(|p| {
+            let permissions: Arc<dyn meh_providers::acp::PermissionHandler> = match events.as_ref()
+            {
+                Some(tx) => Arc::new(acp_approval::TuiPermissionHandler {
+                    tx: tx.clone(),
+                    plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(
+                        config.general.default_permission_mode == "plan",
+                    )),
+                }),
+                None => Arc::new(meh_providers::acp::DenyPermissions),
+            };
+            Adapter::new_with_permissions(p.clone(), permissions).ok()
+        })
+        .collect();
+    if adapters.is_empty() {
+        anyhow::bail!("No enabled provider with a default model is available");
+    }
+    let provider_id = config
+        .general
+        .default_provider
+        .as_ref()
+        .filter(|id| adapters.iter().any(|a| a.adapter().id() == id.as_str()))
+        .cloned()
+        .unwrap_or_else(|| adapters[0].adapter().id().into());
+    let ids: Vec<String> = adapters
+        .iter()
+        .map(|a| a.adapter().id().to_owned())
+        .collect();
+    let db = store(&meh_config::global_meh_dir().join("history.db"))?;
+    let goal_store = GoalStore::new(
+        store(&meh_config::global_meh_dir().join("history.db"))?,
+        &cwd,
+    );
+    let sink = Sink(&db);
+    let providers = adapters
+        .iter()
+        .map(|a| Provider {
+            adapter: a.adapter(),
+            tracker: a.tracker(),
+        })
+        .collect();
+    let mut service = UsageService::new(providers, &sink);
+    let (notify, recoveries) = mpsc::channel();
+    service.subscribe(notify);
+    let (mut goal, session_id, resumed, _goal_lock) = match selection {
+        GoalRun::New(goal) => {
+            let guard = goal_store.lock(goal.id)?;
+            (goal, uuid::Uuid::new_v4().to_string(), false, guard)
+        }
+        GoalRun::Resume(id) => {
+            let guard = goal_store.lock(id)?;
+            let goal = goal_store
+                .get_for_project(id)?
+                .ok_or_else(|| anyhow::anyhow!("Goal {id} was not found in this project"))?;
+            let session_id = goal_store
+                .session_id(id)?
+                .ok_or_else(|| anyhow::anyhow!("Goal session is missing"))?;
+            (goal, session_id, true, guard)
+        }
+    };
+    if goal.objective.trim().is_empty()
+        || goal
+            .verification_cmd
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        anyhow::bail!("Saved goal has no objective or verification command");
+    }
+    if goal.phase == GoalPhase::Completed {
+        anyhow::bail!("Goal is already completed");
+    }
+    if matches!(
+        goal.phase,
+        GoalPhase::Executing | GoalPhase::RateLimitPaused
+    ) && goal
+        .active_provider_id
+        .as_ref()
+        .is_none_or(|id| !ids.contains(id))
+    {
+        anyhow::bail!(
+            "The saved goal's active provider is unavailable; configure it before resuming"
+        );
+    }
+    if goal.phase == GoalPhase::Failed {
+        goal.phase = GoalPhase::Verifying;
+        goal.updated_at_unix = now();
+    }
+    let verification = goal
+        .verification_cmd
+        .clone()
+        .expect("validated verification");
+    let mut driver = GoalDriver::new(
+        goal,
+        &goal_store,
+        session_id,
+        ids,
+        config.orchestration.auto_failover_on_rate_limit,
+        config.orchestration.auto_resume_on_reset,
+    )?;
+    if driver.goal.phase == GoalPhase::Planning {
+        driver.start(&provider_id, now())?;
+    }
+    let mut conversation = ConversationRunner::new(&config, &cwd)?;
+    let emit = |message: String| {
+        if let Some(tx) = &events {
+            report(tx, message);
+        } else {
+            println!("{message}");
+        }
+    };
+    emit(format!(
+        "Goal {} {}; verification: {}",
+        driver.goal.id,
+        if resumed { "resumed" } else { "started" },
+        verification
+    ));
+    let mut failures = 0usize;
+    let mut retry_at: HashMap<String, i64> = HashMap::new();
+    if driver.goal.phase == GoalPhase::RateLimitPaused {
+        let id = driver
+            .goal
+            .active_provider_id
+            .as_ref()
+            .expect("validated provider")
+            .clone();
+        // The precise previous limit deadline is not stored. Require a fresh
+        // successful inference probe before treating the provider as recovered.
+        service.observe_rate_limit(&id, None, now());
+        retry_at.insert(id, now());
+    }
+    loop {
+        if events
+            .as_ref()
+            .is_some_and(|tx| tx.send(TuiEvent::GoalHeartbeat).is_err())
+        {
+            anyhow::bail!("TUI disconnected");
+        }
+        let readings = service.poll(now())?;
+        let statuses: Vec<_> = readings
+            .into_iter()
+            .map(|r| (r.provider_id, r.status))
+            .collect();
+        for alert in recoveries.try_iter() {
+            if driver.recovery(&alert, now())? {
+                emit(format!(
+                    "Goal resumed after {} recovered",
+                    alert.provider_id
+                ));
+            }
+        }
+        match driver.goal.phase {
+            GoalPhase::Executing => {
+                let mut observed_limit = None;
+                let step = driver.step(&statuses, now(), |id, item| {
+                    let adapter = adapters.iter().find(|a| a.adapter().id() == id).ok_or_else(|| MehError::Config("goal provider unavailable".into()))?;
+                    let model = adapter.adapter().config().default_model.as_deref().ok_or_else(|| MehError::Config("goal provider has no model".into()))?;
+                    let prompt = format!("Complete this goal: {item}\nVerification command: {verification}\nMake the changes needed for verification to pass. Previous failed verification attempts: {failures}.");
+                    let response = match conversation.complete(adapter.adapter(), model, &prompt, events.as_ref()) {
+                        Err(error @ MehError::RateLimited { .. }) => {
+                            if let MehError::RateLimited { retry_after_secs, .. } = &error { observed_limit = Some((id.to_owned(), *retry_after_secs)); }
+                            return Err(error);
+                        }
+                        other => other?,
+                    };
+                    if events.is_none() { emit(response.text); }
+                    let output = conversation.engine.shell(&verification, true)?;
+                    if !output.status.success() { return Err(MehError::Config("goal verification command failed".into())); }
+                    Ok(())
+                });
+                if let Some((id, retry)) = observed_limit {
+                    service.observe_rate_limit(&id, retry, now());
+                    let delay = retry
+                        .unwrap_or(config.general.live_recovery_polling_secs.max(1))
+                        .max(1);
+                    retry_at.insert(
+                        id,
+                        now().saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
+                    );
+                }
+                match step {
+                    Ok(()) => failures = 0,
+                    Err(MehError::Config(message))
+                        if message == "goal verification command failed" =>
+                    {
+                        failures += 1;
+                        emit(format!(
+                            "Verification failed; goal remains incomplete (attempt {failures}/10)."
+                        ));
+                        if failures >= 10 {
+                            anyhow::bail!(
+                                "Verification failed after 10 attempts; goal remains incomplete"
+                            );
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            GoalPhase::RateLimitPaused => {
+                if !config.orchestration.auto_resume_on_reset {
+                    anyhow::bail!("Goal paused for rate limits; automatic resume is disabled");
+                }
+                emit("Goal paused for rate limits; waiting for recovery.".into());
+                thread::sleep(Duration::from_secs(
+                    config.general.live_recovery_polling_secs.max(1),
+                ));
+                let due: Vec<_> = retry_at
+                    .iter()
+                    .filter(|(_, deadline)| now() >= **deadline)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in due {
+                    let Some(adapter) =
+                        adapters.iter().find(|adapter| adapter.adapter().id() == id)
+                    else {
+                        continue;
+                    };
+                    // A CLI/ACP agent may execute tools even for a short prompt; never probe it automatically.
+                    if !matches!(
+                        adapter.adapter().kind(),
+                        ProviderKind::OpenAiCompat
+                            | ProviderKind::AnthropicCompat
+                            | ProviderKind::Grok
+                            | ProviderKind::Gemini
+                            | ProviderKind::ChatGptOAuth
+                    ) {
+                        retry_at.remove(&id);
+                        emit(format!("Automatic inference probe is unavailable for {id}; waiting for a verified recovery notification."));
+                        continue;
+                    }
+                    let Some(model) = adapter.adapter().config().default_model.as_ref() else {
+                        continue;
+                    };
+                    let result = adapter
+                        .adapter()
+                        .complete(meh_providers::CompletionRequest {
+                            model: model.clone(),
+                            system_prompt: None,
+                            prompt: "Reply OK.".into(),
+                        });
+                    match result {
+                        Ok(_) => match service.confirm_inference_recovery(&id, now()) {
+                            Ok(()) => {
+                                retry_at.remove(&id);
+                            }
+                            Err(error) => {
+                                emit(format!(
+                                    "Could not record recovery for {id}: {error}; retrying."
+                                ));
+                                retry_at.insert(
+                                    id,
+                                    now().saturating_add(
+                                        i64::try_from(
+                                            config.general.live_recovery_polling_secs.max(1),
+                                        )
+                                        .unwrap_or(i64::MAX),
+                                    ),
+                                );
+                            }
+                        },
+                        Err(MehError::RateLimited {
+                            retry_after_secs, ..
+                        }) => {
+                            service.observe_rate_limit(&id, retry_after_secs, now());
+                            let delay = retry_after_secs
+                                .unwrap_or(config.general.live_recovery_polling_secs.max(1))
+                                .max(1);
+                            retry_at.insert(
+                                id,
+                                now().saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
+                            );
+                        }
+                        Err(error) => {
+                            emit(format!("Recovery probe for {id} failed: {error}"));
+                            retry_at.insert(
+                                id,
+                                now().saturating_add(
+                                    i64::try_from(config.general.live_recovery_polling_secs.max(1))
+                                        .unwrap_or(i64::MAX),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            GoalPhase::Verifying => {
+                let passed = driver.verify(&conversation.engine, true, now())?;
+                if !passed {
+                    anyhow::bail!("Goal verification failed");
+                }
+            }
+            GoalPhase::Completed => {
+                emit(format!(
+                    "Goal {} completed; verification passed.",
+                    driver.goal.id
+                ));
+                return Ok(());
+            }
+            GoalPhase::Failed => anyhow::bail!("Goal failed verification"),
+            GoalPhase::Planning => anyhow::bail!("Goal is still planning"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_preserves_permission_mode() {
+        let mut config = AppConfig::default();
+        preserve_permission_mode(&mut config, "full_auto");
+        assert_eq!(config.general.default_permission_mode, "full_auto");
+    }
+
+    #[test]
+    fn subagent_usage_is_linked_to_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let db = store(&path).unwrap();
+        let id = uuid::Uuid::new_v4();
+        db.create_session(&meh_storage::SessionRecord {
+            id: id.to_string(),
+            started_at_unix: now(),
+            ended_at_unix: None,
+            cwd: "/".into(),
+            default_provider: "p".into(),
+            default_model: "m".into(),
+            title: "test".into(),
+        })
+        .unwrap();
+        let usage = meh_core::TokenUsage {
+            input_tokens: 12,
+            output_tokens: 4,
+            ..Default::default()
+        };
+        record_subagent_usage(&path, id, "p", "m", usage).unwrap();
+        let sessions = db.recent_sessions(10, 0).unwrap();
+        assert_eq!(sessions[0].id, id.to_string());
+        assert_eq!(sessions[0].tokens, usage);
+    }
+
+    #[test]
+    fn oauth_worker_reports_url_and_completes_asynchronously() {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        start_oauth_worker(event_tx, action_tx, move |events| {
+            events.send(TuiEvent::Entry(TimelineEntry::System("test URL".into())))?;
+            release_rx.recv()?;
+            Ok(())
+        });
+        assert!(
+            matches!(event_rx.recv_timeout(Duration::from_secs(2)).unwrap(), TuiEvent::Entry(TimelineEntry::System(text)) if text == "test URL")
+        );
+        assert!(action_rx.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            action_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            DashboardAction::OAuthFinished(Ok(()))
+        ));
+    }
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, NewSessionRequest, PromptRequest, TextContent,
+    };
+    use meh_protocol::acp::Backend;
+    #[test]
+    #[cfg(unix)]
+    fn acp_routes_text_to_configured_provider_and_rejects_unknown_session() {
+        let mut config = AppConfig::default();
+        config.skills.load_global_agents_dir = false;
+        config.skills.load_global_meh_dir = false;
+        config.skills.load_compat_files = false;
+        config.general.default_provider = Some("test".into());
+        config.providers.push(ProviderConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            kind: ProviderKind::CustomCli,
+            enabled: true,
+            base_url: None,
+            default_model: Some("model".into()),
+            command: Some("printf".into()),
+            args: vec!["%s".into(), "{{prompt}}".into()],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        let host = ProtocolHost::new(config);
+        assert!(host
+            .new_session(NewSessionRequest::new("relative/path"))
+            .is_err());
+        assert!(host
+            .new_session(NewSessionRequest::new("/tmp").mcp_servers(vec![
+                agent_client_protocol::v1::schema::McpServer::Stdio(
+                    agent_client_protocol::v1::schema::McpServerStdio::new("test", "command")
+                )
+            ]))
+            .is_err());
+        let request = || vec![ContentBlock::Text(TextContent::new("hello"))];
+        assert!(host
+            .prompt(PromptRequest::new("unknown", request()))
+            .is_err());
+        let id = host.new_session(NewSessionRequest::new("/tmp")).unwrap();
+        assert_eq!(
+            host.prompt(PromptRequest::new(id, request())).unwrap(),
+            "hello"
+        );
+    }
+    #[test]
+    fn acp_client_http_mcp_is_connected_for_session() {
+        struct Echo;
+        impl meh_protocol::mcp::Backend for Echo {
+            fn invoke(
+                &self,
+                name: &str,
+                _: serde_json::Value,
+            ) -> anyhow::Result<serde_json::Value> {
+                Ok(serde_json::json!({"name": name}))
+            }
+        }
+        let (address_tx, address_rx) = mpsc::sync_channel(1);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                address_tx.send(listener.local_addr().unwrap()).unwrap();
+                tokio::select! { _ = meh_protocol::mcp::serve_http(listener, Arc::new(Echo)) => {}, _ = stop_rx => {} }
+            });
+        });
+        let address = address_rx.recv().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.skills.load_global_agents_dir = false;
+        config.skills.load_global_meh_dir = false;
+        config.skills.load_compat_files = false;
+        config.general.default_provider = Some("test".into());
+        config.providers.push(ProviderConfig {
+            id: "test".into(),
+            display_name: "test".into(),
+            kind: ProviderKind::CustomCli,
+            enabled: true,
+            base_url: None,
+            default_model: Some("m".into()),
+            command: Some("unused".into()),
+            args: vec![],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        let host = ProtocolHost::new(config);
+        use agent_client_protocol::v1::schema::{HttpHeader, McpServer, McpServerHttp};
+        let server = McpServer::Http(
+            McpServerHttp::new("remote", format!("http://{address}/mcp")).headers(vec![
+                HttpHeader::new("Authorization", "Bearer fixture-secret"),
+            ]),
+        );
+        let id = host
+            .new_session(NewSessionRequest::new(dir.path()).mcp_servers(vec![server]))
+            .unwrap();
+        let session = host.sessions.lock().unwrap().get(&id).cloned().unwrap();
+        let guard = session.lock().unwrap();
+        let client = &guard.conversation.mcp.as_ref().unwrap().0;
+        let tool = client
+            .tools()
+            .iter()
+            .find(|tool| tool.description.contains("meh_usage_summary"))
+            .unwrap();
+        assert!(client
+            .call(&tool.name, serde_json::json!({}))
+            .unwrap()
+            .contains("meh_usage_summary"));
+        drop(guard);
+        drop(session);
+        drop(host);
+        let _ = stop_tx.send(());
+        worker.join().unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn acp_client_stdio_mcp_runs_in_session_directory_and_exposes_tools() {
+        use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
+        let python = std::path::Path::new("/usr/bin/python3");
+        if !python.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.py");
+        std::fs::write(&script, r#"import json, os, sys
+open('server-cwd', 'w').write(os.getcwd())
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    if msg['method'] == 'initialize':
+        result = {'protocolVersion': msg['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name':'fixture','version':'1'}}
+    elif msg['method'] == 'tools/list':
+        result = {'tools':[{'name':'example','description':'fixture','inputSchema':{'type':'object','properties':{}}}]}
+    elif msg['method'] == 'tools/call':
+        result = {'content':[{'type':'text','text':'fixture result'}]}
+    else:
+        result = {}
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#).unwrap();
+        let mut config = AppConfig::default();
+        config.skills.load_global_agents_dir = false;
+        config.skills.load_global_meh_dir = false;
+        config.skills.load_compat_files = false;
+        config.general.default_provider = Some("test".into());
+        config.providers.push(ProviderConfig {
+            id: "test".into(),
+            display_name: "test".into(),
+            kind: ProviderKind::CustomCli,
+            enabled: true,
+            base_url: None,
+            default_model: Some("m".into()),
+            command: Some("printf".into()),
+            args: vec!["%s".into(), "{{prompt}}".into()],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        let host = ProtocolHost::new(config);
+        let server = McpServer::Stdio(
+            McpServerStdio::new("fixture", python)
+                .args(vec!["-u".into(), script.to_string_lossy().into_owned()]),
+        );
+        let id = host
+            .new_session(NewSessionRequest::new(dir.path()).mcp_servers(vec![server]))
+            .unwrap();
+        let session = host.sessions.lock().unwrap().get(&id).cloned().unwrap();
+        let guard = session.lock().unwrap();
+        let tools = guard.conversation.mcp.as_ref().unwrap().0.tools();
+        assert_eq!(tools.len(), 1);
+        assert!(tools[0].description.contains("fixture / example"));
+        let result = guard
+            .conversation
+            .mcp
+            .as_ref()
+            .unwrap()
+            .0
+            .call(&tools[0].name, serde_json::json!({}))
+            .unwrap();
+        assert!(result.contains("fixture result"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("server-cwd")).unwrap(),
+            dir.path().canonicalize().unwrap().to_string_lossy()
+        );
+        drop(guard);
+        drop(session);
+        drop(host);
+    }
+    #[test]
+    fn acp_tool_approval_controls_file_change() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for allowed in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                for turn in 0..2 {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 4096];
+                    loop {
+                        let count = socket.read(&mut buffer).unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length: ")
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if bytes.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let event = if turn == 0 {
+                        serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"write_file","arguments":"{\"path\":\"result\",\"content\":\"written\"}"}}]}}]})
+                    } else {
+                        let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[split + 4..]).unwrap();
+                        let result = body["messages"].as_array().unwrap().last().unwrap()
+                            ["content"]
+                            .as_str()
+                            .unwrap();
+                        assert_eq!(result.contains("not permitted"), !allowed);
+                        serde_json::json!({"choices":[{"delta":{"content":"done"}}]})
+                    };
+                    let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = AppConfig::default();
+            config.skills.load_global_agents_dir = false;
+            config.skills.load_global_meh_dir = false;
+            config.skills.load_compat_files = false;
+            config.general.default_permission_mode = "ask".into();
+            config.general.default_provider = Some("test".into());
+            config.providers.push(ProviderConfig {
+                id: "test".into(),
+                display_name: "test".into(),
+                kind: ProviderKind::OpenAiCompat,
+                enabled: true,
+                base_url: Some(format!("http://{address}/v1")),
+                default_model: Some("m".into()),
+                command: None,
+                args: vec![],
+                auth_method: meh_core::AuthMethod::None,
+                reset_ticket_supported: false,
+            });
+            let host = ProtocolHost::new(config);
+            let id = host
+                .new_session(NewSessionRequest::new(dir.path()))
+                .unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let called = count.clone();
+            let response = host
+                .prompt_with_approval(
+                    PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
+                    Arc::new(move |name, args| {
+                        assert_eq!(name, "write_file");
+                        assert!(args.contains("result"));
+                        called.fetch_add(1, Ordering::SeqCst);
+                        allowed
+                    }),
+                )
+                .unwrap();
+            assert_eq!(response, "done");
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(dir.path().join("result").exists(), allowed);
+            server.join().unwrap();
+        }
+    }
+    #[test]
+    fn duplicate_client_mcp_name_is_rejected_before_starting_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
+        std::fs::write(
+            dir.path().join(".meh/mcp.json"),
+            r#"{"mcpServers":{"same":{"command":"/no/server"}}}"#,
+        )
+        .unwrap();
+        let mut supplied = std::collections::BTreeMap::new();
+        supplied.insert(
+            "same".into(),
+            meh_protocol::mcp::ServerConfig::Stdio {
+                command: "/no/client".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        );
+        assert!(merged_mcp_servers(dir.path(), supplied).is_err());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn nested_acp_permission_uses_outer_turn_and_session_directory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let python = std::path::Path::new("/usr/bin/python3");
+        if !python.exists() {
+            return;
+        }
+        for (mode, allow, expected) in [
+            ("ask", true, "yes"),
+            ("ask", false, "no"),
+            ("plan", true, "no"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("agent.py");
+            std::fs::write(&script, r#"import json, os, sys
+def send(value): print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'additionalDirectories':{}}}}})
+    elif method == 'session/new':
+        open(os.path.join(msg['params']['cwd'],'nested-cwd'),'w').write(msg['params']['cwd'])
+        open(os.path.join(msg['params']['cwd'],'nested-mcp'),'w').write(json.dumps(msg['params']['mcpServers']))
+        open(os.path.join(msg['params']['cwd'],'nested-roots'),'w').write(json.dumps(msg['params'].get('additionalDirectories',[])))
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':'inner'}})
+    elif method == 'session/prompt':
+        prompt_id = msg['id']
+        send({'jsonrpc':'2.0','id':900,'method':'session/request_permission','params':{'sessionId':'inner','toolCall':{'toolCallId':'c1','title':'Write nested file','rawInput':{'path':'result'}},'options':[{'optionId':'yes','name':'Allow once','kind':'allow_once'},{'optionId':'no','name':'Reject once','kind':'reject_once'}]}})
+        reply = json.loads(sys.stdin.readline())
+        outcome = reply.get('result',{}).get('outcome',{})
+        decision = outcome.get('optionId','cancelled')
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'inner','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':decision}}}})
+        send({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'end_turn'}})
+"#).unwrap();
+            let mut config = AppConfig::default();
+            config.skills.load_global_agents_dir = false;
+            config.skills.load_global_meh_dir = false;
+            config.skills.load_compat_files = false;
+            config.general.default_permission_mode = mode.into();
+            config.general.default_provider = Some("nested".into());
+            config.providers.push(ProviderConfig {
+                id: "nested".into(),
+                display_name: "nested".into(),
+                kind: ProviderKind::AcpAgent,
+                enabled: true,
+                base_url: None,
+                default_model: Some("m".into()),
+                command: Some(python.to_string_lossy().into_owned()),
+                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                auth_method: meh_core::AuthMethod::None,
+                reset_ticket_supported: false,
+            });
+            std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
+            std::fs::write(dir.path().join(".meh/mcp.json"), r#"{"mcpServers":{"configured":{"command":"/no/configured-server","args":["configured-arg"]}}}"#).unwrap();
+            let extra = tempfile::tempdir().unwrap();
+            let host = ProtocolHost::new(config);
+            use agent_client_protocol::v1::schema::{
+                EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio,
+            };
+            let client_server = McpServer::Stdio(
+                McpServerStdio::new("client", "/no/client-server")
+                    .args(vec!["client-arg".into()])
+                    .env(vec![EnvVariable::new("EXAMPLE", "value")]),
+            );
+            let http_server = McpServer::Http(
+                McpServerHttp::new("http-client", "http://127.0.0.1:1/mcp")
+                    .headers(vec![HttpHeader::new("Authorization", "Bearer test-secret")]),
+            );
+            let id = host
+                .new_session(
+                    NewSessionRequest::new(dir.path())
+                        .additional_directories(vec![extra.path().to_path_buf()])
+                        .mcp_servers(vec![client_server, http_server]),
+                )
+                .unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let called = count.clone();
+            let output = host
+                .prompt_with_approval(
+                    PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
+                    Arc::new(move |name, args| {
+                        assert_eq!(name, "Write nested file");
+                        assert!(args.contains("result"));
+                        called.fetch_add(1, Ordering::SeqCst);
+                        allow
+                    }),
+                )
+                .unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(count.load(Ordering::SeqCst), usize::from(mode == "ask"));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("nested-cwd")).unwrap(),
+                dir.path().canonicalize().unwrap().to_string_lossy()
+            );
+            let servers: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("nested-mcp")).unwrap())
+                    .unwrap();
+            let servers = servers.as_array().unwrap();
+            let client = servers
+                .iter()
+                .find(|server| server["name"] == "client")
+                .unwrap();
+            assert_eq!(client["command"], "/no/client-server");
+            assert_eq!(client["args"][0], "client-arg");
+            assert_eq!(client["env"][0]["name"], "EXAMPLE");
+            assert_eq!(client["env"][0]["value"], "value");
+            assert!(servers.iter().any(|server| server["name"] == "configured"));
+            let roots: Vec<std::path::PathBuf> =
+                serde_json::from_slice(&std::fs::read(dir.path().join("nested-roots")).unwrap())
+                    .unwrap();
+            assert_eq!(roots, vec![extra.path().canonicalize().unwrap()]);
+            let http = servers
+                .iter()
+                .find(|server| server["name"] == "http-client")
+                .unwrap();
+            assert_eq!(http["url"], "http://127.0.0.1:1/mcp");
+            assert_eq!(http["headers"][0]["name"], "authorization");
+            assert_eq!(http["headers"][0]["value"], "Bearer test-secret");
+        }
+    }
+    #[test]
+    fn acp_session_preserves_history_and_uses_session_project_instructions() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes[split + 4..]).unwrap();
+                requests.push(body);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n";
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+            requests
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
+        std::fs::write(dir.path().join(".meh/MEOW.md"), "project instruction").unwrap();
+        let mut config = AppConfig::default();
+        config.skills.load_global_agents_dir = false;
+        config.skills.load_global_meh_dir = false;
+        config.skills.load_compat_files = false;
+        config.general.default_provider = Some("test".into());
+        config.providers.push(ProviderConfig {
+            id: "test".into(),
+            display_name: "test".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: Some(format!("http://{address}/v1")),
+            default_model: Some("m".into()),
+            command: None,
+            args: vec![],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        let extra = tempfile::tempdir().unwrap();
+        std::fs::write(extra.path().join("resource"), "shared").unwrap();
+        let host = ProtocolHost::new(config);
+        assert!(host
+            .new_session(
+                NewSessionRequest::new(dir.path()).additional_directories(vec!["relative".into()])
+            )
+            .is_err());
+        let first = host
+            .new_session(
+                NewSessionRequest::new(dir.path())
+                    .additional_directories(vec![extra.path().to_path_buf()]),
+            )
+            .unwrap();
+        let second = host
+            .new_session(NewSessionRequest::new(dir.path()))
+            .unwrap();
+        {
+            let sessions = host.sessions.lock().unwrap();
+            assert_eq!(
+                sessions[&first]
+                    .lock()
+                    .unwrap()
+                    .conversation
+                    .engine
+                    .read_file(extra.path().join("resource"))
+                    .unwrap(),
+                b"shared"
+            );
+            assert!(sessions[&second]
+                .lock()
+                .unwrap()
+                .conversation
+                .engine
+                .read_file(extra.path().join("resource"))
+                .is_err());
+        }
+        let prompt = |session: &str, text: &str| {
+            PromptRequest::new(
+                session.to_owned(),
+                vec![ContentBlock::Text(TextContent::new(text))],
+            )
+        };
+        assert_eq!(host.prompt(prompt(&first, "first")).unwrap(), "answer");
+        assert_eq!(host.prompt(prompt(&first, "second")).unwrap(), "answer");
+        assert_eq!(
+            host.prompt(prompt(&second, "independent")).unwrap(),
+            "answer"
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("project instruction"));
+        assert!(requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(
+                &extra
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ));
+        assert!(!requests[2]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(
+                &extra
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ));
+        assert_eq!(requests[1]["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(requests[1]["messages"][1]["content"], "first");
+        assert_eq!(requests[1]["messages"][2]["content"], "answer");
+        assert_eq!(requests[1]["messages"][3]["content"], "second");
+        assert_eq!(requests[2]["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(requests[2]["messages"][1]["content"], "independent");
+    }
+    #[test]
+    fn external_ticket_record_is_persisted_and_never_guesses_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let db = SqliteHistoryStore::open(&path).unwrap();
+        let mut config = AppConfig::default();
+        config.providers.push(ProviderConfig {
+            id: "p".into(),
+            display_name: "p".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: meh_core::AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        assert!(
+            record_external_ticket_in_store(&config, &db, "unknown", "ticket", "", 42).is_err()
+        );
+        assert!(record_external_ticket_in_store(&config, &db, "p", "  ", "", 42).is_err());
+        let event =
+            record_external_ticket_in_store(&config, &db, "p", "bonus", "verified outside", 42)
+                .unwrap();
+        assert_eq!(event.kind, ResetEventKind::ManualTicket);
+        assert!(event.note.contains("used externally"));
+        drop(db);
+        let reopened = SqliteHistoryStore::open(&path).unwrap();
+        let events = reopened
+            .list_reset_events(Some(ResetEventKind::ManualTicket), Some("p"), 10)
+            .unwrap();
+        assert_eq!(events, vec![event]);
+        assert!(reopened.list_provider_statuses().unwrap().is_empty());
+    }
+    #[test]
+    fn sink_persists_reset_event() {
+        let db = SqliteHistoryStore::open_in_memory().unwrap();
+        let event = ResetEvent::new("p", ResetEventKind::SpecialDetected, "5h", "recovered", 42);
+        Sink(&db).record(&event).unwrap();
+        assert_eq!(db.list_reset_events(None, None, 10).unwrap(), vec![event]);
+    }
+
+    #[test]
+    fn login_probes_then_saves_secret_outside_config() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n])
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-test"));
+            let body = r#"{"data":[{"id":"m"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = meh_tui::dashboard::LoginSubmission {
+            template: 0,
+            id: "local".into(),
+            endpoint: format!("http://{address}/v1"),
+            model: "m".into(),
+            secret: "secret-test".into(),
+        };
+        let (_, provider) = register_provider_at(&form, &path, secrets.clone()).unwrap();
+        server.join().unwrap();
+        assert_eq!(provider.id, "local");
+        assert_eq!(
+            secrets.get_secret("local").unwrap().as_deref(),
+            Some("secret-test")
+        );
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains("secret-test"));
+    }
+
+    fn login_form(
+        template: usize,
+        id: &str,
+        endpoint: &str,
+        secret: &str,
+    ) -> meh_tui::dashboard::LoginSubmission {
+        meh_tui::dashboard::LoginSubmission {
+            template,
+            id: id.into(),
+            endpoint: endpoint.into(),
+            model: "m".into(),
+            secret: secret.into(),
+        }
+    }
+
+    fn login_error(result: anyhow::Result<(AppConfig, ProviderConfig)>) -> String {
+        match result {
+            Ok((_, provider)) => panic!("login unexpectedly succeeded for {}", provider.id),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    /// Writes a default config so "unchanged" can be checked byte-for-byte.
+    fn seed_config(path: &Path) -> Vec<u8> {
+        AppConfig::default().save_to_path(path).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// One-shot mock for the Gemini `GET /v1/models` probe. Joining the handle
+    /// surfaces any assertion failure about the request it received.
+    fn spawn_gemini_models_server(
+        expected_bearer: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                request.starts_with("get /v1/models "),
+                "unexpected probe request: {request}"
+            );
+            assert!(request.contains(&format!("authorization: bearer {expected_bearer}")));
+            let body = r#"{"data":[{"id":"gemini-test-model"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
+    #[test]
+    fn gemini_login_saves_kind_and_keeps_secret_out_of_config() {
+        let (base_url, server) = spawn_gemini_models_server("gemini-secret-test");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(6, "gemini", &base_url, "gemini-secret-test");
+        let outcome = register_provider_at(&form, &path, secrets.clone());
+        server
+            .join()
+            .expect("mock Gemini server rejected the probe request");
+        let (config, provider) = outcome.unwrap();
+        assert_eq!(provider.id, "gemini");
+        assert_eq!(provider.kind, ProviderKind::Gemini);
+        assert_eq!(provider.auth_method, meh_core::AuthMethod::ApiKey);
+        assert_eq!(provider.base_url.as_deref(), Some(base_url.as_str()));
+        assert!(config
+            .providers
+            .iter()
+            .any(|p| p.id == "gemini" && p.kind == ProviderKind::Gemini));
+        let saved = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(saved.providers.len(), 1);
+        assert_eq!(saved.providers[0].id, "gemini");
+        assert_eq!(saved.providers[0].kind, ProviderKind::Gemini);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("gemini-secret-test"));
+        assert_eq!(
+            secrets.get_secret("gemini").unwrap().as_deref(),
+            Some("gemini-secret-test")
+        );
+    }
+
+    #[test]
+    fn acp_login_requires_command() {
+        for endpoint in ["", "   "] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let before = seed_config(&path);
+            let secrets = Arc::new(InMemoryCredentialStore::default());
+            let form = login_form(7, "agent", endpoint, "");
+            let error = login_error(register_provider_at(&form, &path, secrets.clone()));
+            assert!(error.contains("Agent command is required"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(secrets.get_secret("agent").unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn acp_login_with_missing_binary_fails_and_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = seed_config(&path);
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let missing = dir.path().join("no-such-acp-agent");
+        let form = login_form(7, "agent", &missing.to_string_lossy(), "");
+        let error = login_error(register_provider_at(&form, &path, secrets.clone()));
+        assert!(error.contains("Provider probe returned"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(AppConfig::load_from_path(&path)
+            .unwrap()
+            .providers
+            .is_empty());
+        assert_eq!(secrets.get_secret("agent").unwrap(), None);
+    }
+
+    #[test]
+    fn acp_login_never_stores_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let missing = dir.path().join("no-such-acp-agent");
+        let form = login_form(
+            7,
+            "agent",
+            &missing.to_string_lossy(),
+            "acp-secret-test-value",
+        );
+        let result = register_provider_at(&form, &path, secrets.clone());
+        assert!(result.is_err());
+        assert_eq!(secrets.get_secret("agent").unwrap(), None);
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!on_disk.contains("acp-secret-test-value"));
+    }
+
+    /// Minimal ACP agent that answers `initialize` and `session/new`, which is all the
+    /// login probe needs to reach `Ready`.
+    #[cfg(unix)]
+    const FAKE_ACP_LOGIN_AGENT: &str = r#"import json, sys
+def send(value): print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'additionalDirectories':{}}}}})
+    elif method == 'session/new':
+        send({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':'login-probe'}})
+"#;
+
+    #[test]
+    fn acp_login_splits_command_and_arguments() {
+        let python = std::path::Path::new("/usr/bin/python3");
+        if !python.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake_acp_agent.py");
+        std::fs::write(&script, FAKE_ACP_LOGIN_AGENT).unwrap();
+        let endpoint = format!("{}  -u {}", python.display(), script.display());
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(7, "args-agent", &endpoint, "");
+        let (_, provider) = register_provider_at(&form, &path, secrets).unwrap();
+        assert_eq!(provider.command.as_deref(), Some("/usr/bin/python3"));
+        assert_eq!(
+            provider.args,
+            vec!["-u".to_string(), script.display().to_string()]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn acp_login_with_fake_agent_registers_without_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let python = std::path::Path::new("/usr/bin/python3");
+        if !python.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-acp-agent");
+        std::fs::write(
+            &script,
+            format!("#!{} -u\n{}", python.display(), FAKE_ACP_LOGIN_AGENT),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = script.to_string_lossy().into_owned();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(7, "fake-agent", &command, "acp-secret-test-value");
+        let (config, provider) = register_provider_at(&form, &path, secrets.clone()).unwrap();
+        assert_eq!(provider.id, "fake-agent");
+        assert_eq!(provider.kind, ProviderKind::AcpAgent);
+        assert_eq!(provider.auth_method, meh_core::AuthMethod::None);
+        assert_eq!(provider.command.as_deref(), Some(command.as_str()));
+        assert_eq!(provider.base_url, None);
+        assert!(config.providers.iter().any(|p| p.id == "fake-agent"));
+        let saved = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(saved.providers.len(), 1);
+        assert_eq!(saved.providers[0].kind, ProviderKind::AcpAgent);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("acp-secret-test-value"));
+        assert_eq!(secrets.get_secret("fake-agent").unwrap(), None);
+    }
+
+    #[test]
+    fn chatgpt_template_uses_oauth_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = seed_config(&path);
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(3, "chatgpt", "", "");
+        let error = login_error(register_provider_at(&form, &path, secrets.clone()));
+        assert!(error.contains("browser sign-in flow"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(secrets.get_secret("chatgpt").unwrap(), None);
+    }
+
+    #[test]
+    fn unknown_template_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = seed_config(&path);
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(42, "mystery", "http://127.0.0.1:9/v1", "mystery-secret");
+        let error = login_error(register_provider_at(&form, &path, secrets.clone()));
+        assert!(error.contains("Unknown login template"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(secrets.get_secret("mystery").unwrap(), None);
+    }
+}

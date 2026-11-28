@@ -1,0 +1,20 @@
+[package]
+name = "meh-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+meh-config.workspace = true
+meh-core.workspace = true
+meh-providers.workspace = true
+meh-storage.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
+unicode-segmentation = "1"
+time = "0.3"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"

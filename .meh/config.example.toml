@@ -1,0 +1,68 @@
+# Meow Harness Example Configuration (~/.meh/config.toml or .meh/config.toml)
+
+[general]
+default_provider = "claude-cli"
+default_permission_mode = "ask" # ask | auto_edit | plan | full_auto
+language = "auto"               # auto | ja | en
+startup_usage_check = true
+live_recovery_polling_secs = 30
+
+[theme]
+preset = "sakura_blush"         # sakura_blush (default) | rose_quartz | peach_milk | midnight_sakura | custom
+# HSL adjustments controlled by `/theme` slider bars:
+hue = 342                       # 0..=360 (342 = soft sakura pink)
+saturation = 68                 # 0..=100
+lightness = 78                  # 0..=100
+contrast_boost = 10             # 0..=50
+bg_mode = "auto"                # auto | dark | light
+
+[skills]
+load_global_agents_dir = true   # ~/.agents/skills/ & ~/.agents/
+load_global_meh_dir = true      # ~/.meh/skills/ & ~/.meh/MEOW.md
+load_project_meh_dir = true     # <repo>/.meh/
+load_claude_compat = true       # CLAUDE.md, .claude/skills/
+load_agents_md = true           # AGENTS.md
+
+[sessions]
+enable_cross_session_ipc = true
+socket_dir = "~/.meh/sessions"
+heartbeat_interval_secs = 5
+
+[orchestration]
+max_parallel_subagents = 4
+auto_failover_on_rate_limit = true
+auto_resume_on_reset = true
+
+# Example registered providers (credentials stored securely via CredentialStore, NOT here)
+[[providers]]
+id = "claude-cli"
+display_name = "Claude (CLI -p / SDK)"
+kind = "claude_cli"
+enabled = true
+default_model = "claude-sonnet-4-5"
+reset_ticket_supported = true
+
+[[providers]]
+id = "chatgpt-oauth"
+display_name = "ChatGPT (Sign in with ChatGPT)"
+kind = "chatgpt_oauth"
+enabled = true
+default_model = "gpt-5.4"
+reset_ticket_supported = true
+
+[[providers]]
+id = "local-vllm"
+display_name = "Local OpenAI-Compat"
+kind = "openai_compat"
+base_url = "http://127.0.0.1:8000/v1"
+enabled = true
+default_model = "qwen3-coder-32b"
+reset_ticket_supported = false
+
+[[providers]]
+id = "custom-anthropic"
+display_name = "Anthropic-Compat Gateway"
+kind = "anthropic_compat"
+base_url = "https://api.example.com/anthropic"
+enabled = false
+default_model = "claude-sonnet-4-5"

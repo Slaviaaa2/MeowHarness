@@ -1,0 +1,959 @@
+//! Sakura Blush TUI shell and interactive modals for Meow Harness (`meh`).
+
+pub mod commands;
+mod completion;
+pub mod dashboard;
+pub mod theme;
+mod timeline;
+mod view;
+
+pub use timeline::TimelineEntry;
+pub use view::draw_ui;
+
+use completion::{CompletionKind, CompletionState};
+use crossterm::{
+    cursor::Show,
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use dashboard::DashboardAction;
+use meh_config::{global_meh_dir, AppConfig};
+use meh_core::ResetEvent;
+use meh_providers::RecoveryAlert;
+use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
+use std::{
+    collections::VecDeque,
+    io,
+    path::PathBuf,
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
+use theme::{ThemeSliderState, UiPalette, PRESETS};
+use timeline::TimelineView;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Active overlay modal in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    None,
+    Providers,
+    Login,
+    Sessions,
+    Usage,
+    History,
+    ThemeSlider,
+    Help,
+}
+
+enum CommandAction {
+    Open(ActiveModal),
+    Quit,
+}
+
+impl CommandAction {
+    fn dispatch(command: &commands::SlashCommandDef) -> Self {
+        let modal = match command.name {
+            "/providers" => ActiveModal::Providers,
+            "/login" => ActiveModal::Login,
+            "/sessions" => ActiveModal::Sessions,
+            "/usage" => ActiveModal::Usage,
+            "/history" => ActiveModal::History,
+            "/theme" => ActiveModal::ThemeSlider,
+            "/help" => ActiveModal::Help,
+            "/quit" => return Self::Quit,
+            _ => return Self::Open(ActiveModal::None),
+        };
+        Self::Open(modal)
+    }
+}
+
+/// A banner shown temporarily above the timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastNotification {
+    pub title: String,
+    pub body: String,
+}
+
+impl From<ResetEvent> for ToastNotification {
+    fn from(event: ResetEvent) -> Self {
+        Self {
+            title: "Reset Occurred!".into(),
+            body: format!(
+                "{} · {} — {}",
+                event.provider_id,
+                event.kind.label(),
+                event.note
+            ),
+        }
+    }
+}
+
+const TOAST_DURATION: Duration = Duration::from_secs(6);
+
+/// Updates the terminal shell can receive from a running session.
+#[derive(Debug, Clone)]
+pub enum TuiEvent {
+    GoalHeartbeat,
+    Entry(TimelineEntry),
+    /// Extends the trailing assistant entry, or starts one after another entry type.
+    AssistantDelta(String),
+    Recovery(RecoveryAlert),
+    Reset(ResetEvent),
+    Dashboard(dashboard::DashboardData),
+    ProviderConfigured(meh_core::ProviderConfig),
+    /// A background OAuth registration completed without changing the active modal.
+    OAuthProviderConfigured(meh_core::ProviderConfig),
+    LoginError(String),
+    Sessions(Vec<dashboard::SessionInfo>),
+    SessionMessage {
+        from: String,
+        body: String,
+    },
+    SessionHandoff {
+        from: String,
+        summary: String,
+        files: Vec<std::path::PathBuf>,
+    },
+    ToolApproval {
+        name: String,
+        arguments: String,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
+}
+
+/// Interactive TUI application state.
+pub struct AppState {
+    pub config: AppConfig,
+    pub config_path: PathBuf,
+    pub working_directory: PathBuf,
+    pub input: String,
+    pub timeline: Vec<TimelineEntry>,
+    /// Rendered rows above the newest page. Zero follows the bottom of the timeline.
+    pub scroll_offset: usize,
+    pub modal: ActiveModal,
+    pub theme_slider: ThemeSliderState,
+    pub should_quit: bool,
+    /// Data supplied by the application after probing providers and storage.
+    pub dashboard: dashboard::DashboardState,
+    pending_approval: Option<ToolApproval>,
+    input_cursor: usize,
+    completion: CompletionState,
+    theme_error: Option<String>,
+    light_terminal: bool,
+    toast_queue: VecDeque<ToastNotification>,
+    active_toast: Option<(ToastNotification, Instant)>,
+}
+
+struct ToolApproval {
+    name: String,
+    arguments: String,
+    reply: std::sync::mpsc::Sender<bool>,
+    scroll: u16,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig) -> Self {
+        let theme_slider = ThemeSliderState::new(config.theme.clone());
+        Self {
+            config,
+            config_path: global_meh_dir().join("config.toml"),
+            working_directory: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            input: String::new(),
+            timeline: Vec::new(),
+            scroll_offset: 0,
+            modal: ActiveModal::None,
+            theme_slider,
+            should_quit: false,
+            dashboard: dashboard::DashboardState::default(),
+            pending_approval: None,
+            input_cursor: 0,
+            completion: CompletionState::default(),
+            theme_error: None,
+            light_terminal: theme::light_background(
+                &std::env::var("COLORFGBG").unwrap_or_default(),
+            ),
+            toast_queue: VecDeque::new(),
+            active_toast: None,
+        }
+    }
+
+    pub fn submit_input(&mut self) {
+        let raw = std::mem::take(&mut self.input);
+        let raw = raw.trim();
+        self.input_cursor = 0;
+        self.completion.close();
+        if raw.is_empty() {
+            return;
+        }
+
+        if let Some(parsed) = commands::parse(raw) {
+            self.run_builtin(raw, &parsed);
+            self.scroll_offset = 0;
+            return;
+        }
+
+        self.timeline.push(TimelineEntry::User(raw.to_string()));
+        match self
+            .selected_provider_index()
+            .map(|index| &self.config.providers[index])
+        {
+            Some(provider) => match &provider.default_model {
+                Some(model) => {
+                    self.dashboard
+                        .actions
+                        .push_back(dashboard::DashboardAction::Complete {
+                            provider_id: provider.id.clone(),
+                            model_id: model.clone(),
+                            prompt: raw.to_string(),
+                        })
+                }
+                None => self.timeline.push(TimelineEntry::System(
+                    "Select a model using /providers before sending a message.".into(),
+                )),
+            },
+            None => self.timeline.push(TimelineEntry::System(
+                "Configure a provider before sending a message.".into(),
+            )),
+        }
+        self.scroll_offset = 0;
+    }
+
+    /// Runs a resolved built-in command. Every arm returns without queuing a prompt, so a
+    /// built-in name is never sent to the provider, even when its arguments are invalid.
+    fn run_builtin(&mut self, raw: &str, parsed: &commands::ParsedCommand) {
+        let command = parsed.definition;
+        let args = parsed.args.as_str();
+        match command.name {
+            "/goal" => self.run_goal(raw, args),
+            "/usage" if args.is_empty() => self.open_command(command),
+            "/usage" => self.run_record_ticket(raw, args),
+            "/agents" => self.run_agents(raw, args),
+            "/model" => self.run_model(raw, args),
+            "/permissions" => self.run_permissions(raw, args),
+            "/skills" => self.run_skills(raw, args),
+            "/clear" => {
+                if args.is_empty() {
+                    self.timeline.clear();
+                    self.timeline
+                        .push(TimelineEntry::System("Conversation cleared.".into()));
+                    self.dashboard
+                        .actions
+                        .push_back(DashboardAction::ClearConversation);
+                } else {
+                    self.push_usage("/clear");
+                }
+            }
+            "/context" => {
+                self.queue_no_args(raw, args, "/context", DashboardAction::ShowContext);
+            }
+            "/compact" => {
+                self.queue_no_args(raw, args, "/compact", DashboardAction::CompactConversation)
+            }
+            "/mcp" => self.queue_no_args(raw, args, "/mcp", DashboardAction::ShowMcp),
+            "/acp" => self.queue_no_args(raw, args, "/acp", DashboardAction::ShowAcp),
+            "/diff" => self.queue_no_args(raw, args, "/diff", DashboardAction::ShowDiff),
+            "/undo" => self.queue_no_args(raw, args, "/undo", DashboardAction::Undo),
+            "/providers" | "/login" | "/sessions" | "/history" | "/theme" | "/help" | "/quit" => {
+                if args.is_empty() {
+                    self.open_command(command);
+                } else {
+                    self.push_usage(command.name);
+                }
+            }
+            other => self
+                .timeline
+                .push(TimelineEntry::System(format!("{other} is not available."))),
+        }
+    }
+
+    fn open_command(&mut self, command: &commands::SlashCommandDef) {
+        match CommandAction::dispatch(command) {
+            CommandAction::Open(modal) => {
+                if modal == ActiveModal::Sessions {
+                    self.dashboard
+                        .actions
+                        .push_back(DashboardAction::RefreshSessions);
+                }
+                if modal == ActiveModal::ThemeSlider {
+                    self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
+                    self.theme_error = None;
+                }
+                self.modal = modal;
+            }
+            CommandAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn run_goal(&mut self, raw: &str, args: &str) {
+        if args.eq_ignore_ascii_case("status") {
+            self.queue_action(raw, DashboardAction::ShowGoals);
+            return;
+        }
+        if let Some(id) = args
+            .strip_prefix("resume ")
+            .filter(|_| !args.contains(" --verify "))
+        {
+            if !id.trim().is_empty() && id.split_whitespace().count() == 1 {
+                self.queue_action(
+                    raw,
+                    DashboardAction::ResumeGoal {
+                        id: id.trim().into(),
+                    },
+                );
+            } else {
+                self.push_usage("/goal resume <goal-id>");
+            }
+        } else if let Some((objective, verification)) = args.split_once(" --verify ") {
+            if !objective.trim().is_empty() && !verification.trim().is_empty() {
+                self.queue_action(
+                    raw,
+                    DashboardAction::StartGoal {
+                        objective: objective.trim().into(),
+                        verification: verification.trim().into(),
+                    },
+                );
+            } else {
+                self.push_usage("/goal <objective> --verify <command>");
+            }
+        } else {
+            self.push_usage(
+                "/goal <objective> --verify <command> | /goal resume <id> | /goal status",
+            );
+        }
+    }
+
+    fn run_record_ticket(&mut self, raw: &str, args: &str) {
+        const USAGE: &str = "/usage record-ticket <provider-id> <ticket-label> [note]";
+        let (verb, rest) = Self::split_first_word(args);
+        if !verb.eq_ignore_ascii_case("record-ticket") {
+            self.push_usage(&format!("/usage | {USAGE}"));
+            return;
+        }
+        let mut parts = rest.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(provider_id), Some(label)) => {
+                let note = parts.collect::<Vec<_>>().join(" ");
+                self.queue_action(
+                    raw,
+                    DashboardAction::RecordExternalTicket {
+                        provider_id: provider_id.into(),
+                        label: label.into(),
+                        note,
+                    },
+                );
+            }
+            _ => self.push_usage(USAGE),
+        }
+    }
+
+    fn run_agents(&mut self, raw: &str, args: &str) {
+        if args.is_empty() {
+            self.queue_action(raw, DashboardAction::ShowAgents);
+            return;
+        }
+        let (verb, rest) = Self::split_first_word(args);
+        let (target, prompt) = Self::split_first_word(rest);
+        // Only the first `:` separates provider from model, so `p:m:v` keeps `m:v` as the model.
+        let (provider_id, model_id) = match target.split_once(':') {
+            Some((provider, model)) => (provider, Some(model)),
+            None => (target, None),
+        };
+        if !verb.eq_ignore_ascii_case("run")
+            || provider_id.is_empty()
+            || prompt.is_empty()
+            || model_id.is_some_and(str::is_empty)
+        {
+            self.push_usage("/agents run <provider-id>[:<model>] <prompt>");
+            return;
+        }
+        self.queue_action(
+            raw,
+            DashboardAction::RunSubagent {
+                provider_id: provider_id.into(),
+                model_id: model_id.map(str::to_string),
+                prompt: prompt.into(),
+            },
+        );
+    }
+
+    fn run_skills(&mut self, raw: &str, args: &str) {
+        if args.is_empty() || args.eq_ignore_ascii_case("reload") {
+            self.queue_action(
+                raw,
+                DashboardAction::ShowSkills {
+                    reload: !args.is_empty(),
+                },
+            );
+        } else {
+            self.push_usage("/skills [reload]");
+        }
+    }
+
+    fn run_permissions(&mut self, raw: &str, args: &str) {
+        if args.is_empty() {
+            self.timeline.push(TimelineEntry::System(format!(
+                "Permission mode: {}. Allowed: ask, auto-edit, plan, full-auto.",
+                self.config
+                    .general
+                    .default_permission_mode
+                    .replace('_', "-")
+            )));
+            return;
+        }
+        let normalized = match args.to_ascii_lowercase().as_str() {
+            "ask" => Some("ask"),
+            "auto-edit" | "auto_edit" => Some("auto_edit"),
+            "plan" => Some("plan"),
+            "full-auto" | "full_auto" => Some("full_auto"),
+            _ => None,
+        };
+        match normalized {
+            Some(mode) => {
+                self.config.general.default_permission_mode = mode.into();
+                self.queue_action(raw, DashboardAction::SetPermissionMode(mode.into()));
+                self.timeline.push(TimelineEntry::System(format!(
+                    "Permission mode set to {mode}."
+                )));
+            }
+            None => self.push_usage("/permissions [ask|auto-edit|plan|full-auto]"),
+        }
+    }
+
+    fn run_model(&mut self, raw: &str, args: &str) {
+        let selected = self.selected_provider_index();
+        if args.is_empty() {
+            let message = match selected {
+                Some(index) => self.model_summary(index),
+                None => "No provider configured.".into(),
+            };
+            self.timeline.push(TimelineEntry::System(message));
+            return;
+        }
+
+        // `<provider>:<model>` applies only when the prefix names a configured provider, so
+        // model ids that contain a colon (for example `llama3:8b`) stay whole.
+        let prefixed = args.split_once(':').and_then(|(prefix, model)| {
+            self.config
+                .providers
+                .iter()
+                .position(|provider| provider.id == prefix)
+                .map(|index| (index, model.trim()))
+        });
+        let (index, model) = match (prefixed, selected) {
+            (Some((index, _)), _) if !self.config.providers[index].enabled => {
+                let id = self.config.providers[index].id.clone();
+                self.timeline.push(TimelineEntry::System(format!(
+                    "Provider {id} is disabled. Enable it with /providers first."
+                )));
+                return;
+            }
+            (Some(target), _) => target,
+            (None, Some(index)) => (index, args),
+            (None, None) => {
+                self.timeline
+                    .push(TimelineEntry::System("No provider configured.".into()));
+                return;
+            }
+        };
+        if model.is_empty() {
+            self.push_usage("/model [<provider-id>:]<model>");
+            return;
+        }
+
+        let provider = &mut self.config.providers[index];
+        provider.default_model = Some(model.to_string());
+        let provider_id = provider.id.clone();
+        self.config.general.default_provider = Some(provider_id.clone());
+        self.timeline.push(TimelineEntry::User(raw.to_string()));
+        let mut message = format!("Model set to {model} on {provider_id}.");
+        let unlisted = self
+            .dashboard
+            .models
+            .get(&provider_id)
+            .is_some_and(|models| !models.is_empty() && !models.iter().any(|m| m.id == model));
+        if unlisted {
+            message.push_str(" (not in the provider's listed models)");
+        }
+        self.timeline.push(TimelineEntry::System(message));
+    }
+
+    fn model_summary(&self, index: usize) -> String {
+        let provider = &self.config.providers[index];
+        let models = self
+            .dashboard
+            .models
+            .get(&provider.id)
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "model list unavailable — run /providers".into());
+        format!(
+            "{} ({}) · model: {} · models: {}",
+            provider.id,
+            provider.kind.label(),
+            provider.default_model.as_deref().unwrap_or("unset"),
+            models
+        )
+    }
+
+    /// Index of the default provider when it is enabled, otherwise the first enabled provider.
+    fn selected_provider_index(&self) -> Option<usize> {
+        self.config
+            .general
+            .default_provider
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .providers
+                    .iter()
+                    .position(|p| p.id == id && p.enabled)
+            })
+            .or_else(|| self.config.providers.iter().position(|p| p.enabled))
+    }
+
+    /// Splits off the first whitespace-delimited word. The remainder is trimmed.
+    fn split_first_word(input: &str) -> (&str, &str) {
+        let input = input.trim();
+        match input.find(char::is_whitespace) {
+            Some(end) => (&input[..end], input[end..].trim()),
+            None => (input, ""),
+        }
+    }
+
+    /// Records the command and queues its action. Used when the command takes no arguments.
+    fn queue_action(&mut self, raw: &str, action: DashboardAction) {
+        self.timeline.push(TimelineEntry::User(raw.to_string()));
+        self.dashboard.actions.push_back(action);
+    }
+
+    fn queue_no_args(&mut self, raw: &str, args: &str, usage: &str, action: DashboardAction) {
+        if args.is_empty() {
+            self.queue_action(raw, action);
+        } else {
+            self.push_usage(usage);
+        }
+    }
+
+    fn push_usage(&mut self, usage: &str) {
+        self.timeline
+            .push(TimelineEntry::System(format!("Usage: {usage}")));
+    }
+
+    pub fn handle_event(&mut self, event: TuiEvent) {
+        match event {
+            TuiEvent::GoalHeartbeat => {}
+            TuiEvent::ToolApproval {
+                name,
+                arguments,
+                reply,
+            } => {
+                if self.pending_approval.is_some() {
+                    let _ = reply.send(false);
+                } else {
+                    self.pending_approval = Some(ToolApproval {
+                        name,
+                        arguments,
+                        reply,
+                        scroll: 0,
+                    });
+                }
+            }
+            TuiEvent::Entry(entry) => self.timeline.push(entry),
+            TuiEvent::AssistantDelta(delta) => {
+                if let Some(TimelineEntry::Assistant(text)) = self.timeline.last_mut() {
+                    text.push_str(&delta);
+                } else {
+                    self.timeline.push(TimelineEntry::Assistant(delta));
+                }
+            }
+            TuiEvent::Recovery(alert) => self.notify(alert.event.into()),
+            TuiEvent::Reset(event) => self.notify(event.into()),
+            TuiEvent::Dashboard(data) => self.dashboard.update(data),
+            TuiEvent::ProviderConfigured(provider) => {
+                if self.config.general.default_provider.is_none() {
+                    self.config.general.default_provider = Some(provider.id.clone());
+                }
+                self.config.providers.push(provider);
+                self.dashboard.login_form = None;
+                self.dashboard.login_pending = false;
+                self.modal = ActiveModal::None;
+                self.notify(ToastNotification {
+                    title: "Provider saved".into(),
+                    body: "Configuration and credentials saved.".into(),
+                });
+            }
+            TuiEvent::OAuthProviderConfigured(provider) => {
+                if self.config.general.default_provider.is_none() {
+                    self.config.general.default_provider = Some(provider.id.clone());
+                }
+                if !self.config.providers.iter().any(|p| p.id == provider.id) {
+                    self.config.providers.push(provider);
+                }
+                self.notify(ToastNotification {
+                    title: "Provider saved".into(),
+                    body: "ChatGPT credentials saved.".into(),
+                });
+            }
+            TuiEvent::LoginError(error) => {
+                self.dashboard.login_pending = false;
+                self.dashboard.login_error = Some(error);
+            }
+            TuiEvent::Sessions(sessions) => {
+                self.dashboard.sessions = sessions;
+                self.dashboard.selected_remote_session = self
+                    .dashboard
+                    .selected_remote_session
+                    .min(self.dashboard.sessions.len().saturating_sub(1));
+            }
+            TuiEvent::SessionMessage { from, body } => {
+                self.timeline
+                    .push(TimelineEntry::System(format!("Session {from}: {body}")));
+            }
+            TuiEvent::SessionHandoff {
+                from,
+                summary,
+                files,
+            } => {
+                let paths = files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.timeline.push(TimelineEntry::System(format!(
+                    "Handoff from session {from}: {summary}\nFiles: {paths}"
+                )));
+            }
+        }
+    }
+
+    pub fn notify(&mut self, toast: ToastNotification) {
+        self.toast_queue.push_back(toast);
+        self.update_toasts(Instant::now());
+    }
+
+    fn active_toast(&self) -> Option<&ToastNotification> {
+        self.active_toast.as_ref().map(|(toast, _)| toast)
+    }
+
+    fn update_toasts(&mut self, now: Instant) -> bool {
+        match self.active_toast {
+            Some((_, deadline)) if now >= deadline => {
+                self.dismiss_toast(now);
+                true
+            }
+            None if !self.toast_queue.is_empty() => {
+                self.dismiss_toast(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn dismiss_toast(&mut self, now: Instant) {
+        self.active_toast = self
+            .toast_queue
+            .pop_front()
+            .map(|toast| (toast, now + TOAST_DURATION));
+    }
+
+    fn palette(&self) -> UiPalette {
+        UiPalette::for_config(&self.config.theme, self.light_terminal)
+    }
+
+    fn cursor(&self) -> usize {
+        let cursor = self.input_cursor.min(self.input.len());
+        self.input
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|&index| index >= cursor)
+            .unwrap_or(self.input.len())
+    }
+
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers, viewport: Rect) {
+        if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        if let Some(approval) = &mut self.pending_approval {
+            match code {
+                KeyCode::Char('y' | 'Y') => {
+                    if let Some(item) = self.pending_approval.take() {
+                        let _ = item.reply.send(true);
+                    }
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    if let Some(item) = self.pending_approval.take() {
+                        let _ = item.reply.send(false);
+                    }
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    approval.scroll = approval
+                        .scroll
+                        .saturating_add(if code == KeyCode::PageDown { 8 } else { 1 })
+                }
+                KeyCode::Up | KeyCode::PageUp => {
+                    approval.scroll =
+                        approval
+                            .scroll
+                            .saturating_sub(if code == KeyCode::PageUp { 8 } else { 1 })
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match self.modal {
+            ActiveModal::ThemeSlider => {
+                self.handle_theme_key(code, modifiers);
+                return;
+            }
+            ActiveModal::None => {}
+            ActiveModal::Providers
+            | ActiveModal::Login
+            | ActiveModal::Usage
+            | ActiveModal::History
+            | ActiveModal::Sessions => {
+                dashboard::handle_key(self, code);
+                return;
+            }
+            _ => {
+                if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+                    self.modal = ActiveModal::None;
+                }
+                return;
+            }
+        }
+
+        if let Some(popup) = &mut self.completion.popup {
+            match code {
+                KeyCode::Up | KeyCode::Down => {
+                    popup.move_selection(code == KeyCode::Down);
+                    return;
+                }
+                KeyCode::Tab => {
+                    let mut replacement = popup.replacement();
+                    if popup.kind == CompletionKind::File && popup.range.end == self.input.len() {
+                        replacement.push(' ');
+                    }
+                    self.input_cursor = popup.range.start + replacement.len();
+                    self.input.replace_range(popup.range.clone(), &replacement);
+                    self.completion.close();
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.completion.close();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let cursor = self.cursor();
+        let prev = || {
+            self.input[..cursor]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        };
+        let next = || {
+            self.input[cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(cursor, |ch| cursor + ch.len())
+        };
+        self.input_cursor = match code {
+            KeyCode::Enter => {
+                self.submit_input();
+                return;
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let area = view::timeline_area(viewport);
+                let view = TimelineView::new(&self.timeline, area.width, &self.palette());
+                let max = view.max_offset(area.height);
+                let page = usize::from(area.height.saturating_sub(1).max(1));
+                self.scroll_offset = if code == KeyCode::PageUp {
+                    self.scroll_offset.saturating_add(page).min(max)
+                } else {
+                    self.scroll_offset.min(max).saturating_sub(page)
+                };
+                return;
+            }
+            KeyCode::Esc => {
+                self.dismiss_toast(Instant::now());
+                return;
+            }
+            KeyCode::Home => 0,
+            KeyCode::End => self.input.len(),
+            KeyCode::Left => prev(),
+            KeyCode::Right => next(),
+            KeyCode::Backspace => {
+                let start = prev();
+                self.input.drain(start..cursor);
+                start
+            }
+            KeyCode::Delete => {
+                self.input.drain(cursor..next());
+                cursor
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
+                self.input.insert(cursor, c);
+                cursor + c.len_utf8()
+            }
+            _ => return,
+        };
+        self.input_cursor = self.cursor();
+        self.completion
+            .refresh(&self.input, self.input_cursor, &self.working_directory);
+    }
+
+    fn handle_theme_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let step = if modifiers.contains(KeyModifiers::SHIFT) {
+            10
+        } else {
+            1
+        };
+        match code {
+            KeyCode::Esc => {
+                self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
+                self.theme_error = None;
+                self.modal = ActiveModal::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.theme_slider.select_prev(),
+            KeyCode::Down | KeyCode::Char('j') => self.theme_slider.select_next(),
+            KeyCode::Left | KeyCode::Char('h' | 'H') => self.theme_slider.adjust(-step),
+            KeyCode::Right | KeyCode::Char('l' | 'L') => self.theme_slider.adjust(step),
+            KeyCode::Char('r') => self.theme_slider.apply_preset(PRESETS[0]),
+            KeyCode::Char(ch @ '1'..='4') => {
+                self.theme_slider
+                    .apply_preset(PRESETS[ch as usize - '1' as usize]);
+            }
+            KeyCode::Enter => {
+                let mut updated = self.config.clone();
+                updated.theme = self.theme_slider.config.clone();
+                match updated.save_to_path(&self.config_path) {
+                    Ok(()) => {
+                        self.config = updated;
+                        self.theme_error = None;
+                        self.modal = ActiveModal::None;
+                    }
+                    Err(error) => {
+                        self.theme_error = Some(format!("Could not save theme — {error}"))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Launch the interactive ratatui terminal UI.
+pub fn run_tui(config: AppConfig) -> io::Result<()> {
+    run(config, None, None)
+}
+
+/// Launch the same shell with incoming timeline and recovery events from a session.
+pub fn run_tui_with_events(config: AppConfig, events: Receiver<TuiEvent>) -> io::Result<()> {
+    run(config, Some(events), None)
+}
+
+/// Launch with an event stream and an outbound channel for dashboard requests.
+pub fn run_tui_with_dashboard(
+    config: AppConfig,
+    events: Receiver<TuiEvent>,
+    actions: std::sync::mpsc::Sender<dashboard::DashboardAction>,
+) -> io::Result<()> {
+    run(config, Some(events), Some(actions))
+}
+
+struct TerminalSession;
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    }
+}
+
+fn run(
+    config: AppConfig,
+    events: Option<Receiver<TuiEvent>>,
+    actions: Option<std::sync::mpsc::Sender<dashboard::DashboardAction>>,
+) -> io::Result<()> {
+    enable_raw_mode()?;
+    let _session = TerminalSession;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    let mut state = AppState::new(config);
+    let mut dirty = true;
+
+    while !state.should_quit {
+        if let Some(actions) = &actions {
+            while let Some(action) = state.dashboard.actions.pop_front() {
+                if actions.send(action).is_err() {
+                    state.dashboard.login_pending = false;
+                    state.dashboard.login_error =
+                        Some("The application connection has closed.".into());
+                    state.notify(ToastNotification {
+                        title: "Action unavailable".into(),
+                        body: "The application connection has closed.".into(),
+                    });
+                    dirty = true;
+                }
+            }
+        } else if !state.dashboard.actions.is_empty() {
+            state.dashboard.actions.clear();
+            state.dashboard.login_pending = false;
+            state.dashboard.login_error =
+                Some("This session has no dashboard service connected.".into());
+            state.notify(ToastNotification {
+                title: "Action unavailable".into(),
+                body: "This session has no dashboard service connected.".into(),
+            });
+            dirty = true;
+        }
+        if let Some(events) = &events {
+            for event in events.try_iter().take(128) {
+                state.handle_event(event);
+                dirty = true;
+            }
+        }
+        dirty |= state.update_toasts(Instant::now());
+        if dirty {
+            terminal.draw(|frame| draw_ui(frame, &state))?;
+        }
+        dirty = false;
+
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    let size = terminal.size()?;
+                    state.handle_key(
+                        key.code,
+                        key.modifiers,
+                        Rect::new(0, 0, size.width, size.height),
+                    );
+                    dirty = true;
+                }
+                Event::Resize(_, _) => dirty = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

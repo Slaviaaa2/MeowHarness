@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime & secrets (never commit user credentials or live session sockets)
+.meh/runtime/
+.meh/cache/
+.meh/sessions/
+.meh/credentials.enc
+.meh/history.db*
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

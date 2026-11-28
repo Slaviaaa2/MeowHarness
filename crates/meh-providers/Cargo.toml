@@ -1,0 +1,21 @@
+[package]
+name = "meh-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+meh-core.workspace = true
+meh-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+httpdate = "1"
+time = { version = "0.3", features = ["parsing"] }
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.4"
+jsonwebtoken = "9"
+meh-protocol.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+uuid.workspace = true

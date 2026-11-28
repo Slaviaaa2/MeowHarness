@@ -1,0 +1,191 @@
+/// Metadata for a built-in interactive slash command.
+#[derive(Debug, Clone)]
+pub struct SlashCommandDef {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub summary: &'static str,
+}
+
+/// A built-in command token and its unparsed argument tail.
+#[derive(Debug, Clone)]
+pub struct ParsedCommand {
+    pub definition: &'static SlashCommandDef,
+    pub args: String,
+}
+
+/// Parse a command name or alias without interpreting its command-specific arguments.
+pub fn parse(input: &str) -> Option<ParsedCommand> {
+    let input = input.trim();
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
+    let definition = resolve(&input[..end].to_ascii_lowercase())?;
+    Some(ParsedCommand {
+        definition,
+        args: input[end..].trim().to_string(),
+    })
+}
+
+pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
+    SlashCommandDef {
+        name: "/login",
+        aliases: &["/add-provider", "/auth"],
+        summary: "Register OpenAI/Anthropic-compat, Claude, ChatGPT OAuth, ACP, or CLI provider",
+    },
+    SlashCommandDef {
+        name: "/providers",
+        aliases: &["/p"],
+        summary: "List providers vertically with horizontal status and available models",
+    },
+    SlashCommandDef {
+        name: "/usage",
+        aliases: &["/u", "/limits"],
+        summary: "Inspect usage and reset logs; record externally used tickets",
+    },
+    SlashCommandDef {
+        name: "/history",
+        aliases: &["/stats", "/tokens"],
+        summary: "View token usage totals, provider/model breakdowns, and past sessions",
+    },
+    SlashCommandDef {
+        name: "/theme",
+        aliases: &["/color"],
+        summary: "Customize theme colors with interactive HSL slider bars (default: Sakura Pink)",
+    },
+    SlashCommandDef {
+        name: "/goal",
+        aliases: &["/g"],
+        summary: "Run autonomous goal loop with verification and rate-limit failover",
+    },
+    SlashCommandDef {
+        name: "/sessions",
+        aliases: &["/sess"],
+        summary: "Discover and message other currently running meh sessions",
+    },
+    SlashCommandDef {
+        name: "/agents",
+        aliases: &["/subagents"],
+        summary: "Manage cross-provider subagents and multi-agent pipelines",
+    },
+    SlashCommandDef {
+        name: "/skills",
+        aliases: &["/sk"],
+        summary: "Inspect skills loaded from ~/.agents/, ~/.meh/, and .meh/",
+    },
+    SlashCommandDef {
+        name: "/mcp",
+        aliases: &[],
+        summary: "Inspect MCP servers and tools",
+    },
+    SlashCommandDef {
+        name: "/acp",
+        aliases: &[],
+        summary: "Inspect ACP agent connections",
+    },
+    SlashCommandDef {
+        name: "/model",
+        aliases: &["/m"],
+        summary: "Switch active provider or model",
+    },
+    SlashCommandDef {
+        name: "/permissions",
+        aliases: &["/mode"],
+        summary: "Switch permission mode (ask, auto-edit, plan, full-auto)",
+    },
+    SlashCommandDef {
+        name: "/compact",
+        aliases: &[],
+        summary: "Compact conversation history to free context window",
+    },
+    SlashCommandDef {
+        name: "/context",
+        aliases: &[],
+        summary: "Show loaded MEOW.md / AGENTS.md / skills token breakdown",
+    },
+    SlashCommandDef {
+        name: "/diff",
+        aliases: &[],
+        summary: "Show the most recent file checkpoint",
+    },
+    SlashCommandDef {
+        name: "/undo",
+        aliases: &[],
+        summary: "Revert the most recent file checkpoint",
+    },
+    SlashCommandDef {
+        name: "/clear",
+        aliases: &[],
+        summary: "Clear conversation messages",
+    },
+    SlashCommandDef {
+        name: "/help",
+        aliases: &["/?"],
+        summary: "Show command reference and keybindings",
+    },
+    SlashCommandDef {
+        name: "/quit",
+        aliases: &["/exit", "/q"],
+        summary: "Save provider snapshot and exit",
+    },
+];
+
+/// Match slash commands and aliases, preferring exact and prefix matches.
+pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandDef> {
+    let q = prefix.trim().to_ascii_lowercase();
+    let mut hits: Vec<_> = BUILTIN_COMMANDS
+        .iter()
+        .filter_map(|cmd| {
+            let rank = std::iter::once(cmd.name)
+                .chain(cmd.aliases.iter().copied())
+                .filter_map(|name| match_rank(name, &q))
+                .min()?;
+            Some((rank, cmd))
+        })
+        .collect();
+    hits.sort_by_key(|(rank, _)| *rank);
+    if hits.first().is_some_and(|(rank, _)| *rank <= 1) {
+        hits.retain(|(rank, _)| *rank <= 1);
+    }
+    hits.into_iter().map(|(_, cmd)| cmd).collect()
+}
+
+/// Rank a lowercased candidate and query by match quality.
+pub(crate) fn match_rank(candidate: &str, query: &str) -> Option<u8> {
+    if candidate == query {
+        return Some(0);
+    }
+    if candidate.starts_with(query) {
+        return Some(1);
+    }
+    if candidate.contains(query) {
+        return Some(2);
+    }
+
+    let mut chars = candidate.chars();
+    query
+        .chars()
+        .all(|needle| chars.any(|ch| ch == needle))
+        .then_some(3)
+}
+
+pub(crate) fn resolve(input: &str) -> Option<&'static SlashCommandDef> {
+    BUILTIN_COMMANDS
+        .iter()
+        .find(|cmd| cmd.name == input || cmd.aliases.contains(&input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_core_commands_and_aliases() {
+        let hits = match_commands("/pro");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "/providers");
+
+        let usage_hits = match_commands("/limits");
+        assert_eq!(usage_hits.len(), 1);
+        assert_eq!(usage_hits[0].name, "/usage");
+
+        assert_eq!(match_commands("/thm")[0].name, "/theme");
+    }
+}

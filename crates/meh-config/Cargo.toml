@@ -1,0 +1,27 @@
+[package]
+name = "meh-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+argon2 = { version = "0.5", features = ["zeroize"] }
+dirs.workspace = true
+keyring = "3.6"
+meh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+tempfile = "3"
+toml.workspace = true
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
