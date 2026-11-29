@@ -7,16 +7,20 @@ NIGHTLY=0
 INSTALL_DIR="${MEH_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
 UNINSTALL=0
+SKIP_RUSTXNG=0
+UPDATE_RUSTXNG=0
 
 usage() {
   cat <<'EOF'
-Install or update meh.
+Install or update meh (and its standard prerequisite search engine, RustXNG).
 
-Usage: install.sh [--nightly] [--version <vX.Y.Z|nightly|latest>] [--prefix <DIR>] [--from-source] [--uninstall] [--help]
+Usage: install.sh [--nightly] [--version <vX.Y.Z|nightly|latest>] [--prefix <DIR>] [--from-source] [--skip-rustxng] [--update-rustxng] [--uninstall] [--help]
   --nightly          Install or update to the rolling nightly build from main
   --version VERSION  Install a specific release tag (default: latest)
   --prefix DIR       Install directory (default: $HOME/.local/bin)
   --from-source      Build from the Git repository with cargo
+  --skip-rustxng     Skip installing the default RustXNG search backend
+  --update-rustxng   Force reinstall/update of RustXNG even if already installed
   --uninstall        Remove the installed meh binary
 EOF
 }
@@ -26,6 +30,8 @@ while (($#)); do
     --version) [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }; VERSION=$2; [[ $VERSION == nightly ]] && NIGHTLY=1 || NIGHTLY=0; shift 2 ;;
     --prefix) [[ $# -ge 2 ]] || { echo "--prefix needs a directory" >&2; exit 2; }; INSTALL_DIR=$2; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
+    --skip-rustxng) SKIP_RUSTXNG=1; shift ;;
+    --update-rustxng) UPDATE_RUSTXNG=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -109,4 +115,15 @@ chmod +x "$DEST_TMP"
 mv -f "$DEST_TMP" "$INSTALL_DIR/meh"
 DEST_TMP=""
 "$INSTALL_DIR/meh" --version
+
+if ((!SKIP_RUSTXNG)); then
+  setup_args=(search setup --prefix "$INSTALL_DIR")
+  if ((UPDATE_RUSTXNG)); then
+    setup_args+=(--force)
+  fi
+  if ! "$INSTALL_DIR/meh" "${setup_args[@]}"; then
+    echo "Warning: RustXNG prerequisite setup failed; retry anytime with 'meh search setup'." >&2
+  fi
+fi
+
 case ":$PATH:" in *":$INSTALL_DIR:"*) ;; *) echo "Add $INSTALL_DIR to your PATH, for example: export PATH=\"$INSTALL_DIR:\$PATH\"" ;; esac

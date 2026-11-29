@@ -6,17 +6,21 @@ INSTALL_DIR="${MEH_INSTALL_DIR:-$HOME/.local/bin}"
 PROFILE="release"
 PULL=0
 SYMLINK=0
+SKIP_RUSTXNG=0
+UPDATE_RUSTXNG=0
 
 usage() {
   cat <<'EOF'
-Build meh directly from this checkout and deploy the binary locally.
+Build meh directly from this checkout and deploy the binary locally (also installs RustXNG by default).
 
 Usage: scripts/install-local.sh [OPTIONS]
-  --pull          Run `git pull --ff-only` before building
-  --symlink       Symlink the installed binary to target/<profile>/meh instead of copying
-  --debug         Build with the debug profile (faster compile) instead of --release
-  --prefix DIR    Install directory (default: $HOME/.local/bin, or MEH_INSTALL_DIR)
-  -h, --help      Print this help message
+  --pull            Run `git pull --ff-only` before building
+  --symlink         Symlink the installed binary to target/<profile>/meh instead of copying
+  --debug           Build with the debug profile (faster compile) instead of --release
+  --prefix DIR      Install directory (default: $HOME/.local/bin, or MEH_INSTALL_DIR)
+  --skip-rustxng    Skip installing the default RustXNG search backend
+  --update-rustxng  Force reinstall/update of RustXNG even if already installed
+  -h, --help        Print this help message
 EOF
 }
 
@@ -26,6 +30,8 @@ while (($#)); do
     --symlink) SYMLINK=1; shift ;;
     --debug) PROFILE="debug"; shift ;;
     --release) PROFILE="release"; shift ;;
+    --skip-rustxng) SKIP_RUSTXNG=1; shift ;;
+    --update-rustxng) UPDATE_RUSTXNG=1; shift ;;
     --prefix)
       [[ $# -ge 2 ]] || { echo "--prefix needs a directory" >&2; exit 2; }
       INSTALL_DIR=$2
@@ -81,6 +87,19 @@ else
 fi
 
 "$DEST" --version
+
+if ((!SKIP_RUSTXNG)); then
+  rustxng_args=(--prefix "$INSTALL_DIR")
+  if ((UPDATE_RUSTXNG)); then
+    rustxng_args+=(--force)
+  fi
+  if [[ -x "$REPO_ROOT/scripts/install-rustxng.sh" ]]; then
+    "$REPO_ROOT/scripts/install-rustxng.sh" "${rustxng_args[@]}"
+  else
+    "$DEST" search setup "${rustxng_args[@]}"
+  fi
+fi
+
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *) echo "Add $INSTALL_DIR to your PATH, e.g.: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;

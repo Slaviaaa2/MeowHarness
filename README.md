@@ -22,12 +22,16 @@ Options via `bash -s --`:
 | `--version vX.Y.Z` | Install a specific release tag (default: `latest`) |
 | `--prefix DIR` | Install directory (default: `~/.local/bin`, or `MEH_INSTALL_DIR`) |
 | `--from-source` | Build from Git via `cargo install --locked` |
+| `--skip-rustxng` | Skip installing the standard prerequisite `rustxng` search engine |
+| `--update-rustxng` | Force reinstall/update of `rustxng` even if already present |
 | `--uninstall` | Remove the installed `meh` binary |
+
+Both `install.sh` and `./scripts/install-local.sh` automatically install **[RustXNG](https://gitlab.com/sahenjp/rustxng-mirror)** alongside `meh` as the standard default search backend (verified via SHA-256; auto-started on demand with an idle timeout when `web_search` runs). You can also run `meh search setup` or `meh search status` anytime.
 
 Build & deploy directly from a local checkout:
 
 ```bash
-./scripts/install-local.sh            # release build -> ~/.local/bin/meh
+./scripts/install-local.sh            # release build -> ~/.local/bin/meh (+ rustxng)
 ./scripts/install-local.sh --pull     # git pull --ff-only, then build & deploy
 ./scripts/install-local.sh --symlink  # symlink ~/.local/bin/meh -> target/release/meh
 ```

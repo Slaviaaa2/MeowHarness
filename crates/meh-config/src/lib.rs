@@ -210,6 +210,9 @@ pub struct WebSearchConfig {
     /// Request page contents (when the backend supports it) by default.
     #[serde(default)]
     pub include_raw_content: bool,
+    /// Automatically start the local `rustxng` binary on demand when targeting a loopback URL.
+    #[serde(default = "default_true")]
+    pub auto_start_rustxng: bool,
 }
 
 /// Every concrete web search backend id, in default fallback order.
@@ -233,6 +236,7 @@ impl Default for WebSearchConfig {
             timeout_secs: default_web_search_timeout_secs(),
             default_language: None,
             include_raw_content: false,
+            auto_start_rustxng: true,
         }
     }
 }

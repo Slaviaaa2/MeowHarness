@@ -334,6 +334,18 @@ Edit these in the `/config` **Web Search** tab or with `meh config list|get|set|
 | `web_search.timeout_secs` | Integer `1..=120` | `15` | HTTP request timeout (seconds) |
 | `web_search.default_language` | OptionalString | unset | Default language code |
 | `web_search.include_raw_content` | Bool (`true` / `false`) | `false` | Request page contents by default |
+| `web_search.auto_start_rustxng` | Bool (`true` / `false`) | `true` | Automatically start local `rustxng` on demand (with 5 min idle timeout) when targeting a loopback URL |
+
+### RustXNG Prerequisite Setup & Status (`meh search setup` / `meh search status`)
+
+RustXNG ([gitlab.com/sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)) is installed automatically alongside `meh` by `install.sh` and `scripts/install-local.sh` (pass `--skip-rustxng` to opt out). You can also manage it anytime via CLI:
+
+```bash
+meh search status                       # check installed rustxng binary, service health, and configured keys
+meh search setup                        # download & verify RustXNG into ~/.local/bin/rustxng
+meh search setup --force                # reinstall/update RustXNG
+meh search setup --from-source          # build RustXNG from gitlab.com/sahenjp/rustxng-mirror via cargo
+```
 
 ```bash
 meh config set web_search.fallback_order tavily,brave

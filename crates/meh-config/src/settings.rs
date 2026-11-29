@@ -340,6 +340,12 @@ static SPECS: &[SettingSpec] = &[
         Bool,
         "Include raw content"
     ),
+    spec!(
+        "web_search.auto_start_rustxng",
+        WebSearch,
+        Bool,
+        "Auto-start local RustXNG"
+    ),
 ];
 
 /// Returns the full registry of user-editable settings, in category order.
@@ -895,7 +901,7 @@ mod tests {
     use super::*;
     #[test]
     fn registry_validation_and_sparse_persistence() {
-        assert_eq!(setting_specs().len(), 27);
+        assert_eq!(setting_specs().len(), 28);
         assert_eq!(
             find_setting(" NEWLINE ").unwrap().key,
             "keybindings.newline"
@@ -1007,13 +1013,13 @@ mod tests {
     #[test]
     fn registry_has_18_unique_keys_in_category_order() {
         let specs = setting_specs();
-        assert_eq!(specs.len(), 27);
-        assert_eq!(AppConfig::setting_specs().len(), 27);
+        assert_eq!(specs.len(), 28);
+        assert_eq!(AppConfig::setting_specs().len(), 28);
 
         let mut keys: Vec<_> = specs.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 27, "keys must be unique");
+        assert_eq!(keys.len(), 28, "keys must be unique");
 
         let mut runs = Vec::new();
         for s in specs {
@@ -1027,7 +1033,7 @@ mod tests {
             .iter()
             .map(|c| specs.iter().filter(|s| s.category == *c).count())
             .collect();
-        assert_eq!(counts, [8, 2, 4, 2, 3, 8]);
+        assert_eq!(counts, [8, 2, 4, 2, 3, 9]);
 
         for s in specs {
             assert_eq!(s.key.split_once('.').unwrap().0, s.category.section());
@@ -1828,7 +1834,7 @@ mod tests {
     }
 
     /// Every `web_search.*` key: a non-default value, its read-back, and the reset value.
-    const WEB_SEARCH_KEYS: [(&str, &str, &str, &str); 8] = [
+    const WEB_SEARCH_KEYS: [(&str, &str, &str, &str); 9] = [
         ("web_search.provider", "exa", "exa", "auto"),
         (
             "web_search.fallback_order",
@@ -1852,6 +1858,7 @@ mod tests {
         ("web_search.timeout_secs", "30", "30", "15"),
         ("web_search.default_language", "ja", "ja", ""),
         ("web_search.include_raw_content", "on", "true", "false"),
+        ("web_search.auto_start_rustxng", "off", "false", "true"),
     ];
 
     #[test]

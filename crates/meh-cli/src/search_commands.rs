@@ -84,6 +84,20 @@ pub enum SearchSubcommand {
         #[arg(long)]
         clear: bool,
     },
+    /// Install or update the default RustXNG search binary (from gitlab.com/sahenjp/rustxng-mirror)
+    Setup {
+        /// Install directory (default: $MEH_INSTALL_DIR or ~/.local/bin)
+        #[arg(long)]
+        prefix: Option<std::path::PathBuf>,
+        /// Reinstall even if `rustxng` is already present
+        #[arg(long)]
+        force: bool,
+        /// Build from source via `cargo install --git ...`
+        #[arg(long)]
+        from_source: bool,
+    },
+    /// Show RustXNG binary/daemon status and configured search backends
+    Status,
 }
 
 pub fn dispatch(
@@ -111,8 +125,82 @@ pub fn dispatch(
                 result
             }
         }
+        Some(SearchSubcommand::Setup {
+            prefix,
+            force,
+            from_source,
+        }) => {
+            let dir = prefix.unwrap_or_else(default_install_dir);
+            let msg =
+                meh_orchestrator::web_search::install_rustxng_binary(&dir, force, from_source)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{msg}");
+            Ok(())
+        }
+        Some(SearchSubcommand::Status) => {
+            show_status(config);
+            Ok(())
+        }
         None => run(config, args),
     }
+}
+
+fn default_install_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("MEH_INSTALL_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| std::path::PathBuf::from(h).join(".local").join("bin"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn show_status(config: &AppConfig) {
+    use meh_orchestrator::web_search::{
+        find_rustxng_binary, probe_rustxng_health, rustxng_version, WebSearchKeys,
+    };
+    let ws = &config.web_search;
+    match find_rustxng_binary() {
+        Some(path) => {
+            let ver = rustxng_version(&path).unwrap_or_else(|| "unknown version".into());
+            println!("RustXNG binary:  {} ({ver})", path.display());
+        }
+        None => {
+            println!("RustXNG binary:  not installed (run `meh search setup`)");
+        }
+    }
+    let healthy = probe_rustxng_health(&ws.rustxng_url);
+    println!(
+        "RustXNG service: {} ({})",
+        ws.rustxng_url,
+        if healthy {
+            "running"
+        } else if ws.auto_start_rustxng {
+            "stopped — will auto-start on first search"
+        } else {
+            "stopped"
+        }
+    );
+    println!("Primary mode:    {}", ws.provider);
+    println!("Fallback order:  {}", ws.fallback_order.join(" -> "));
+    println!("Auto-start:      {}", ws.auto_start_rustxng);
+    let keys = WebSearchKeys::resolve(Some(&KeyringCredentialStore::new()));
+    let key_state = |opt: &Option<String>| {
+        if opt.is_some() {
+            "configured"
+        } else {
+            "not set"
+        }
+    };
+    println!(
+        "API keys:        tavily={}, brave={}, exa={}, rustxng_token={}",
+        key_state(&keys.tavily),
+        key_state(&keys.brave),
+        key_state(&keys.exa),
+        key_state(&keys.rustxng)
+    );
 }
 
 /// Read one line from the terminal without echoing it.
@@ -329,7 +417,7 @@ mod tests {
                 assert!(!stdin);
                 assert!(clear);
             }
-            None => panic!("expected the auth subcommand"),
+            other => panic!("expected the auth subcommand, got {other:?}"),
         }
 
         let (command, _) = search(&["meh", "search", "auth", "brave", "--stdin"]);
@@ -343,7 +431,7 @@ mod tests {
                 assert!(stdin);
                 assert!(!clear);
             }
-            None => panic!("expected the auth subcommand"),
+            other => panic!("expected the auth subcommand, got {other:?}"),
         }
     }
 
@@ -466,5 +554,33 @@ mod tests {
 
         command.include_raw_content = false;
         assert_eq!(tui_request(command).include_raw_content, None);
+    }
+
+    #[test]
+    fn search_setup_and_status_subcommands_parse() {
+        let (cmd, _) = search(&["meh", "search", "status"]);
+        assert!(matches!(cmd, Some(SearchSubcommand::Status)));
+
+        let (cmd, _) = search(&[
+            "meh",
+            "search",
+            "setup",
+            "--prefix",
+            "/tmp/bin",
+            "--force",
+            "--from-source",
+        ]);
+        match cmd {
+            Some(SearchSubcommand::Setup {
+                prefix,
+                force,
+                from_source,
+            }) => {
+                assert_eq!(prefix.as_deref(), Some(std::path::Path::new("/tmp/bin")));
+                assert!(force);
+                assert!(from_source);
+            }
+            other => panic!("expected Setup, got {other:?}"),
+        }
     }
 }

@@ -249,6 +249,7 @@ pub struct WebSearchClient {
     config: meh_config::WebSearchConfig,
     keys: WebSearchKeys,
     endpoints: WebSearchEndpoints,
+    allow_auto_start: bool,
 }
 impl WebSearchClient {
     pub fn new(config: meh_config::WebSearchConfig, keys: WebSearchKeys) -> Self {
@@ -274,10 +275,12 @@ impl WebSearchClient {
             config,
             keys,
             endpoints: WebSearchEndpoints::default(),
+            allow_auto_start: !cfg!(test),
         }
     }
     pub fn with_endpoints(mut self, endpoints: WebSearchEndpoints) -> Self {
         self.endpoints = endpoints;
+        self.allow_auto_start = false;
         self
     }
     pub fn config(&self) -> &meh_config::WebSearchConfig {
@@ -491,13 +494,40 @@ impl WebSearchClient {
                         q.append_pair("engines", &r.engines.join(","));
                     }
                 }
-                let mut req = client.get(u);
-                if matches!(p, WebSearchProvider::RustXng) {
-                    if let Some(k) = &self.keys.rustxng {
-                        req = req.bearer_auth(k);
+                let make_req = || {
+                    let mut req = client.get(u.clone());
+                    if matches!(p, WebSearchProvider::RustXng) {
+                        if let Some(k) = &self.keys.rustxng {
+                            req = req.bearer_auth(k);
+                        }
+                    }
+                    req
+                };
+                match make_req().send() {
+                    Ok(resp) => send(resp)?,
+                    Err(e)
+                        if matches!(p, WebSearchProvider::RustXng)
+                            && e.is_connect()
+                            && self.allow_auto_start
+                            && self.config.auto_start_rustxng
+                            && is_loopback_url(base).is_some() =>
+                    {
+                        ensure_local_rustxng(base)
+                            .map_err(|start_err| format!("{e} (auto-start failed: {start_err})"))?;
+                        send(make_req().send().map_err(|e2| e2.to_string())?)?
+                    }
+                    Err(e) => {
+                        if matches!(p, WebSearchProvider::RustXng)
+                            && e.is_connect()
+                            && find_rustxng_binary().is_none()
+                        {
+                            return Err(format!(
+                                "{e} (rustxng not installed — run `meh search setup`)"
+                            ));
+                        }
+                        return Err(e.to_string());
                     }
                 }
-                send(req.send().map_err(|e| e.to_string())?)?
             }
             WebSearchProvider::Tavily => {
                 let mut v = json!({"api_key":self.keys.tavily,"query":query,"max_results":n,"search_depth":"basic","include_domains":r.include_domains,"exclude_domains":r.exclude_domains,"include_raw_content":raw,"include_answer":true,"topic":"general"});
@@ -860,6 +890,325 @@ fn parse_ddg_html(html: &str) -> Vec<WebSearchResult> {
         out.push(result(title, url, snippet));
     }
     out
+}
+
+/// If `base_url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`), returns
+/// `(bind_host, port)` suitable for `rustxng --bind <host> --port <port>`.
+pub fn is_loopback_url(base_url: &str) -> Option<(String, u16)> {
+    let parsed = reqwest::Url::parse(base_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let bind = match host {
+        "127.0.0.1" | "localhost" => "127.0.0.1",
+        "::1" | "[::1]" => "::1",
+        _ => return None,
+    };
+    let port = parsed.port_or_known_default()?;
+    Some((bind.to_string(), port))
+}
+
+/// Locate an installed `rustxng` executable (next to `meh`, in `~/.local/bin`, or on `PATH`).
+pub fn find_rustxng_binary() -> Option<std::path::PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "rustxng.exe"
+    } else {
+        "rustxng"
+    };
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Ok(install_dir) = std::env::var("MEH_INSTALL_DIR") {
+        let candidate = std::path::PathBuf::from(install_dir).join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let candidate = std::path::PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Query `rustxng --version` for diagnostics.
+pub fn rustxng_version(bin: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Fast health probe against `<base_url>/healthz`.
+pub fn probe_rustxng_health(base_url: &str) -> bool {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(400))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("{}/healthz", base_url.trim_end_matches('/'));
+    client
+        .get(url)
+        .send()
+        .is_ok_and(|resp| resp.status().is_success())
+}
+
+/// Ensure a local loopback RustXNG instance is running, starting it lazily with an idle timeout
+/// (`RUSTXNG_IDLE_TIMEOUT=300`) if the binary is installed and nothing is listening yet.
+pub fn ensure_local_rustxng(base_url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+    static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let Some((bind_host, port)) = is_loopback_url(base_url) else {
+        return Ok(());
+    };
+    if probe_rustxng_health(base_url) {
+        return Ok(());
+    }
+    let _guard = START_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "rustxng startup lock poisoned".to_string())?;
+    if probe_rustxng_health(base_url) {
+        return Ok(());
+    }
+    let bin = find_rustxng_binary().ok_or_else(|| {
+        "rustxng binary not found (run `meh search setup` or `./scripts/install-rustxng.sh`)"
+            .to_string()
+    })?;
+    Command::new(&bin)
+        .args(["--bind", &bind_host, "--port", &port.to_string()])
+        .env("SEARXNG_PORT", port.to_string())
+        .env("RUSTXNG_IDLE_TIMEOUT", "300")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if probe_rustxng_health(base_url) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "started {} on {bind_host}:{port}, but /healthz did not become ready within 5s",
+        bin.display()
+    ))
+}
+
+fn verify_sha256_hex(bytes: &[u8], sidecar: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let expected = sidecar
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected.is_empty() {
+        return Err("empty SHA-256 sidecar".into());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 mismatch (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+/// Download and verify RustXNG from `https://gitlab.com/sahenjp/rustxng-mirror` releases
+/// (falling back to `cargo install --git ... --locked` when no prebuilt binary matches).
+pub fn install_rustxng_binary(
+    install_dir: &std::path::Path,
+    force: bool,
+    from_source: bool,
+) -> Result<String, String> {
+    let exe_name = if cfg!(windows) {
+        "rustxng.exe"
+    } else {
+        "rustxng"
+    };
+    let dest = install_dir.join(exe_name);
+    if !force {
+        if dest.is_file() {
+            let ver = rustxng_version(&dest).unwrap_or_else(|| "rustxng".into());
+            return Ok(format!(
+                "RustXNG already installed: {} ({ver})",
+                dest.display()
+            ));
+        }
+        if let Some(existing) = find_rustxng_binary() {
+            let ver = rustxng_version(&existing).unwrap_or_else(|| "rustxng".into());
+            return Ok(format!(
+                "RustXNG already installed: {} ({ver})",
+                existing.display()
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(install_dir)
+        .map_err(|e| format!("failed to create {}: {e}", install_dir.display()))?;
+    let license_dir = meh_config::global_meh_dir()
+        .join("licenses")
+        .join("rustxng");
+    let _ = std::fs::create_dir_all(&license_dir);
+
+    let targets: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => &["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"],
+        ("linux", "aarch64") => &["aarch64-unknown-linux-gnu"],
+        ("macos", "aarch64") => &["aarch64-apple-darwin"],
+        ("macos", "x86_64") => &["x86_64-apple-darwin"],
+        ("windows", "x86_64") => &["x86_64-pc-windows-msvc.exe"],
+        _ => &[],
+    };
+
+    if !from_source && !targets.is_empty() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(concat!("meh/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())?;
+        if let Ok(resp) = client
+            .get("https://gitlab.com/api/v4/projects/sahenjp%2Frustxng-mirror/releases?per_page=1")
+            .send()
+            .and_then(|r| r.error_for_status())
+        {
+            if let Ok(releases) = resp.json::<serde_json::Value>() {
+                if let Some(links) = releases
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|r| r.get("assets"))
+                    .and_then(|a| a.get("links"))
+                    .and_then(|l| l.as_array())
+                {
+                    let find_url = |predicate: &dyn Fn(&str) -> bool| -> Option<String> {
+                        links.iter().find_map(|item| {
+                            let name = item.get("name")?.as_str()?;
+                            if predicate(name) {
+                                item.get("direct_asset_url")
+                                    .or_else(|| item.get("url"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    for target in targets {
+                        let Some(bin_url) = find_url(&|n| {
+                            n.starts_with("rustxng-")
+                                && n.ends_with(target)
+                                && !n.ends_with(".sha256")
+                        }) else {
+                            continue;
+                        };
+                        let sha_url = find_url(&|n| {
+                            n.starts_with("rustxng-") && n.ends_with(&format!("{target}.sha256"))
+                        })
+                        .unwrap_or_else(|| format!("{bin_url}.sha256"));
+                        let bin_bytes = client
+                            .get(&bin_url)
+                            .send()
+                            .and_then(|r| r.error_for_status())
+                            .and_then(|r| r.bytes())
+                            .map_err(|e| format!("failed to download RustXNG binary: {e}"))?;
+                        let sha_text = client
+                            .get(&sha_url)
+                            .send()
+                            .and_then(|r| r.error_for_status())
+                            .and_then(|r| r.text())
+                            .map_err(|e| format!("failed to download RustXNG SHA-256: {e}"))?;
+                        verify_sha256_hex(&bin_bytes, &sha_text)?;
+                        if let Some(lic_url) = find_url(&|n| n == "LICENSE") {
+                            if let Ok(text) = client.get(&lic_url).send().and_then(|r| r.text()) {
+                                let _ = std::fs::write(license_dir.join("LICENSE"), text);
+                            }
+                        }
+                        if let Some(not_url) = find_url(&|n| n == "NOTICE") {
+                            if let Ok(text) = client.get(&not_url).send().and_then(|r| r.text()) {
+                                let _ = std::fs::write(license_dir.join("NOTICE"), text);
+                            }
+                        }
+                        let tmp = install_dir.join(format!(".rustxng.tmp.{}", std::process::id()));
+                        std::fs::write(&tmp, &bin_bytes)
+                            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &tmp,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                        }
+                        std::fs::rename(&tmp, &dest)
+                            .map_err(|e| format!("failed to install {}: {e}", dest.display()))?;
+                        let ver = rustxng_version(&dest).unwrap_or_else(|| "rustxng".into());
+                        return Ok(format!("Installed {} ({ver})", dest.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: install from source via cargo from the GitLab mirror.
+    let tmp_root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("cargo")
+        .args([
+            "install",
+            "--git",
+            "https://gitlab.com/sahenjp/rustxng-mirror.git",
+            "--locked",
+            "--force",
+            "--root",
+        ])
+        .arg(tmp_root.path())
+        .status()
+        .map_err(|e| format!("failed to invoke cargo to build RustXNG: {e}"))?;
+    if !status.success() {
+        return Err("cargo install of RustXNG failed".into());
+    }
+    let built = tmp_root.path().join("bin").join(exe_name);
+    let tmp = install_dir.join(format!(".rustxng.tmp.{}", std::process::id()));
+    std::fs::copy(&built, &tmp).map_err(|e| format!("failed to copy built rustxng binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, &dest)
+        .map_err(|e| format!("failed to install {}: {e}", dest.display()))?;
+    let ver = rustxng_version(&dest).unwrap_or_else(|| "rustxng".into());
+    Ok(format!("Installed {} ({ver}) from source", dest.display()))
 }
 
 #[cfg(test)]
@@ -1783,5 +2132,25 @@ mod tests {
             assert!(!shown.contains("secret-"), "{shown}");
             assert_eq!(shown.matches("<set>").count(), 4, "{shown}");
         }
+    }
+
+    #[test]
+    fn loopback_url_detection_and_sha256_verification() {
+        assert_eq!(
+            is_loopback_url("http://127.0.0.1:29483"),
+            Some(("127.0.0.1".into(), 29483))
+        );
+        assert_eq!(
+            is_loopback_url("http://localhost:8888/"),
+            Some(("127.0.0.1".into(), 8888))
+        );
+        assert_eq!(is_loopback_url("https://search.example.com"), None);
+
+        assert!(verify_sha256_hex(
+            b"hello",
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  rustxng"
+        )
+        .is_ok());
+        assert!(verify_sha256_hex(b"hello", "000000").is_err());
     }
 }
