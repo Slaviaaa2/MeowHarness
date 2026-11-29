@@ -12,6 +12,11 @@ curl -fsSL https://raw.githubusercontent.com/Slaviaaa2/MeowHarness/main/install.
 
 # Rolling nightly build from main
 curl -fsSL https://raw.githubusercontent.com/Slaviaaa2/MeowHarness/main/install.sh | bash -s -- --nightly
+
+# Built-in self-update (CLI: `meh update` / `meh upgrade`, TUI: `/update` / `/upgrade`)
+meh update --check
+meh update                    # latest stable release (SHA-256 verified)
+meh upgrade --nightly --yes   # rolling nightly build from main
 ```
 
 Options via `bash -s --`:

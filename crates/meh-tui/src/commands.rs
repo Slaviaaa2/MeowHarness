@@ -96,6 +96,123 @@ pub fn parse_search_args(args: &str) -> Result<SearchCommand, String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCommand {
+    pub check_only: bool,
+    pub confirm_pending: bool,
+    pub confirmed: bool,
+    pub nightly: bool,
+    pub version: Option<String>,
+    pub from_source: bool,
+    pub with_rustxng: bool,
+}
+
+impl UpdateCommand {
+    pub fn summary(&self) -> String {
+        let target = if let Some(v) = &self.version {
+            format!("version {v}")
+        } else if self.nightly {
+            "nightly (main)".to_string()
+        } else {
+            "latest stable release".to_string()
+        };
+        let method = if self.from_source {
+            "source build (`cargo install --git`)"
+        } else {
+            "GitHub Release (SHA-256 verified)"
+        };
+        let extra = if self.with_rustxng { " + RustXNG" } else { "" };
+        format!("{target} via {method}{extra}")
+    }
+}
+
+pub fn parse_update_args(args: &str) -> Result<UpdateCommand, String> {
+    let mut words = args.split_whitespace().peekable();
+    if words.peek().is_none() {
+        return Ok(UpdateCommand {
+            check_only: true,
+            confirm_pending: false,
+            confirmed: false,
+            nightly: false,
+            version: None,
+            from_source: false,
+            with_rustxng: false,
+        });
+    }
+    let mut check_only = false;
+    let mut explicit_apply = false;
+    let mut confirm_pending = false;
+    let mut confirmed = false;
+    let mut nightly = false;
+    let mut version = None;
+    let mut from_source = false;
+    let mut with_rustxng = false;
+
+    while let Some(word) = words.next() {
+        match word {
+            "check" | "--check" => check_only = true,
+            "apply" | "install" => explicit_apply = true,
+            "confirm" => confirm_pending = true,
+            "nightly" | "--nightly" => nightly = true,
+            "source" | "--from-source" => from_source = true,
+            "--with-rustxng" => with_rustxng = true,
+            "--yes" | "-y" => confirmed = true,
+            "--version" => {
+                let value = words.next().ok_or_else(|| {
+                    "Missing tag after --version (e.g. --version v0.1.0)".to_string()
+                })?;
+                if value.starts_with('-') || value.trim().is_empty() {
+                    return Err(format!("Invalid release tag: {value}"));
+                }
+                version = Some(value.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "Unknown /update argument '{other}'. Usage: /update [check|apply|confirm|nightly|source|--version <TAG>|--with-rustxng|--yes]"
+                ));
+            }
+        }
+    }
+    if confirm_pending {
+        if check_only
+            || explicit_apply
+            || nightly
+            || version.is_some()
+            || from_source
+            || with_rustxng
+        {
+            return Err("Use `/update confirm` by itself to confirm the pending update.".into());
+        }
+        return Ok(UpdateCommand {
+            check_only: false,
+            confirm_pending: true,
+            confirmed: true,
+            nightly: false,
+            version: None,
+            from_source: false,
+            with_rustxng: false,
+        });
+    }
+    if nightly && version.is_some() {
+        return Err("Cannot combine `nightly` and `--version`.".into());
+    }
+    if check_only && explicit_apply {
+        return Err("Cannot combine `check` and `apply`.".into());
+    }
+    // If only `--check` was given (optionally with `nightly`/`--version`), stay check-only.
+    // Any other option (`apply`, `nightly`, `source`, `--version`, `--with-rustxng`, `--yes`) implies apply.
+    let final_check_only = check_only;
+    Ok(UpdateCommand {
+        check_only: final_check_only,
+        confirm_pending: false,
+        confirmed,
+        nightly,
+        version,
+        from_source,
+        with_rustxng,
+    })
+}
+
 /// Parse a command name or alias without interpreting its command-specific arguments.
 pub fn parse(input: &str) -> Option<ParsedCommand> {
     let input = input.trim();
@@ -226,6 +343,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef { name: "/config", aliases: &["/settings", "/cfg"], summary: "Inspect and change settings: /config list|get|set|reset|validate" },
     SlashCommandDef { name: "/search", aliases: &["/web", "/ws"], summary: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback)" },
+    SlashCommandDef { name: "/update", aliases: &["/upgrade"], summary: "Check for updates or self-update meh: /update [check|apply|nightly|source|confirm]" },
 ];
 
 /// Match slash commands and aliases, preferring exact and prefix matches.

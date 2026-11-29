@@ -274,6 +274,7 @@ pub struct AppState {
     pub tools_expanded: bool,
     session_allowed_tools: std::collections::BTreeSet<String>,
     pending_secret: Option<PendingSecretPrompt>,
+    pending_update: Option<commands::UpdateCommand>,
     pub(crate) input_cursor: usize,
     completion: CompletionState,
     theme_error: Option<String>,
@@ -363,6 +364,7 @@ impl AppState {
             tools_expanded: false,
             session_allowed_tools: std::collections::BTreeSet::new(),
             pending_secret: None,
+            pending_update: None,
             input_cursor: 0,
             completion: CompletionState::default(),
             theme_error: None,
@@ -538,6 +540,7 @@ impl AppState {
                 }
                 Err(error) => self.timeline.push(TimelineEntry::Error(error)),
             },
+            "/update" => self.run_update(args),
             "/mcp" => self.queue_no_args(raw, args, "/mcp", DashboardAction::ShowMcp),
             "/acp" => self.queue_no_args(raw, args, "/acp", DashboardAction::ShowAcp),
             "/connect" => connect_modal::run_slash(self, raw, args),
@@ -554,6 +557,60 @@ impl AppState {
                 .timeline
                 .push(TimelineEntry::System(format!("{other} is not available."))),
         }
+    }
+
+    fn run_update(&mut self, args: &str) {
+        let parsed = match commands::parse_update_args(args) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                self.timeline.push(TimelineEntry::Error(error));
+                return;
+            }
+        };
+        if parsed.confirm_pending {
+            let Some(mut pending) = self.pending_update.take() else {
+                self.timeline.push(TimelineEntry::Error(
+                    "No pending update to confirm. Run `/update apply` or `/update nightly` first."
+                        .into(),
+                ));
+                return;
+            };
+            pending.confirmed = true;
+            self.timeline.push(TimelineEntry::System(format!(
+                "Updating meh ({})…",
+                pending.summary()
+            )));
+            self.dashboard
+                .actions
+                .push_back(DashboardAction::SelfUpdate(pending));
+            return;
+        }
+        if parsed.check_only {
+            self.timeline.push(TimelineEntry::System(format!(
+                "Checking for meh updates ({})…",
+                parsed.summary()
+            )));
+            self.dashboard
+                .actions
+                .push_back(DashboardAction::SelfUpdate(parsed));
+            return;
+        }
+        if !parsed.confirmed {
+            let summary = parsed.summary();
+            self.pending_update = Some(parsed);
+            self.timeline.push(TimelineEntry::System(format!(
+                "Ready to update meh: {summary}.\nRun `/update confirm` (or pass `--yes`) to download, verify SHA-256, and replace the binary."
+            )));
+            return;
+        }
+        self.pending_update = None;
+        self.timeline.push(TimelineEntry::System(format!(
+            "Updating meh ({})…",
+            parsed.summary()
+        )));
+        self.dashboard
+            .actions
+            .push_back(DashboardAction::SelfUpdate(parsed));
     }
 
     fn run_config(&mut self, args: &str) {

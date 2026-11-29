@@ -2043,6 +2043,19 @@ fn dashboard_run(
                     }
                 });
             }
+            Ok(DashboardAction::SelfUpdate(update)) => {
+                let tx = tx.clone();
+                thread::spawn(move || match crate::update_commands::run_from_tui(update) {
+                    Ok(report) => {
+                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(report)));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::Error(format!(
+                            "Update failed: {error}"
+                        ))));
+                    }
+                });
+            }
             Ok(DashboardAction::RefreshConnect) => {
                 let errors = crate::connect_actions::mcp_load_errors(&dir, &cwd);
                 if !errors.is_empty() {

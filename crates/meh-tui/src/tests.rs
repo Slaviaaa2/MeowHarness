@@ -2012,3 +2012,68 @@ fn background_commands_dispatch_and_reject_invalid_arguments() {
         assert!(queued(&mut state).is_empty());
     }
 }
+
+#[test]
+fn update_and_upgrade_commands_enforce_two_step_confirmation() {
+    let mut state = app(AppConfig::default());
+
+    // Bare `/update` and `/upgrade` default to safe check-only mode.
+    submit(&mut state, "/update");
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::SelfUpdate(commands::UpdateCommand {
+            check_only: true,
+            confirm_pending: false,
+            confirmed: false,
+            nightly: false,
+            version: None,
+            from_source: false,
+            with_rustxng: false,
+        })]
+    );
+    submit(&mut state, "/upgrade check");
+    assert_eq!(queued(&mut state).len(), 1);
+
+    // `/update apply` stages a pending update without emitting an action yet.
+    submit(&mut state, "/update apply");
+    assert!(queued(&mut state).is_empty());
+    assert!(last_system(&state).contains("/update confirm"));
+
+    // `/update confirm` dispatches the staged update.
+    submit(&mut state, "/update confirm");
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::SelfUpdate(commands::UpdateCommand {
+            check_only: false,
+            confirm_pending: false,
+            confirmed: true,
+            nightly: false,
+            version: None,
+            from_source: false,
+            with_rustxng: false,
+        })]
+    );
+
+    // Confirming again with nothing pending produces an error.
+    submit(&mut state, "/update confirm");
+    assert!(queued(&mut state).is_empty());
+    assert!(matches!(
+        state.timeline.last(),
+        Some(TimelineEntry::Error(_))
+    ));
+
+    // `/upgrade nightly --yes --with-rustxng` dispatches immediately.
+    submit(&mut state, "/upgrade nightly --yes --with-rustxng");
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::SelfUpdate(commands::UpdateCommand {
+            check_only: false,
+            confirm_pending: false,
+            confirmed: true,
+            nightly: true,
+            version: None,
+            from_source: false,
+            with_rustxng: true,
+        })]
+    );
+}

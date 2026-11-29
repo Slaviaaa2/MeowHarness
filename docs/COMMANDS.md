@@ -68,6 +68,7 @@ meh providers disable openai
 - `meh mcp list` — List merged MCP servers from `~/.meh/mcp.json`, `.mcp.json`, and `.meh/mcp.json` with secrets redacted.
 - `meh mcp serve [--http [--bind <ADDR>]] [--allow-spawn] [--allow-session-send]` — Serve MCP over stdio (default) or loopback Streamable HTTP (`127.0.0.1:3000`; legacy SSE unsupported). Read-only by default; `--allow-spawn` and `--allow-session-send` opt in to mutations for the server's lifetime.
 - `meh connect <SUBCOMMAND>` — Manage curated MCP connectors, ACP bridge/agents, and SSH/VPS remotes (see [Connector Hub](#7-connector-hub-connect-meh-connect)).
+- `meh update` (alias: `meh upgrade`) `[--check] [--nightly | --version <TAG>] [--from-source] [--with-rustxng] [--prefix <DIR>] [--yes] [--json]` — Check for releases or self-update `meh` over HTTPS with mandatory `SHA256SUMS` verification, `--version` smoke check, and atomic executable replacement.
 
 ---
 
@@ -96,6 +97,7 @@ meh providers disable openai
 | `/secrets` | `/secret`, `/vault` | Manage temporary (`once`/`session`) and `persistent` zero-exposure secrets injected into shell commands |
 | `/config [list\|get <key>\|set <key> <value>\|reset <key>\|validate]` | `/settings`, `/cfg` | Open the interactive Config modal, or inspect/edit/reset/validate settings with autocomplete (subcommand `set`/`reset` writes to global scope; use `s` in the modal for project scope) |
 | `/reload [validate]` | `/reload-config` | Validate and live-reload `config.toml` (global + project); periodic validation & auto-reload configured via `general.config_watch_interval_secs` and `general.auto_reload_config` |
+| `/update [check\|apply\|confirm\|nightly\|source\|--with-rustxng\|--yes]` | `/upgrade` | Check for newer releases or self-update `meh` with 2-step confirmation and SHA-256 verification |
 | `/compact` | — | Summarize older conversation turns (preserves tool-call/result pairs) |
 | `/context` | — | Show loaded instruction docs, skills, prompt size, turns, and MCP tool count |
 | `/diff` / `/undo` | — | Inspect or revert the latest file checkpoint |

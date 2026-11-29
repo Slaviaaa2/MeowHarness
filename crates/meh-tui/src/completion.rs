@@ -375,6 +375,34 @@ fn argument_suggestions(
                 .collect()
         }
         ("/connect", words) => connect_candidates(config, connect, words)?,
+        ("/update", words) => {
+            let candidates = [
+                ("check", "Check latest release without installing", false),
+                (
+                    "apply",
+                    "Preview and install the latest stable release",
+                    false,
+                ),
+                ("confirm", "Confirm and install the pending update", false),
+                (
+                    "nightly",
+                    "Update to the rolling nightly build from main",
+                    false,
+                ),
+                ("source", "Build and install from Git via cargo", false),
+                (
+                    "--with-rustxng",
+                    "Also refresh the RustXNG search binary",
+                    false,
+                ),
+                ("--yes", "Skip the second confirmation step", false),
+            ];
+            candidates
+                .into_iter()
+                .filter(|(label, _, _)| !words.contains(label))
+                .map(|(label, summary, space)| (label.to_string(), summary.to_string(), space))
+                .collect()
+        }
         _ => return None,
     };
 

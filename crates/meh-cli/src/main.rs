@@ -11,6 +11,7 @@ mod runtime;
 mod search_commands;
 mod session_history;
 mod ui_style_sink;
+mod update_commands;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PermissionMode {
@@ -159,6 +160,9 @@ enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Check for updates or self-update meh (alias: upgrade)
+    #[command(visible_alias = "upgrade")]
+    Update(update_commands::UpdateArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -474,6 +478,21 @@ mod config_provider_args_tests {
             })
         ));
     }
+
+    #[test]
+    fn update_and_upgrade_subcommands_parse() {
+        let check = parse(&["update", "--check", "--json"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Some(Commands::Update(ref a)) if a.check && a.json && !a.nightly
+        ));
+        let alias = parse(&["upgrade", "--nightly", "--with-rustxng", "--yes"]).unwrap();
+        assert!(matches!(
+            alias.command,
+            Some(Commands::Update(ref a)) if a.nightly && a.with_rustxng && a.yes
+        ));
+        assert!(parse(&["update", "--nightly", "--version", "v0.1.0"]).is_err());
+    }
 }
 
 /// Prints a subcommand report followed by a newline.
@@ -498,6 +517,9 @@ fn main() -> Result<()> {
         Some(Commands::Config { command }) => {
             print_report(config_commands::dispatch(command, &global_path, &cwd)?);
             return Ok(());
+        }
+        Some(Commands::Update(args)) => {
+            return update_commands::run(args, &mut std::io::stdout());
         }
         Some(Commands::Providers {
             command: Some(command),
@@ -537,6 +559,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Some(Commands::Connect { .. }) => unreachable!(),
+        Some(Commands::Update(_)) => unreachable!(),
         Some(Commands::Agents { command }) => match command {
             None | Some(AgentsCommand::List) => {
                 for p in config.providers.iter().filter(|p| p.enabled) {

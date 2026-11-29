@@ -120,6 +120,8 @@ pub enum DashboardAction {
         section: ConnectSection,
     },
     WebSearch(commands::SearchCommand),
+    /// Check for updates or apply a confirmed self-update (`/update`, `/upgrade`).
+    SelfUpdate(commands::UpdateCommand),
     /// Clear the runtime conversation history for this session.
     ClearConversation,
     /// Update the active permission policy (base mode + per-tool overrides).
