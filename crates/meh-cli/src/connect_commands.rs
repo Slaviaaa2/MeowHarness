@@ -81,6 +81,24 @@ pub enum AcpCommand {
         #[arg(long)]
         test: bool,
     },
+    /// Automatically configure T3 Code or Zed to launch `meh --acp` (creates a .bak backup)
+    Install {
+        /// Target ACP client (`t3-code` or `zed`)
+        #[arg(value_parser = ["t3-code", "zed"])]
+        client: String,
+        /// Override the target settings.json file path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Remove the Meow Harness ACP entry instead of installing it
+        #[arg(long)]
+        remove: bool,
+        /// Skip the interactive confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Skip the live ACP handshake test after installing
+        #[arg(long)]
+        no_test: bool,
+    },
     /// Run a real ACP v1 `initialize` handshake against `meh --acp`
     Test {
         /// Test the in-process ACP server instead of spawning `meh --acp`
@@ -367,7 +385,7 @@ fn run_with(
         },
         ConnectCommand::Acp { command } => match command {
             AcpCommand::T3Code { json, test } => {
-                let exe = std::env::current_exe()?.canonicalize()?;
+                let exe = meh_protocol::acp::preferred_meh_binary();
                 let s = meh_protocol::acp::acp_client_snippets(&exe);
                 if *json {
                     let mut v = serde_json::json!({"binary":exe,"t3_code":serde_json::from_str::<serde_json::Value>(&s.t3_code)?,"zed":serde_json::from_str::<serde_json::Value>(&s.zed)?,"generic":serde_json::from_str::<serde_json::Value>(&s.generic)?});
@@ -379,7 +397,7 @@ fn run_with(
                 } else {
                     writeln!(
                         out,
-                        "Binary: {}\nT3 Code:\n{}\nZed:\n{}\nGeneric:\n{}",
+                        "Binary: {}\nTip: run `meh connect acp install t3-code` (or `zed`) to configure automatically.\n\nT3 Code:\n{}\n\nZed:\n{}\n\nGeneric:\n{}",
                         exe.display(),
                         s.t3_code,
                         s.zed,
@@ -399,6 +417,108 @@ fn run_with(
                     } else {
                         report(out, &result)?;
                     }
+                }
+            }
+            AcpCommand::Install {
+                client,
+                path,
+                remove,
+                yes,
+                no_test,
+            } => {
+                let target = meh_protocol::acp::AcpClientTarget::parse(client)
+                    .context("unknown ACP client (expected `t3-code` or `zed`)")?;
+                let settings_path = match path {
+                    Some(custom) => custom.clone(),
+                    None => target.default_settings_path().context(
+                        "could not determine home directory for client settings; pass --path",
+                    )?,
+                };
+                let binary = meh_protocol::acp::preferred_meh_binary();
+                if *remove {
+                    if !*yes {
+                        if !interactive {
+                            bail!("--remove requires --yes when stdin is not a terminal");
+                        }
+                        write!(
+                            out,
+                            "Remove Meow Harness from {} ({})? [y/N] ",
+                            target.display_name(),
+                            settings_path.display()
+                        )?;
+                        out.flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        if !line.trim().eq_ignore_ascii_case("y") {
+                            bail!("removal cancelled");
+                        }
+                    }
+                    if meh_protocol::acp::remove_acp_client_config(target, &settings_path)? {
+                        writeln!(
+                            out,
+                            "Removed Meow Harness from {} ({}).",
+                            target.display_name(),
+                            settings_path.display()
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "Meow Harness was not configured in {} ({}).",
+                            target.display_name(),
+                            settings_path.display()
+                        )?;
+                    }
+                } else {
+                    writeln!(
+                        out,
+                        "Client:   {}\nSettings: {}\nCommand:  {} --acp",
+                        target.display_name(),
+                        settings_path.display(),
+                        binary.display()
+                    )?;
+                    if !*yes {
+                        if !interactive {
+                            bail!("pass --yes when running non-interactively");
+                        }
+                        write!(
+                            out,
+                            "Write ACP configuration (creates .bak backup if file exists)? [y/N] "
+                        )?;
+                        out.flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        if !line.trim().eq_ignore_ascii_case("y") {
+                            bail!("ACP installation cancelled");
+                        }
+                    }
+                    let outcome = meh_protocol::acp::install_acp_client_config(
+                        target,
+                        &settings_path,
+                        &binary,
+                    )?;
+                    let verb = if outcome.updated {
+                        "Updated"
+                    } else {
+                        "Configured"
+                    };
+                    writeln!(
+                        out,
+                        "✓ {verb} {} in {}",
+                        target.display_name(),
+                        outcome.settings_path.display()
+                    )?;
+                    if let Some(backup) = &outcome.backup_path {
+                        writeln!(out, "  backup: {}", backup.display())?;
+                    }
+                    if !*no_test {
+                        let result = handshake(false, global, cwd)?;
+                        report(out, &result)?;
+                    }
+                    writeln!(
+                        out,
+                        "Restart {} (or reload its providers) to use Meow Harness and all configured models.",
+                        target.display_name()
+                    )?;
                 }
             }
             AcpCommand::Test { in_process } => report(out, &handshake(*in_process, global, cwd)?)?,
@@ -593,6 +713,10 @@ mod tests {
             vec!["meh", "connect", "mcp", "remove", "x", "--yes"],
             vec!["meh", "connect", "acp", "test", "--in-process"],
             vec!["meh", "connect", "acp", "t3-code", "--test"],
+            vec!["meh", "connect", "acp", "install", "t3-code", "--yes"],
+            vec![
+                "meh", "connect", "acp", "install", "zed", "--remove", "--yes",
+            ],
             vec!["meh", "connect", "remote", "list"],
             vec![
                 "meh",
@@ -784,6 +908,52 @@ mod tests {
         )
         .unwrap();
         assert!(String::from_utf8_lossy(&out).contains("agent_servers"));
+        assert!(String::from_utf8_lossy(&out).contains("acpRegistry"));
+        let fake_t3 = t.path().join("t3-settings.json");
+        std::fs::write(&fake_t3, r#"{"existing":true}"#).unwrap();
+        out.clear();
+        run_with(
+            &ConnectCommand::Acp {
+                command: AcpCommand::Install {
+                    client: "t3-code".into(),
+                    path: Some(fake_t3.clone()),
+                    remove: false,
+                    yes: true,
+                    no_test: true,
+                },
+            },
+            &g,
+            cwd,
+            &mut out,
+            false,
+        )
+        .unwrap();
+        let installed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fake_t3).unwrap()).unwrap();
+        assert_eq!(installed["existing"], true);
+        assert_eq!(
+            installed["providerInstances"]["meh"]["driver"],
+            "acpRegistry"
+        );
+        run_with(
+            &ConnectCommand::Acp {
+                command: AcpCommand::Install {
+                    client: "t3-code".into(),
+                    path: Some(fake_t3.clone()),
+                    remove: true,
+                    yes: true,
+                    no_test: true,
+                },
+            },
+            &g,
+            cwd,
+            &mut out,
+            false,
+        )
+        .unwrap();
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fake_t3).unwrap()).unwrap();
+        assert!(cleaned["providerInstances"].get("meh").is_none());
         assert_eq!(
             crate::runtime::acp_self_test_in_process(meh_config::AppConfig::default())
                 .unwrap()

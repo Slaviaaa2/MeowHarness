@@ -110,7 +110,7 @@ fn hints(tab: ConnectTab) -> &'static str {
             "←/→ tabs · ↑/↓ select · Enter add · n custom · s scope · d remove · t reconnect · Esc close"
         }
         ConnectTab::Acp => {
-            "←/→ tabs · ↑/↓ select · t test · c/Enter copy · n add agent · d remove · Esc close"
+            "←/→ tabs · ↑/↓ select · i install T3 Code · z install Zed · t test · c copy · n add · d remove · Esc close"
         }
         ConnectTab::Remotes => {
             "←/→ tabs · ↑/↓ select · n add · m mode · t test · d remove · Esc close"
@@ -440,9 +440,39 @@ fn acp_detail(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
         handshake,
         field(p, "Binary", &bridge.binary_path),
     ];
+    if !bridge.clients.is_empty() {
+        lines.push(heading(p, "Auto-configure ACP clients (no manual JSON)"));
+        for client in &bridge.clients {
+            let key_hint = if client.id == "t3-code" {
+                if client.configured {
+                    "i update · u remove"
+                } else {
+                    "press i to auto-configure"
+                }
+            } else if client.configured {
+                "z update"
+            } else {
+                "press z to auto-configure"
+            };
+            let status_span = if client.configured {
+                Span::styled("✓ Configured", fg(p.success))
+            } else {
+                Span::styled("Not configured", fg(p.text_muted))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<10} ", clean(&client.display_name)),
+                    fg(p.text_primary),
+                ),
+                status_span,
+                Span::styled(format!("  ({key_hint})"), fg(p.accent)),
+            ]));
+            lines.push(muted(p, format!("    {}", clean(&client.settings_path))));
+        }
+    }
     for (title, snippet) in [
-        ("T3 Code", &bridge.t3_code_snippet),
-        ("Zed", &bridge.zed_snippet),
+        ("T3 Code snippet (reference)", &bridge.t3_code_snippet),
+        ("Zed snippet (reference)", &bridge.zed_snippet),
     ] {
         lines.push(heading(p, title));
         lines.extend(snippet.lines().map(|line| Line::raw(clean(line))));
@@ -698,6 +728,37 @@ fn confirm_bar(state: &AppState, confirm: &ConnectConfirm, p: &UiPalette) -> Bar
         ],
         ConnectConfirm::RemoveAcp { id } => {
             vec![Line::raw(format!("Remove ACP agent '{}'?", clean(id)))]
+        }
+        ConnectConfirm::InstallAcpClient {
+            display_name,
+            settings_path,
+            binary_path,
+            remove,
+            ..
+        } => {
+            if *remove {
+                vec![
+                    Line::raw(format!(
+                        "Remove Meow Harness (`meh`) from {}?",
+                        clean(display_name)
+                    )),
+                    field(p, "Settings", settings_path),
+                    muted(p, "Creates a .bak backup and keeps all other providers."),
+                ]
+            } else {
+                vec![
+                    Line::raw(format!(
+                        "Auto-configure {} to launch Meow Harness via ACP?",
+                        clean(display_name)
+                    )),
+                    field(p, "Settings", settings_path),
+                    field(p, "Command", &format!("{} --acp", clean(binary_path))),
+                    muted(
+                        p,
+                        "Creates a .bak backup and preserves all existing settings.",
+                    ),
+                ]
+            }
         }
         ConnectConfirm::RemoveRemote { id } => {
             vec![Line::raw(format!("Remove remote '{}'?", clean(id)))]

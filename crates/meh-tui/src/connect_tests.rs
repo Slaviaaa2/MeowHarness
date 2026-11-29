@@ -40,6 +40,22 @@ fn snapshot() -> ConnectSnapshot {
             t3_code_snippet: "{\n  \"t3\": true\n}".into(),
             zed_snippet: "{\"zed\": true}".into(),
             generic_snippet: "{\"generic\": true}".into(),
+            clients: vec![
+                ConnectAcpClientStatus {
+                    id: "t3-code".into(),
+                    display_name: "T3 Code".into(),
+                    settings_path: "/tmp/t3/settings.json".into(),
+                    configured: false,
+                    configured_command: None,
+                },
+                ConnectAcpClientStatus {
+                    id: "zed".into(),
+                    display_name: "Zed".into(),
+                    settings_path: "/tmp/zed/settings.json".into(),
+                    configured: true,
+                    configured_command: Some("/opt/meh".into()),
+                },
+            ],
         },
         acp_agents: vec![ConnectAcpAgent {
             id: "gemini".into(),
@@ -460,6 +476,56 @@ fn acp_copy_test_and_remove() {
 }
 
 #[test]
+fn acp_auto_install_confirms_and_emits_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = hub(dir.path());
+    go_to(&mut state, ConnectTab::Acp, 0);
+
+    // Pressing `i` opens two-step confirmation for T3 Code auto-configuration.
+    key(&mut state, KeyCode::Char('i'));
+    assert!(matches!(
+        state.connect_ui.confirm,
+        Some(ConnectConfirm::InstallAcpClient {
+            ref client,
+            remove: false,
+            ..
+        }) if client == "t3-code"
+    ));
+    assert!(actions(&mut state).is_empty());
+    let rendered = render(&state, 140, 40);
+    assert!(rendered.contains("Auto-configure T3 Code"), "{rendered}");
+    key(&mut state, KeyCode::Char('y'));
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectInstallAcpClient {
+            client: "t3-code".into(),
+            remove: false,
+        }]
+    );
+
+    // Slash shortcut `/connect acp install zed` also requires confirmation.
+    key(&mut state, KeyCode::Esc);
+    run_command(&mut state, "/connect acp install zed");
+    actions(&mut state);
+    assert!(matches!(
+        state.connect_ui.confirm,
+        Some(ConnectConfirm::InstallAcpClient {
+            ref client,
+            remove: false,
+            ..
+        }) if client == "zed"
+    ));
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectInstallAcpClient {
+            client: "zed".into(),
+            remove: false,
+        }]
+    );
+}
+
+#[test]
 fn acp_agent_form_validates_and_emits() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = hub(dir.path());
@@ -824,7 +890,11 @@ fn completion_covers_every_level() {
     assert!(completions(&mut state, "/connect mcp remove ").is_empty());
     assert_eq!(
         completions(&mut state, "/connect acp "),
-        ["t3-code", "test"]
+        ["install", "remove", "t3-code", "test"]
+    );
+    assert_eq!(
+        completions(&mut state, "/connect acp install "),
+        ["t3-code", "zed"]
     );
     assert_eq!(
         completions(&mut state, "/connect remote "),

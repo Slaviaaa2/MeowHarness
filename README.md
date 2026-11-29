@@ -118,7 +118,7 @@ meh mcp serve
   - **Remotes (VPS / SSH)**: Hardened SSH remote registry (`BatchMode=yes`, `StrictHostKeyChecking=yes`, `Ask`/`ReadOnly`/`Allow` guardrails, and `SecretVault` redaction) exposed to agents via `remote_list` and `remote_exec`.
   ```bash
   meh connect mcp add playwright
-  meh connect acp t3-code
+  meh connect acp install t3-code --yes
   meh connect remote add prod deploy@example.com --mode read-only
   ```
 

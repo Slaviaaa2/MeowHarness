@@ -16,8 +16,8 @@ mod timeline;
 mod view;
 
 pub use connect_modal::{
-    ConnectAcpAgent, ConnectAcpBridge, ConnectMcpServer, ConnectMcpTarget, ConnectScope,
-    ConnectSnapshot, ConnectTestResult,
+    ConnectAcpAgent, ConnectAcpBridge, ConnectAcpClientStatus, ConnectMcpServer, ConnectMcpTarget,
+    ConnectScope, ConnectSnapshot, ConnectTestResult,
 };
 pub use dashboard::ConnectSection;
 pub use timeline::TimelineEntry;

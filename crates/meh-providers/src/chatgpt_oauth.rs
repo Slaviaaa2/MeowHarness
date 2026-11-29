@@ -54,25 +54,32 @@ pub fn load_or_create_host_id(
 /// A loopback-only OAuth callback listener; bind before showing the authorization URL.
 pub struct LoopbackListener {
     listener: std::net::TcpListener,
+    login_url: String,
     redirect_uri: String,
 }
 impl LoopbackListener {
     pub fn bind() -> Result<Self> {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
-        let redirect_uri = format!(
-            "http://127.0.0.1:{}/auth/callback",
-            listener.local_addr()?.port()
-        );
+        let port = listener.local_addr()?.port();
+        let login_url = format!("http://127.0.0.1:{port}/login");
+        let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
         Ok(Self {
             listener,
+            login_url,
             redirect_uri,
         })
+    }
+    /// Short local URL (`http://127.0.0.1:<port>/login`) that redirects the browser to the full
+    /// OpenAI OAuth authorization URL without line-wrapping or corrupting `redirect_uri`.
+    pub fn login_url(&self) -> &str {
+        &self.login_url
     }
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
     }
-    /// Wait for a single callback. A failed state, malformed request, or timeout aborts the attempt.
+    /// Wait for a single callback. Serves a 302 redirect on `/login` (and `/`) and ignores
+    /// benign browser requests like `/favicon.ico` while waiting for `/auth/callback?...`.
     pub fn receive(
         self,
         attempt: AuthorizationAttempt,
@@ -82,6 +89,7 @@ impl LoopbackListener {
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| MehError::Config("invalid callback timeout".into()))?;
+        let port = self.listener.local_addr()?.port();
         loop {
             match self.listener.accept() {
                 Ok((mut socket, peer)) => {
@@ -91,24 +99,47 @@ impl LoopbackListener {
                     socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
                     let mut line = String::new();
                     let mut reader = std::io::BufReader::new((&socket).take(8192));
-                    reader
-                        .read_line(&mut line)
-                        .map_err(|_| MehError::Config("invalid OAuth callback request".into()))?;
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        // Browsers often open speculative preconnect sockets and close them.
+                        continue;
+                    }
                     let mut parts = line.split_whitespace();
                     let method = parts.next();
                     let target = parts.next();
                     let version = parts.next();
-                    let valid = method == Some("GET")
-                        && version.is_some_and(|v| v == "HTTP/1.1" || v == "HTTP/1.0")
+                    let http_ok = version.is_some_and(|v| v == "HTTP/1.1" || v == "HTTP/1.0")
                         && parts.next().is_none();
+                    if http_ok && method == Some("GET") {
+                        match target {
+                            Some("/login") | Some("/") => {
+                                let location = attempt.authorization_url().as_str();
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                continue;
+                            }
+                            Some("/favicon.ico") | Some("/robots.txt") => {
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    } else if http_ok && method == Some("HEAD") {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        continue;
+                    }
+                    let valid = method == Some("GET") && http_ok;
                     let result = if valid {
                         match target {
                             Some(target) if target.starts_with("/auth/callback?") => attempt
-                                .validate_callback(&format!(
-                                    "http://127.0.0.1:{}{}",
-                                    self.listener.local_addr()?.port(),
-                                    target
-                                )),
+                                .validate_callback(&format!("http://127.0.0.1:{port}{target}")),
                             _ => Err(MehError::Config("invalid OAuth callback path".into())),
                         }
                     } else {
@@ -119,7 +150,13 @@ impl LoopbackListener {
                     } else {
                         "Sign-in failed. Return to the application."
                     };
-                    let _ = write!(socket, "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if result.is_ok() { "200 OK" } else { "400 Bad Request" }, message.len(), message);
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        if result.is_ok() { "200 OK" } else { "400 Bad Request" },
+                        message.len(),
+                        message
+                    );
                     return result;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1078,8 +1115,42 @@ mod tests {
             .into_owned()
             .collect();
         let port = listener.listener.local_addr().unwrap().port();
+        assert_eq!(
+            listener.login_url(),
+            format!("http://127.0.0.1:{port}/login")
+        );
+        let expected_auth_url = attempt.authorization_url().as_str().to_string();
         let state = params["state"].clone();
         let worker = std::thread::spawn(move || {
+            // 1. Browser hits short /login URL and receives 302 redirect to exact authorize URL.
+            let mut login_sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(login_sock, "GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut login_resp = String::new();
+            login_sock.read_to_string(&mut login_resp).unwrap();
+            assert!(
+                login_resp.starts_with("HTTP/1.1 302 Found\r\n"),
+                "{login_resp}"
+            );
+            assert!(
+                login_resp.contains(&format!("Location: {expected_auth_url}\r\n")),
+                "{login_resp}"
+            );
+
+            // 2. Browser requests /favicon.ico — must be ignored with 404 without aborting flow.
+            let mut fav_sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                fav_sock,
+                "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .unwrap();
+            let mut fav_resp = String::new();
+            fav_sock.read_to_string(&mut fav_resp).unwrap();
+            assert!(
+                fav_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "{fav_resp}"
+            );
+
+            // 3. OpenAI redirects back to /auth/callback with code & state.
             let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             write!(socket, "GET /auth/callback?code=code&client_id=issued&state={} HTTP/1.1\r\nHost: localhost\r\n\r\n", state).unwrap();
             let mut response = String::new();

@@ -16,8 +16,9 @@ use meh_protocol::{
     mcp_presets,
 };
 use meh_tui::{
-    dashboard::DashboardAction, ConnectAcpAgent, ConnectAcpBridge, ConnectMcpServer,
-    ConnectMcpTarget, ConnectScope, ConnectSection, ConnectSnapshot, ConnectTestResult,
+    dashboard::DashboardAction, ConnectAcpAgent, ConnectAcpBridge, ConnectAcpClientStatus,
+    ConnectMcpServer, ConnectMcpTarget, ConnectScope, ConnectSection, ConnectSnapshot,
+    ConnectTestResult,
 };
 use std::{
     io::Read,
@@ -201,10 +202,22 @@ pub(crate) fn build_snapshot(
         .collect();
     runtimes.sort_unstable();
     runtimes.dedup();
-    let binary = std::env::current_exe()
-        .and_then(|exe| exe.canonicalize())
-        .unwrap_or_else(|_| PathBuf::from("meh"));
+    let binary = meh_protocol::acp::preferred_meh_binary();
     let snippets = meh_protocol::acp::acp_client_snippets(&binary);
+    let clients = meh_protocol::acp::AcpClientTarget::ALL
+        .iter()
+        .filter_map(|&target| {
+            let path = target.default_settings_path()?;
+            let status = meh_protocol::acp::inspect_acp_client_config(target, &path);
+            Some(ConnectAcpClientStatus {
+                id: target.id().to_string(),
+                display_name: target.display_name().to_string(),
+                settings_path: clean(&status.settings_path.display().to_string()),
+                configured: status.configured,
+                configured_command: status.configured_command.map(|c| clean(&c)),
+            })
+        })
+        .collect();
     ConnectSnapshot {
         mcp_servers,
         runtimes: runtimes
@@ -222,6 +235,7 @@ pub(crate) fn build_snapshot(
             t3_code_snippet: snippets.t3_code,
             zed_snippet: snippets.zed,
             generic_snippet: snippets.generic,
+            clients,
         },
         acp_agents: config
             .providers
@@ -319,6 +333,50 @@ pub(crate) fn remove_mcp(
         "Removed MCP server '{name}' from {}",
         path.display()
     ))
+}
+
+pub(crate) fn install_acp_client(client: &str, remove: bool) -> Result<String> {
+    let target = meh_protocol::acp::AcpClientTarget::parse(client)
+        .context("unknown ACP client (expected `t3-code` or `zed`)")?;
+    let settings_path = target
+        .default_settings_path()
+        .context("could not determine default settings.json path for this client")?;
+    if remove {
+        if meh_protocol::acp::remove_acp_client_config(target, &settings_path)? {
+            Ok(format!(
+                "Removed Meow Harness from {} ({}). Restart {} to apply.",
+                target.display_name(),
+                settings_path.display(),
+                target.display_name()
+            ))
+        } else {
+            bail!(
+                "Meow Harness was not configured in {} ({}).",
+                target.display_name(),
+                settings_path.display()
+            );
+        }
+    } else {
+        let binary = meh_protocol::acp::preferred_meh_binary();
+        let outcome =
+            meh_protocol::acp::install_acp_client_config(target, &settings_path, &binary)?;
+        let verb = if outcome.updated {
+            "Updated"
+        } else {
+            "Configured"
+        };
+        let backup = outcome
+            .backup_path
+            .as_ref()
+            .map(|p| format!(" (backup: {})", p.display()))
+            .unwrap_or_default();
+        Ok(format!(
+            "{verb} {} in {}{backup}. Restart {} to use Meow Harness.",
+            target.display_name(),
+            outcome.settings_path.display(),
+            target.display_name()
+        ))
+    }
 }
 
 pub(crate) fn add_acp_agent(
@@ -649,9 +707,22 @@ pub(crate) fn summary_text(snapshot: &ConnectSnapshot, section: ConnectSection) 
         let mut lines = vec![
             "ACP (T3 Code)".to_string(),
             format!("  bridge: {} --acp", clean(&bridge.binary_path)),
-            format!("T3 Code:\n{}", bridge.t3_code_snippet),
-            format!("Zed:\n{}", bridge.zed_snippet),
         ];
+        for client in &bridge.clients {
+            lines.push(format!(
+                "  client {} — {} ({})",
+                client.display_name,
+                if client.configured {
+                    "✓ configured"
+                } else {
+                    "not configured"
+                },
+                clean(&client.settings_path)
+            ));
+        }
+        lines.push("  auto-configure: /connect acp install t3-code (or zed)".into());
+        lines.push(format!("T3 Code:\n{}", bridge.t3_code_snippet));
+        lines.push(format!("Zed:\n{}", bridge.zed_snippet));
         if snapshot.acp_agents.is_empty() {
             lines.push("  (no outbound ACP agents)".into());
         }

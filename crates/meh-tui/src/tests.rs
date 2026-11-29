@@ -1073,8 +1073,8 @@ fn model_picker_categorizes_shows_pricing_and_scrolls_on_small_viewport() {
     assert!(initial.contains("$3/$15"), "{initial}");
     assert!(initial.contains("Input:  $3"), "{initial}");
 
-    // Initial selection starts on active `claude:claude-sonnet-4-6` (index 1); 22 downs land on `big:m-18`.
-    for _ in 0..22 {
+    // Initial selection starts on active `claude:claude-sonnet-4-6` (prepended at index 0); 23 downs land on `big:m-18`.
+    for _ in 0..23 {
         state.handle_key(KeyCode::Down, KeyModifiers::NONE, small);
     }
     let scrolled = text(draw(&mut term, &state));

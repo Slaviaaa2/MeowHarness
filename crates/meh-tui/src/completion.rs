@@ -420,8 +420,14 @@ fn connect_candidates(
             names
         }
         ["acp"] => fixed(&[
+            ("install", "Auto-configure T3 Code or Zed", true),
+            ("remove", "Remove Meow Harness from T3 Code or Zed", true),
             ("t3-code", "Show client configuration", false),
             ("test", "Run the ACP handshake test", false),
+        ]),
+        ["acp", "install" | "remove"] => fixed(&[
+            ("t3-code", "T3 Code (~/.t3/userdata/settings.json)", false),
+            ("zed", "Zed (~/.config/zed/settings.json)", false),
         ]),
         ["remote"] => fixed(&[
             ("list", "List remotes", false),

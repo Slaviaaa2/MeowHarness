@@ -409,7 +409,7 @@ Aliases: `/conn`, `/integrations`.
 - `/connect` — Open the 3-tab Connector Hub modal (see [TUI Design](./TUI_DESIGN.md#38-connect--connector-hub-3-tab-modal)).
 - `/connect list` — Summarize configured MCP servers, ACP agents, and remotes.
 - `/connect mcp [list|add <preset>|remove <name>]` — List MCP connectors, or open the modal with the 2-step confirmation pre-opened to add `<preset>` or remove `<name>` (nothing is written without confirming).
-- `/connect acp [t3-code|test]` — Show the T3 Code / Zed `meh --acp` config snippet or run a live ACP v1 `initialize` handshake test.
+- `/connect acp [t3-code|test|install <t3-code|zed>|remove <t3-code|zed>]` — Show T3 Code / Zed `meh --acp` config, run a live ACP v1 `initialize` handshake test, or open the 2-step confirmation to auto-configure / remove `meh` in T3 Code (`~/.t3/userdata/settings.json`) or Zed (`~/.config/zed/settings.json`).
 - `/connect remote [list|test <id>|remove <id>]` — List remotes, run a live SSH `BatchMode` connectivity test, or open the 2-step remove confirmation.
 
 ### CLI (`meh connect`)
@@ -420,6 +420,7 @@ meh connect mcp catalog
 meh connect mcp add <PRESET> [--project] [--install] [--yes] [--url <URL>] [--root <DIR>]
 meh connect mcp add-custom <NAME> (--command <CMD> [--arg <ARG>...] | --url <URL>) [--project]
 meh connect mcp remove <NAME> [--project] --yes
+meh connect acp install <t3-code|zed> [--path <SETTINGS_JSON>] [--remove] [--yes] [--no-test]
 meh connect acp t3-code [--json] [--test]
 meh connect acp test [--in-process]
 meh connect remote list [--json]
@@ -429,7 +430,8 @@ meh connect remote remove <ID> --yes
 ```
 
 - `meh connect mcp add`: prints the exact server command before writing; `--install` requires `--yes` in non-interactive use; `--url` applies only to `unity` (HTTP bridge); `--root` overrides the workspace root for `filesystem`.
-- `meh connect acp test` (and `acp t3-code --test`): runs a real ACP v1 `initialize` handshake by spawning `meh --acp` (15 s timeout); `--in-process` tests the built-in ACP server without spawning a process.
+- `meh connect acp install <t3-code|zed>`: atomically merges Meow Harness (`meh --acp`) into the client's `settings.json` (creating a `.bak` backup and preserving all other providers/keys) and runs a live ACP handshake check. Pass `--remove --yes` to uninstall cleanly.
+- `meh connect acp test` (and `acp t3-code --test`): runs a real ACP v1 `initialize` handshake by spawning `meh --acp` (15 s timeout); `--in-process` tests the built-in ACP server without spawning a process. `meh --acp` advertises all enabled providers' models via ACP v1 `SessionConfigOptionCategory::Model` (`session/new` & `session/set_config_option`).
 - `meh connect remote add` writes to the global `~/.meh/config.toml`; passwords and passphrases are never accepted (use SSH keys / `ssh-agent`).
 
 ### Curated MCP Connector Catalog

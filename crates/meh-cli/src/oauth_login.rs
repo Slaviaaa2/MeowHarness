@@ -16,10 +16,48 @@ use std::{
 
 const PROVIDER_ID: &str = "chatgpt";
 
+/// Best-effort launch of the user's system browser for a local loopback OAuth login URL.
+/// Returns `true` if a launcher process was spawned.
+pub fn try_open_browser(url: &str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") {
+        return false;
+    }
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 /// The URL is shown locally to the user; callback codes and tokens are never printed.
 pub fn login() -> Result<()> {
-    login_with(|url| {
-        println!("Open this link in your browser to sign in with ChatGPT:\n{url}");
+    login_with(|url, opened| {
+        if opened {
+            println!(
+                "Opened your browser to sign in with ChatGPT.\nIf it did not open, visit:\n{url}"
+            );
+        } else {
+            println!("Open this link in your browser to sign in with ChatGPT:\n{url}");
+        }
         println!("Waiting up to five minutes for the local callback...");
         io::stdout().flush()?;
         Ok(())
@@ -28,9 +66,9 @@ pub fn login() -> Result<()> {
     Ok(())
 }
 
-/// Display the authorization URL in the caller's UI, then receive the callback.
-/// The caller must run this function away from an interactive UI thread.
-pub fn login_with(show_url: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+/// Display the short loopback login URL in the caller's UI (and best-effort open the browser),
+/// then receive the callback. The caller must run this function away from an interactive UI thread.
+pub fn login_with(show_url: impl FnOnce(&str, bool) -> Result<()>) -> Result<()> {
     let dir = meh_config::global_meh_dir();
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new()
@@ -45,7 +83,9 @@ pub fn login_with(show_url: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     let host_id = load_or_create_host_id(&credentials, &dir)?;
     let listener = LoopbackListener::bind()?;
     let attempt = AuthorizationAttempt::new(listener.redirect_uri(), &host_id, None)?;
-    show_url(attempt.authorization_url().as_str())?;
+    let login_url = listener.login_url().to_string();
+    let opened = try_open_browser(&login_url);
+    show_url(&login_url, opened)?;
     let callback = listener.receive(attempt, Duration::from_secs(300))?;
     let account = callback.exchange_and_store(&credentials, PROVIDER_ID, None)?;
     if !account.plan_usage_enabled {

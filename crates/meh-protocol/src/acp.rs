@@ -1,7 +1,8 @@
 //! ACP v1 stdio bridge; session state and model routing are owned by the host.
 use agent_client_protocol::v1::schema::{
     ContentChunk, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, SessionNotification, SessionUpdate, StopReason,
+    PromptRequest, PromptResponse, SessionConfigOption, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
 };
 use agent_client_protocol::{Agent, Stdio};
 use std::sync::{
@@ -22,6 +23,17 @@ pub trait Backend: Send + Sync + 'static {
     ) -> anyhow::Result<String> {
         self.prompt(request)
     }
+    /// Return ACP v1 session configuration options (such as the selectable model list) for `session_id`.
+    fn session_config_options(&self, _session_id: &str) -> Vec<SessionConfigOption> {
+        Vec::new()
+    }
+    /// Apply a client-initiated `session/set_config_option` change and return the refreshed options.
+    fn set_session_config_option(
+        &self,
+        _request: SetSessionConfigOptionRequest,
+    ) -> anyhow::Result<Vec<SessionConfigOption>> {
+        anyhow::bail!("session configuration options are not supported")
+    }
 }
 
 /// One-time approval callback supplied by the ACP connection.
@@ -38,6 +50,7 @@ pub async fn serve(
     transport: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
 ) -> agent_client_protocol::Result<()> {
     let sessions = backend.clone();
+    let config_options_backend = backend.clone();
     let prompts = backend;
     Agent
         .v1()
@@ -52,8 +65,32 @@ pub async fn serve(
             async move |request: NewSessionRequest, responder, _| match sessions
                 .new_session(request)
             {
-                Ok(id) => responder.respond(NewSessionResponse::new(id)),
+                Ok(id) => {
+                    let options = sessions.session_config_options(&id);
+                    let mut response = NewSessionResponse::new(id);
+                    if !options.is_empty() {
+                        response = response.config_options(options);
+                    }
+                    responder.respond(response)
+                }
                 Err(error) => responder.respond_with_internal_error(error),
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest, responder, _| {
+                let backend = config_options_backend.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    backend.set_session_config_option(request)
+                })
+                .await;
+                match result {
+                    Ok(Ok(options)) => {
+                        responder.respond(SetSessionConfigOptionResponse::new(options))
+                    }
+                    Ok(Err(error)) => responder.respond_with_internal_error(error),
+                    Err(error) => responder.respond_with_internal_error(error),
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -334,6 +371,178 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&snippets.generic).unwrap();
         assert_eq!(value["command"], "/tmp/a\"b");
         assert_eq!(value["args"][0], "--acp");
+        let t3: serde_json::Value = serde_json::from_str(&snippets.t3_code).unwrap();
+        assert_eq!(t3["providerInstances"]["meh"]["driver"], "acpRegistry");
+        assert_eq!(
+            t3["providerInstances"]["meh"]["config"]["commandPath"],
+            "/tmp/a\"b"
+        );
+    }
+
+    #[test]
+    fn acp_client_config_install_update_and_remove_preserves_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let t3_settings = dir.path().join("t3-settings.json");
+        std::fs::write(
+            &t3_settings,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "theme": "dark",
+                "providerInstances": {
+                    "codex": { "driver": "codex", "enabled": true }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let before = inspect_acp_client_config(AcpClientTarget::T3Code, &t3_settings);
+        assert!(before.settings_exists);
+        assert!(!before.configured);
+
+        let bin = std::path::Path::new("/home/user/.local/bin/meh");
+        let outcome =
+            install_acp_client_config(AcpClientTarget::T3Code, &t3_settings, bin).unwrap();
+        assert!(!outcome.updated);
+        assert!(outcome.backup_path.as_ref().is_some_and(|p| p.is_file()));
+
+        let after = inspect_acp_client_config(AcpClientTarget::T3Code, &t3_settings);
+        assert!(after.configured);
+        assert_eq!(
+            after.configured_command.as_deref(),
+            Some("/home/user/.local/bin/meh")
+        );
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&t3_settings).unwrap()).unwrap();
+        assert_eq!(raw["theme"], "dark");
+        assert_eq!(raw["providerInstances"]["codex"]["driver"], "codex");
+        assert_eq!(raw["providerInstances"]["meh"]["driver"], "acpRegistry");
+        assert_eq!(raw["providerInstances"]["meh"]["config"]["source"], "local");
+        assert_eq!(
+            raw["providerInstances"]["meh"]["config"]["commandArgs"][0],
+            "--acp"
+        );
+
+        // Second install reports `updated == true`.
+        let second = install_acp_client_config(AcpClientTarget::T3Code, &t3_settings, bin).unwrap();
+        assert!(second.updated);
+
+        // Remove drops only `meh` and preserves `codex` & `theme`.
+        assert!(remove_acp_client_config(AcpClientTarget::T3Code, &t3_settings).unwrap());
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&t3_settings).unwrap()).unwrap();
+        assert_eq!(cleaned["theme"], "dark");
+        assert_eq!(cleaned["providerInstances"]["codex"]["driver"], "codex");
+        assert!(cleaned["providerInstances"].get("meh").is_none());
+        assert!(!remove_acp_client_config(AcpClientTarget::T3Code, &t3_settings).unwrap());
+
+        // Zed install into a brand-new settings file creates parent directories and writes cleanly.
+        let zed_settings = dir.path().join("zed").join("settings.json");
+        let zed_out = install_acp_client_config(AcpClientTarget::Zed, &zed_settings, bin).unwrap();
+        assert!(!zed_out.updated);
+        assert!(zed_out.backup_path.is_none());
+        let zed_status = inspect_acp_client_config(AcpClientTarget::Zed, &zed_settings);
+        assert!(zed_status.configured);
+        assert_eq!(
+            zed_status.configured_command.as_deref(),
+            Some("/home/user/.local/bin/meh")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_exposes_and_updates_config_options() -> anyhow::Result<()> {
+        use agent_client_protocol::v1::schema::{
+            SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOption,
+            SessionConfigSelectOptions,
+        };
+        struct ConfigurableBackend(std::sync::Mutex<String>);
+        impl Backend for ConfigurableBackend {
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
+                Ok("cfg-session".into())
+            }
+            fn prompt(&self, _: PromptRequest) -> anyhow::Result<String> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn session_config_options(&self, _: &str) -> Vec<SessionConfigOption> {
+                let current = self.0.lock().unwrap().clone();
+                vec![SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    current,
+                    vec![
+                        SessionConfigSelectOption::new("p:m1", "Model One"),
+                        SessionConfigSelectOption::new("p:m2", "Model Two"),
+                    ],
+                )
+                .category(SessionConfigOptionCategory::Model)]
+            }
+            fn set_session_config_option(
+                &self,
+                request: SetSessionConfigOptionRequest,
+            ) -> anyhow::Result<Vec<SessionConfigOption>> {
+                assert_eq!(request.config_id.to_string(), "model");
+                let next = request
+                    .value
+                    .as_value_id()
+                    .ok_or_else(|| anyhow::anyhow!("expected value id"))?
+                    .to_string();
+                *self.0.lock().unwrap() = next;
+                Ok(self.session_config_options(&request.session_id.to_string()))
+            }
+        }
+        let backend = Arc::new(ConfigurableBackend(std::sync::Mutex::new("p:m1".into())));
+        let (server, client) = Channel::duplex();
+        let server_future = serve(backend, server);
+        let client_future =
+            Client
+                .v1()
+                .connect_with(client, |connection: ConnectionTo<Agent>| async move {
+                    connection
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let session = connection
+                        .send_request(NewSessionRequest::new("/tmp"))
+                        .block_task()
+                        .await?;
+                    let options = session.config_options.expect("model options");
+                    assert_eq!(options.len(), 1);
+                    assert_eq!(
+                        options[0].category,
+                        Some(SessionConfigOptionCategory::Model)
+                    );
+                    match &options[0].kind {
+                        SessionConfigKind::Select(select) => {
+                            assert_eq!(select.current_value.to_string(), "p:m1");
+                            match &select.options {
+                                SessionConfigSelectOptions::Ungrouped(items) => {
+                                    assert_eq!(items.len(), 2);
+                                }
+                                _ => panic!("expected ungrouped"),
+                            }
+                        }
+                        _ => panic!("expected select"),
+                    }
+                    let updated = connection
+                        .send_request(SetSessionConfigOptionRequest::new(
+                            session.session_id,
+                            "model",
+                            "p:m2",
+                        ))
+                        .block_task()
+                        .await?;
+                    match &updated.config_options[0].kind {
+                        SessionConfigKind::Select(select) => {
+                            assert_eq!(select.current_value.to_string(), "p:m2");
+                        }
+                        _ => panic!("expected select"),
+                    }
+                    Ok(())
+                });
+        let (server_result, client_result) = tokio::join!(server_future, client_future);
+        client_result?;
+        server_result?;
+        Ok(())
     }
     #[tokio::test]
     async fn initialize_session_and_prompt() -> agent_client_protocol::Result<()> {
@@ -594,14 +803,323 @@ pub struct AcpClientSnippets {
     pub zed: String,
     pub generic: String,
 }
-pub fn acp_client_snippets(binary: &std::path::Path) -> AcpClientSnippets {
+
+/// Supported desktop/editor ACP clients that Meow Harness can auto-configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpClientTarget {
+    T3Code,
+    Zed,
+}
+
+impl AcpClientTarget {
+    pub const ALL: [Self; 2] = [Self::T3Code, Self::Zed];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::T3Code => "t3-code",
+            Self::Zed => "zed",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::T3Code => "T3 Code",
+            Self::Zed => "Zed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
+            "zed" => Some(Self::Zed),
+            _ => None,
+        }
+    }
+
+    /// Default settings file path for this client on the current machine.
+    pub fn default_settings_path(self) -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
+        match self {
+            Self::T3Code => {
+                if let Some(t3_home) = std::env::var_os("T3_HOME").filter(|v| !v.is_empty()) {
+                    return Some(
+                        std::path::PathBuf::from(t3_home)
+                            .join("userdata")
+                            .join("settings.json"),
+                    );
+                }
+                home.map(|h| h.join(".t3").join("userdata").join("settings.json"))
+            }
+            Self::Zed => {
+                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                    return Some(
+                        std::path::PathBuf::from(xdg)
+                            .join("zed")
+                            .join("settings.json"),
+                    );
+                }
+                home.map(|h| h.join(".config").join("zed").join("settings.json"))
+            }
+        }
+    }
+}
+
+/// Current installation state of Meow Harness inside an external ACP client's settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpClientStatus {
+    pub target: AcpClientTarget,
+    pub settings_path: std::path::PathBuf,
+    pub settings_exists: bool,
+    pub configured: bool,
+    pub configured_command: Option<String>,
+}
+
+/// Outcome of writing or updating an external ACP client's configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpInstallOutcome {
+    pub target: AcpClientTarget,
+    pub settings_path: std::path::PathBuf,
+    pub backup_path: Option<std::path::PathBuf>,
+    pub command_path: std::path::PathBuf,
+    pub updated: bool,
+}
+
+/// Resolve the preferred `meh` binary path for external ACP clients.
+/// Prefers an installed `~/.local/bin/meh` over a transient `target/{debug,release}/meh` build.
+pub fn preferred_meh_binary() -> std::path::PathBuf {
+    let current = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .unwrap_or_else(|_| std::path::PathBuf::from("meh"));
+    let current_str = current.to_string_lossy();
+    let looks_like_build_artifact = current_str.contains("/target/debug/")
+        || current_str.contains("/target/release/")
+        || current_str.contains("\\target\\debug\\")
+        || current_str.contains("\\target\\release\\");
+    if looks_like_build_artifact {
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let installed = home.join(".local").join("bin").join("meh");
+            if installed.is_file() {
+                return installed;
+            }
+        }
+    }
+    current
+}
+
+fn t3_code_provider_instance_value(binary: &std::path::Path) -> serde_json::Value {
     let command = binary.to_string_lossy();
-    let generic = serde_json::json!({"command": command, "args": ["--acp"], "env": {}});
+    serde_json::json!({
+        "driver": "acpRegistry",
+        "displayName": "Meow Harness",
+        "enabled": true,
+        "usageAccess": "allowed",
+        "config": {
+            "source": "local",
+            "commandPath": command,
+            "commandArgs": ["--acp"]
+        }
+    })
+}
+
+fn zed_agent_server_value(binary: &std::path::Path) -> serde_json::Value {
+    let command = binary.to_string_lossy();
+    serde_json::json!({
+        "command": command,
+        "args": ["--acp"],
+        "env": {}
+    })
+}
+
+pub fn acp_client_snippets(binary: &std::path::Path) -> AcpClientSnippets {
+    let generic = zed_agent_server_value(binary);
     AcpClientSnippets {
-        t3_code: serde_json::to_string_pretty(&serde_json::json!({"name": "Meow Harness (meh)", "kind": "acp", "command": command, "args": ["--acp"]})).unwrap(),
-        zed: serde_json::to_string_pretty(&serde_json::json!({"agent_servers": {"Meow Harness": generic}})).unwrap(),
+        t3_code: serde_json::to_string_pretty(&serde_json::json!({
+            "providerInstances": {
+                "meh": t3_code_provider_instance_value(binary)
+            }
+        }))
+        .unwrap(),
+        zed: serde_json::to_string_pretty(&serde_json::json!({
+            "agent_servers": {
+                "Meow Harness": generic
+            }
+        }))
+        .unwrap(),
         generic: serde_json::to_string_pretty(&generic).unwrap(),
     }
+}
+
+/// Inspect whether `settings_path` already configures Meow Harness as an ACP provider/server.
+pub fn inspect_acp_client_config(
+    target: AcpClientTarget,
+    settings_path: &std::path::Path,
+) -> AcpClientStatus {
+    let settings_exists = settings_path.is_file();
+    let parsed = settings_exists
+        .then(|| std::fs::read_to_string(settings_path).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let configured_command = parsed.as_ref().and_then(|root| match target {
+        AcpClientTarget::T3Code => root
+            .get("providerInstances")
+            .and_then(|v| v.get("meh"))
+            .and_then(|entry| {
+                entry
+                    .get("config")
+                    .and_then(|c| c.get("commandPath"))
+                    .and_then(|s| s.as_str())
+                    .or_else(|| entry.get("command").and_then(|s| s.as_str()))
+            })
+            .map(ToOwned::to_owned),
+        AcpClientTarget::Zed => root
+            .get("agent_servers")
+            .and_then(|v| v.get("Meow Harness"))
+            .and_then(|entry| entry.get("command"))
+            .and_then(|s| s.as_str())
+            .map(ToOwned::to_owned),
+    });
+    AcpClientStatus {
+        target,
+        settings_path: settings_path.to_path_buf(),
+        settings_exists,
+        configured: configured_command.is_some(),
+        configured_command,
+    }
+}
+
+fn read_json_object_or_empty(
+    path: &std::path::Path,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    if !path.exists() {
+        return Ok(serde_json::Map::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        anyhow::anyhow!(
+            "{} is not valid JSON (refusing to overwrite): {err}",
+            path.display()
+        )
+    })?;
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "{} must contain a top-level JSON object (refusing to overwrite)",
+            path.display()
+        ),
+    }
+}
+
+fn backup_and_write_json_atomic(
+    path: &std::path::Path,
+    root: &serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let backup_path = if path.is_file() {
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let bak = std::path::PathBuf::from(bak);
+        std::fs::copy(path, &bak)?;
+        Some(bak)
+    } else {
+        None
+    };
+    let serialized = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::Value::Object(root.clone()))?
+    );
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let tmp = parent.join(format!(".{file_name}.meh-tmp-{}", std::process::id()));
+    std::fs::write(&tmp, serialized)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(backup_path)
+}
+
+/// Automatically merge the Meow Harness ACP entry into `settings_path`, creating a `.bak` backup
+/// of any existing file and preserving all other keys and providers untouched.
+pub fn install_acp_client_config(
+    target: AcpClientTarget,
+    settings_path: &std::path::Path,
+    binary: &std::path::Path,
+) -> anyhow::Result<AcpInstallOutcome> {
+    let mut root = read_json_object_or_empty(settings_path)?;
+    let updated = match target {
+        AcpClientTarget::T3Code => {
+            let entry = root
+                .entry("providerInstances".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let instances = entry.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: `providerInstances` is not a JSON object",
+                    settings_path.display()
+                )
+            })?;
+            instances
+                .insert("meh".to_string(), t3_code_provider_instance_value(binary))
+                .is_some()
+        }
+        AcpClientTarget::Zed => {
+            let entry = root
+                .entry("agent_servers".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let servers = entry.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: `agent_servers` is not a JSON object",
+                    settings_path.display()
+                )
+            })?;
+            servers
+                .insert("Meow Harness".to_string(), zed_agent_server_value(binary))
+                .is_some()
+        }
+    };
+    let backup_path = backup_and_write_json_atomic(settings_path, &root)?;
+    Ok(AcpInstallOutcome {
+        target,
+        settings_path: settings_path.to_path_buf(),
+        backup_path,
+        command_path: binary.to_path_buf(),
+        updated,
+    })
+}
+
+/// Remove only the Meow Harness ACP entry from `settings_path`, creating a `.bak` backup first.
+/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if none was present.
+pub fn remove_acp_client_config(
+    target: AcpClientTarget,
+    settings_path: &std::path::Path,
+) -> anyhow::Result<bool> {
+    if !settings_path.is_file() {
+        return Ok(false);
+    }
+    let mut root = read_json_object_or_empty(settings_path)?;
+    let removed = match target {
+        AcpClientTarget::T3Code => root
+            .get_mut("providerInstances")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|instances| instances.remove("meh"))
+            .is_some(),
+        AcpClientTarget::Zed => root
+            .get_mut("agent_servers")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|servers| servers.remove("Meow Harness"))
+            .is_some(),
+    };
+    if !removed {
+        return Ok(false);
+    }
+    backup_and_write_json_atomic(settings_path, &root)?;
+    Ok(true)
 }
 
 pub async fn handshake_transport(

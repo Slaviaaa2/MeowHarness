@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "/connect [list | mcp [list|add <preset>|remove <name>] | \
-acp [t3-code|test] | remote [list|test <id>|remove <id>]]";
+acp [t3-code|test|install <t3-code|zed>|remove <t3-code|zed>] | remote [list|test <id>|remove <id>]]";
 
 /// Target `mcp.json` for a connector change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,13 +64,24 @@ pub struct ConnectAcpAgent {
     pub enabled: bool,
 }
 
-/// Ready-to-paste client configuration for `meh --acp`.
+/// Status of an external ACP client's settings file (e.g. T3 Code or Zed).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectAcpClientStatus {
+    pub id: String,
+    pub display_name: String,
+    pub settings_path: String,
+    pub configured: bool,
+    pub configured_command: Option<String>,
+}
+
+/// Ready-to-paste client configuration and auto-install status for `meh --acp`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnectAcpBridge {
     pub binary_path: String,
     pub t3_code_snippet: String,
     pub zed_snippet: String,
     pub generic_snippet: String,
+    pub clients: Vec<ConnectAcpClientStatus>,
 }
 
 /// Everything the connector hub displays, pushed by the runtime.
@@ -175,6 +186,13 @@ pub(crate) enum ConnectConfirm {
     },
     RemoveAcp {
         id: String,
+    },
+    InstallAcpClient {
+        client: String,
+        display_name: String,
+        settings_path: String,
+        binary_path: String,
+        remove: bool,
     },
     RemoveRemote {
         id: String,
@@ -500,9 +518,54 @@ fn post_snippets(app: &mut AppState) {
     );
 }
 
+fn ask_acp_client_change(app: &mut AppState, client_id: &str, remove: bool) {
+    let existing = app
+        .connect
+        .acp_bridge
+        .clients
+        .iter()
+        .find(|c| c.id == client_id);
+    if remove && existing.is_some_and(|c| !c.configured) {
+        let name = existing
+            .map(|c| c.display_name.as_str())
+            .unwrap_or(client_id);
+        note(app, false, format!("{name} is not configured yet."));
+        return;
+    }
+    let (display_name, settings_path) = match existing {
+        Some(c) => (c.display_name.clone(), c.settings_path.clone()),
+        None => match client_id {
+            "t3-code" => (
+                "T3 Code".to_string(),
+                "~/.t3/userdata/settings.json".to_string(),
+            ),
+            "zed" => ("Zed".to_string(), "~/.config/zed/settings.json".to_string()),
+            other => (other.to_string(), "settings.json".to_string()),
+        },
+    };
+    let binary_path = if app.connect.acp_bridge.binary_path.is_empty() {
+        "meh".to_string()
+    } else {
+        app.connect.acp_bridge.binary_path.clone()
+    };
+    ask(
+        app,
+        ConnectConfirm::InstallAcpClient {
+            client: client_id.to_string(),
+            display_name,
+            settings_path,
+            binary_path,
+            remove,
+        },
+    );
+}
+
 fn handle_acp_key(app: &mut AppState, key: KeyCode) {
     let selected = app.connect_ui.selected;
     match key {
+        KeyCode::Char('i') => ask_acp_client_change(app, "t3-code", false),
+        KeyCode::Char('z') => ask_acp_client_change(app, "zed", false),
+        KeyCode::Char('u') => ask_acp_client_change(app, "t3-code", true),
         KeyCode::Char('t') => {
             if !start_acp_test(app) {
                 note(app, false, "ACP handshake test is already running.");
@@ -696,6 +759,23 @@ fn accept_confirm(app: &mut AppState) {
         ConnectConfirm::RemoveAcp { id } => {
             let pending = format!("Removing ACP agent {id}…");
             dispatch(app, DashboardAction::ConnectRemoveAcpAgent { id }, pending);
+        }
+        ConnectConfirm::InstallAcpClient {
+            client,
+            display_name,
+            remove,
+            ..
+        } => {
+            let pending = if remove {
+                format!("Removing Meow Harness from {display_name}…")
+            } else {
+                format!("Configuring {display_name} for meh --acp…")
+            };
+            dispatch(
+                app,
+                DashboardAction::ConnectInstallAcpClient { client, remove },
+                pending,
+            );
         }
         ConnectConfirm::RemoveRemote { id } => {
             let pending = format!("Removing remote {id}…");
@@ -944,6 +1024,16 @@ pub(crate) fn run_slash(app: &mut AppState, raw: &str, args: &str) {
             }
         }
         ["acp"] | ["acp", "t3-code"] => show(app, ConnectSection::Acp),
+        ["acp", "install", client] if matches!(*client, "t3-code" | "t3code" | "t3" | "zed") => {
+            let canonical = if *client == "zed" { "zed" } else { "t3-code" };
+            open(app, ConnectTab::Acp);
+            ask_acp_client_change(app, canonical, false);
+        }
+        ["acp", "remove", client] if matches!(*client, "t3-code" | "t3code" | "t3" | "zed") => {
+            let canonical = if *client == "zed" { "zed" } else { "t3-code" };
+            open(app, ConnectTab::Acp);
+            ask_acp_client_change(app, canonical, true);
+        }
         ["acp", "test"] => {
             app.timeline.push(TimelineEntry::User(raw.to_string()));
             let message = if start_acp_test(app) {

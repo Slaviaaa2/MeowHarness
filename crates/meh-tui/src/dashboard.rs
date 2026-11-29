@@ -93,6 +93,10 @@ pub enum DashboardAction {
     },
     ConnectReconnectMcp,
     TestAcpBridge,
+    ConnectInstallAcpClient {
+        client: String,
+        remove: bool,
+    },
     ConnectAddAcpAgent {
         id: String,
         command: String,

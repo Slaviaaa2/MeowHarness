@@ -136,7 +136,52 @@ pub struct CatalogEntry {
 }
 
 const CATALOG: &[CatalogEntry] = &[
-    // Anthropic / Claude
+    // Anthropic / Claude (late 2026)
+    CatalogEntry {
+        canonical_id: "claude-opus-5-5",
+        match_prefixes: &["claude-opus-5-5", "claude-opus-5.5"],
+        display_name: "Claude Opus 5.5",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(4.0, 20.0, Some(0.20), Some(5.0)),
+        summary: "Anthropic flagship reasoning, orchestration & coding model",
+    },
+    CatalogEntry {
+        canonical_id: "claude-sonnet-5-5",
+        match_prefixes: &["claude-sonnet-5-5", "claude-sonnet-5.5"],
+        display_name: "Claude Sonnet 5.5",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(2.0, 10.0, Some(0.20), Some(2.50)),
+        summary: "Balanced everyday coding & agentic Claude 5.5 model",
+    },
+    CatalogEntry {
+        canonical_id: "claude-fable-5-2",
+        match_prefixes: &["claude-fable-5-2", "claude-fable-5.2"],
+        display_name: "Claude Fable 5.2",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(8.0, 40.0, Some(0.20), Some(10.0)),
+        summary: "Anthropic high-depth creative & frontier reasoning model",
+    },
+    CatalogEntry {
+        canonical_id: "claude-haiku-5-5",
+        match_prefixes: &["claude-haiku-5-5", "claude-haiku-5.5"],
+        display_name: "Claude Haiku 5.5",
+        context_window: 200_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(0.10, 0.50, Some(0.01), Some(0.125)),
+        summary: "Ultra-fast, low-cost Claude 5.5 model for quick tasks",
+    },
+    // Anthropic / Claude (previous generation)
     CatalogEntry {
         canonical_id: "claude-opus-4-6",
         match_prefixes: &["claude-opus-4-6", "claude-opus-4.6"],
@@ -252,7 +297,52 @@ const CATALOG: &[CatalogEntry] = &[
         pricing: ModelPricing::new(0.80, 4.0, Some(0.08), Some(1.0)),
         summary: "Fast legacy Haiku model",
     },
-    // OpenAI / Codex / ChatGPT
+    // OpenAI / Codex / ChatGPT (late 2026)
+    CatalogEntry {
+        canonical_id: "gpt-6.2-astra",
+        match_prefixes: &["gpt-6.2-astra"],
+        display_name: "GPT-6.2 Astra",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(8.0, 40.0, Some(0.40), None),
+        summary: "OpenAI frontier deep-reasoning & architecture model",
+    },
+    CatalogEntry {
+        canonical_id: "gpt-6.2-sol",
+        match_prefixes: &["gpt-6.2-sol"],
+        display_name: "GPT-6.2 Sol",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(2.0, 10.0, Some(0.10), None),
+        summary: "OpenAI flagship everyday coding & agentic model",
+    },
+    CatalogEntry {
+        canonical_id: "gpt-6.1-terra",
+        match_prefixes: &["gpt-6.1-terra"],
+        display_name: "GPT-6.1 Terra",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(1.0, 5.0, Some(0.05), None),
+        summary: "High-efficiency OpenAI software engineering workhorse",
+    },
+    CatalogEntry {
+        canonical_id: "gpt-6-luna",
+        match_prefixes: &["gpt-6-luna"],
+        display_name: "GPT-6 Luna",
+        context_window: 400_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(0.10, 0.50, Some(0.01), None),
+        summary: "Fast, ultra-low-cost GPT-6 worker model",
+    },
+    // OpenAI / Codex / ChatGPT (previous generation)
     CatalogEntry {
         canonical_id: "gpt-5.4",
         match_prefixes: &["gpt-5.4"],
@@ -451,7 +541,63 @@ const CATALOG: &[CatalogEntry] = &[
         pricing: ModelPricing::new(1.50, 6.0, Some(0.375), None),
         summary: "CLI-tuned Codex mini reasoning model",
     },
-    // Google Gemini
+    // Google Gemini (late 2026)
+    CatalogEntry {
+        canonical_id: "gemini-4-carbon",
+        match_prefixes: &["gemini-4-carbon"],
+        display_name: "Gemini 4 Carbon",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(4.0, 20.0, Some(0.20), None),
+        summary: "Google frontier reasoning & 1M-context architecture model",
+    },
+    CatalogEntry {
+        canonical_id: "gemini-4-neon",
+        match_prefixes: &["gemini-4-neon"],
+        display_name: "Gemini 4 Neon",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(3.0, 15.0, Some(0.15), None),
+        summary: "Google flagship multimodal & agentic coding model",
+    },
+    CatalogEntry {
+        canonical_id: "gemini-4-argon",
+        match_prefixes: &["gemini-4-argon"],
+        display_name: "Gemini 4 Argon",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(2.0, 10.0, Some(0.10), None),
+        summary: "Balanced 1M-context Gemini 4 coding model",
+    },
+    CatalogEntry {
+        canonical_id: "gemini-4-hydrogen",
+        match_prefixes: &["gemini-4-hydrogen"],
+        display_name: "Gemini 4 Hydrogen",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(1.50, 7.50, Some(0.075), None),
+        summary: "Fast, cost-efficient Gemini 4 workhorse model",
+    },
+    CatalogEntry {
+        canonical_id: "gemini-3.8-flash",
+        match_prefixes: &["gemini-3.8-flash"],
+        display_name: "Gemini 3.8 Flash",
+        context_window: 1_000_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(0.30, 2.50, Some(0.03), None),
+        summary: "Low-latency high-throughput 1M-context Flash model",
+    },
+    // Google Gemini (previous generation)
     CatalogEntry {
         canonical_id: "gemini-2.5-pro",
         match_prefixes: &["gemini-2.5-pro"],
@@ -496,7 +642,41 @@ const CATALOG: &[CatalogEntry] = &[
         pricing: ModelPricing::new(0.10, 0.40, Some(0.025), None),
         summary: "Low-latency multimodal Flash model",
     },
-    // xAI Grok
+    // xAI Grok (late 2026)
+    CatalogEntry {
+        canonical_id: "grok-4.7",
+        match_prefixes: &["grok-4.7"],
+        display_name: "Grok 4.7",
+        context_window: 500_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(2.0, 6.0, Some(0.50), None),
+        summary: "xAI flagship coding & general reasoning model",
+    },
+    CatalogEntry {
+        canonical_id: "grok-420-reasoning",
+        match_prefixes: &["grok-420-reasoning", "grok-420"],
+        display_name: "Grok 420 Reasoning",
+        context_window: 500_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(3.0, 15.0, Some(0.75), None),
+        summary: "xAI deep multi-step reasoning model",
+    },
+    CatalogEntry {
+        canonical_id: "grok-build-0.1",
+        match_prefixes: &["grok-build-0.1", "grok-build"],
+        display_name: "Grok Build 0.1",
+        context_window: 500_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        pricing: ModelPricing::new(1.0, 5.0, Some(0.25), None),
+        summary: "xAI specialized agentic software engineering model",
+    },
+    // xAI Grok (previous generation)
     CatalogEntry {
         canonical_id: "grok-4",
         match_prefixes: &["grok-4"],
@@ -622,35 +802,31 @@ pub fn enrich_model_info(mut info: ModelInfo) -> ModelInfo {
 pub fn default_models_for_kind(kind: ProviderKind) -> Vec<ModelInfo> {
     let ids: &[&str] = match kind {
         ProviderKind::ClaudeCli | ProviderKind::AnthropicCompat => &[
-            "claude-opus-4-6",
-            "claude-sonnet-4-6",
-            "claude-haiku-4-5",
-            "claude-opus-4-5",
-            "claude-sonnet-4-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
         ],
         ProviderKind::CodexCli | ProviderKind::ChatGptOAuth => &[
-            "gpt-5.4",
-            "gpt-5.3-codex",
-            "gpt-5.2-codex",
-            "gpt-5.1-codex-mini",
-            "gpt-5-mini",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
         ],
         ProviderKind::OpenAiCompat => &[
-            "gpt-5.4",
-            "gpt-5.2",
-            "gpt-5-mini",
-            "gpt-4.1",
-            "gpt-4.1-mini",
-            "o3",
-            "o4-mini",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
         ],
         ProviderKind::Gemini => &[
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
         ],
-        ProviderKind::Grok => &["grok-4", "grok-code-fast-1", "grok-3", "grok-3-mini"],
+        ProviderKind::Grok => &["grok-4.7", "grok-build-0.1", "grok-420-reasoning"],
         ProviderKind::AcpAgent | ProviderKind::CustomCli => &[],
     };
     ids.iter().map(|id| model_info(*id)).collect()
@@ -755,5 +931,25 @@ mod tests {
             estimate_cost_usd("my-local-model", &TokenUsage::default()),
             0.0
         );
+    }
+
+    #[test]
+    fn default_models_and_pricing_reflect_late_2026_models() {
+        let claude = default_models_for_kind(ProviderKind::AnthropicCompat);
+        assert_eq!(claude[0].id, "claude-opus-5-5");
+        assert_eq!(claude[0].pricing.unwrap().compact_label(), "$4/$20");
+        assert_eq!(claude[0].context_window, Some(1_000_000));
+
+        let openai = default_models_for_kind(ProviderKind::OpenAiCompat);
+        assert_eq!(openai[0].id, "gpt-6.2-sol");
+        assert_eq!(openai[0].pricing.unwrap().compact_label(), "$2/$10");
+
+        let gemini = default_models_for_kind(ProviderKind::Gemini);
+        assert_eq!(gemini[0].id, "gemini-4-neon");
+        assert_eq!(gemini[0].pricing.unwrap().compact_label(), "$3/$15");
+
+        let grok = default_models_for_kind(ProviderKind::Grok);
+        assert_eq!(grok[0].id, "grok-4.7");
+        assert_eq!(grok[0].pricing.unwrap().compact_label(), "$2/$6");
     }
 }
