@@ -119,6 +119,11 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         summary: "List providers vertically with horizontal status and available models",
     },
     SlashCommandDef {
+        name: "/connect",
+        aliases: &["/conn", "/integrations"],
+        summary: "Manage MCP tools, ACP clients, and secure remotes",
+    },
+    SlashCommandDef {
         name: "/usage",
         aliases: &["/u", "/limits"],
         summary: "Inspect usage and reset logs; record externally used tickets",

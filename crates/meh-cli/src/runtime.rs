@@ -438,6 +438,7 @@ impl ConversationRunner {
         let mut engine =
             meh_orchestrator::tools::ToolEngine::with_policy(cwd, additional_roots, policy)?;
         engine.set_web_search_config(config.web_search.clone());
+        engine.set_remotes(config.remotes.clone());
         engine.set_web_search_credentials(Arc::new(KeyringCredentialStore::new()));
         engine
             .secrets_mut()
@@ -962,6 +963,187 @@ fn config_requires_restart(old: &AppConfig, new: &AppConfig) -> bool {
         || format!("{:?}", old.orchestration) != format!("{:?}", new.orchestration)
         || format!("{:?}", old.skills) != format!("{:?}", new.skills)
 }
+/// Latest MCP reconnect requested, and the one whose clients are installed. A slow older
+/// reconnect must never overwrite the result of a newer one.
+static MCP_REQUESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MCP_INSTALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn connect_notice(tx: &Sender<TuiEvent>, ok: bool, message: impl Into<String>) {
+    let _ = tx.send(TuiEvent::ConnectNotice {
+        ok,
+        message: message.into(),
+    });
+}
+
+/// Hub snapshot; connection state is unknown while a turn holds the conversation.
+fn connect_snapshot(
+    global_dir: &Path,
+    cwd: &Path,
+    config: &AppConfig,
+    conversation: &std::sync::Mutex<ConversationRunner>,
+) -> meh_tui::ConnectSnapshot {
+    let live = conversation.try_lock().ok().map(|guard| {
+        guard
+            .mcp
+            .as_ref()
+            .map(|m| m.0.tools().to_vec())
+            .unwrap_or_default()
+    });
+    crate::connect_actions::build_snapshot(global_dir, cwd, config, live.as_deref())
+}
+
+fn send_connect_snapshot(
+    tx: &Sender<TuiEvent>,
+    global_dir: &Path,
+    cwd: &Path,
+    config: &AppConfig,
+    conversation: &std::sync::Mutex<ConversationRunner>,
+) {
+    let snapshot = connect_snapshot(global_dir, cwd, config, conversation);
+    let _ = tx.send(TuiEvent::ConnectUpdated(Box::new(snapshot)));
+}
+
+/// Handles a background worker needs to replace the live MCP clients.
+#[derive(Clone)]
+struct McpReconnect {
+    conversation: Arc<std::sync::Mutex<ConversationRunner>>,
+    cwd: std::path::PathBuf,
+    tx: Sender<TuiEvent>,
+    actions: Sender<DashboardAction>,
+}
+
+impl McpReconnect {
+    /// Connect the configured servers and swap them in. `drop_first` disconnects the old
+    /// clients up front so a removed server cannot stay callable if reconnecting fails.
+    /// Returns `None` when a newer reconnect superseded this one.
+    fn connect(&self, generation: u64, drop_first: bool) -> anyhow::Result<Option<String>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let lock = || {
+            self.conversation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("conversation state lock poisoned"))
+        };
+        if drop_first {
+            let old = {
+                let mut guard = lock()?;
+                (MCP_INSTALLED.load(SeqCst) < generation)
+                    .then(|| guard.mcp.take())
+                    .flatten()
+            };
+            drop(old);
+        }
+        let servers = merged_mcp_servers(&self.cwd, Default::default())?;
+        let count = servers.len();
+        // Started without the conversation lock: discovery can take a long time.
+        let clients = if servers.is_empty() {
+            None
+        } else {
+            Some(McpTools(
+                meh_protocol::mcp_client::Clients::start_in_directory(
+                    servers,
+                    Some(self.cwd.clone()),
+                )?,
+            ))
+        };
+        let tools = clients.as_ref().map_or(0, |c| c.0.tools().len());
+        let mut guard = lock()?;
+        if MCP_REQUESTED.load(SeqCst) != generation {
+            drop(guard);
+            return Ok(None);
+        }
+        let old = std::mem::replace(&mut guard.mcp, clients);
+        MCP_INSTALLED.store(generation, SeqCst);
+        drop(guard);
+        drop(old);
+        Ok(Some(format!(
+            "Reconnected {count} MCP servers ({tools} tools)"
+        )))
+    }
+
+    fn next_generation() -> u64 {
+        MCP_REQUESTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    fn run(&self, generation: u64, drop_first: bool) {
+        match self.connect(generation, drop_first) {
+            Ok(Some(message)) => connect_notice(&self.tx, true, message),
+            Ok(None) => return,
+            Err(error) => connect_notice(
+                &self.tx,
+                false,
+                format!(
+                    "MCP reconnect failed ({}): {}",
+                    if drop_first {
+                        "MCP tools stay disconnected until a reconnect succeeds"
+                    } else {
+                        "previous connections kept"
+                    },
+                    crate::connect_actions::safe_text(&error.to_string())
+                ),
+            ),
+        }
+        // The loop owns the current configuration, so it builds the follow-up snapshot.
+        let _ = self.actions.send(DashboardAction::RefreshConnect);
+    }
+
+    fn spawn(&self, drop_first: bool) {
+        let worker = self.clone();
+        // Numbered here so that generations follow the order of the requests.
+        let generation = Self::next_generation();
+        thread::spawn(move || worker.run(generation, drop_first));
+    }
+}
+
+/// Spawn `meh --acp` and perform a real `initialize` handshake. When that fails, the
+/// in-process server is checked too, to tell a launch problem from a protocol problem.
+fn acp_bridge_test(config: AppConfig) -> meh_tui::ConnectTestResult {
+    let start = std::time::Instant::now();
+    let describe = |r: &meh_protocol::acp::AcpHandshakeReport| {
+        crate::connect_actions::safe_text(&format!(
+            "ACP v{} · agent {} {} · mcp_http={}",
+            r.protocol_version,
+            r.agent_name.as_deref().unwrap_or("unknown"),
+            r.agent_version.as_deref().unwrap_or("unknown"),
+            r.mcp_http
+        ))
+    };
+    let spawned = (|| -> anyhow::Result<meh_protocol::acp::AcpHandshakeReport> {
+        let exe = std::env::current_exe()?.canonicalize()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(meh_protocol::acp::handshake_command(
+                &exe,
+                &["--acp".into()],
+                Duration::from_secs(15),
+            ))
+    })();
+    match spawned {
+        Ok(report) => meh_tui::ConnectTestResult {
+            ok: true,
+            message: describe(&report),
+            elapsed_ms: Some(report.elapsed_ms),
+        },
+        Err(error) => {
+            let fallback = match acp_self_test_in_process(config) {
+                Ok(report) => format!("in-process fallback succeeded: {}", describe(&report)),
+                Err(e) => format!(
+                    "in-process fallback also failed: {}",
+                    crate::connect_actions::safe_text(&e.to_string())
+                ),
+            };
+            meh_tui::ConnectTestResult {
+                ok: false,
+                message: format!(
+                    "could not handshake with spawned `meh --acp`: {}; {fallback}",
+                    crate::connect_actions::safe_text(&error.to_string())
+                ),
+                elapsed_ms: Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dashboard_run(
     config: &AppConfig,
@@ -1033,6 +1215,12 @@ fn dashboard_run(
         Arc<std::sync::atomic::AtomicBool>,
     )> = None;
     let cwd = std::env::current_dir()?;
+    let mcp_reconnect = McpReconnect {
+        conversation: conversation.clone(),
+        cwd: cwd.clone(),
+        tx: tx.clone(),
+        actions: actions.clone(),
+    };
     use meh_orchestrator::subagents::SubagentSpawner;
     let shells = Arc::new(meh_orchestrator::shell_manager::ShellManager::new());
     let registry = Arc::new(meh_orchestrator::subagents::SubagentRegistry::new(
@@ -1097,6 +1285,7 @@ fn dashboard_run(
         if refresh_conversation {
             if let Ok(mut guard) = conversation.try_lock() {
                 guard.engine.set_policy(permission_policy.clone());
+                guard.engine.set_remotes(config.remotes.clone());
                 guard
                     .engine
                     .set_web_search_config(config.web_search.clone());
@@ -1547,16 +1736,22 @@ fn dashboard_run(
                     let conv = conversation.clone();
                     let events_tx = tx.clone();
                     let done_tx = turn_done_tx.clone();
+                    let remotes = config.remotes.clone();
                     thread::spawn(move || {
                         let kind = adapter.adapter().kind();
                         let outcome = match conv.lock() {
-                            Ok(mut guard) => guard.complete_controlled(
-                                adapter.adapter(),
-                                &model_id,
-                                &prompt,
-                                Some(&events_tx),
-                                Some(&cancel),
-                            ),
+                            Ok(mut guard) => {
+                                // A remote removed or tightened during the previous turn
+                                // must not survive into this one.
+                                guard.engine.set_remotes(remotes);
+                                guard.complete_controlled(
+                                    adapter.adapter(),
+                                    &model_id,
+                                    &prompt,
+                                    Some(&events_tx),
+                                    Some(&cancel),
+                                )
+                            }
                             Err(_) => {
                                 Err(MehError::Config("conversation state lock poisoned".into()))
                             }
@@ -1838,6 +2033,172 @@ fn dashboard_run(
                         }
                     }
                 });
+            }
+            Ok(DashboardAction::RefreshConnect) => {
+                let errors = crate::connect_actions::mcp_load_errors(&dir, &cwd);
+                if !errors.is_empty() {
+                    connect_notice(tx, false, errors.join("; "));
+                }
+                send_connect_snapshot(tx, &dir, &cwd, &config, conversation);
+            }
+            Ok(DashboardAction::ConnectAddMcpPreset {
+                preset_id,
+                scope,
+                install,
+                url,
+            }) => {
+                if install {
+                    let worker = mcp_reconnect.clone();
+                    let dir = dir.clone();
+                    thread::spawn(move || {
+                        match crate::connect_actions::install_and_add_preset(
+                            &dir,
+                            &worker.cwd,
+                            &preset_id,
+                            scope,
+                            url.as_deref(),
+                        ) {
+                            Ok(message) => {
+                                connect_notice(&worker.tx, true, message);
+                                worker.run(McpReconnect::next_generation(), false);
+                            }
+                            Err(error) => {
+                                connect_notice(
+                                    &worker.tx,
+                                    false,
+                                    crate::connect_actions::safe_text(&error.to_string()),
+                                );
+                                let _ = worker.actions.send(DashboardAction::RefreshConnect);
+                            }
+                        }
+                    });
+                } else {
+                    match crate::connect_actions::add_preset(
+                        &dir,
+                        &cwd,
+                        &preset_id,
+                        scope,
+                        url.as_deref(),
+                    ) {
+                        Ok(message) => {
+                            connect_notice(tx, true, message);
+                            mcp_reconnect.spawn(false);
+                        }
+                        Err(error) => connect_notice(
+                            tx,
+                            false,
+                            crate::connect_actions::safe_text(&error.to_string()),
+                        ),
+                    }
+                    send_connect_snapshot(tx, &dir, &cwd, &config, conversation);
+                }
+            }
+            Ok(DashboardAction::ConnectAddMcpCustom {
+                name,
+                scope,
+                target,
+            }) => {
+                match crate::connect_actions::add_custom(&dir, &cwd, &name, scope, &target) {
+                    Ok(message) => {
+                        connect_notice(tx, true, message);
+                        mcp_reconnect.spawn(false);
+                    }
+                    Err(error) => connect_notice(
+                        tx,
+                        false,
+                        crate::connect_actions::safe_text(&error.to_string()),
+                    ),
+                }
+                send_connect_snapshot(tx, &dir, &cwd, &config, conversation);
+            }
+            Ok(DashboardAction::ConnectRemoveMcp { name, scope }) => {
+                match crate::connect_actions::remove_mcp(&dir, &cwd, &name, scope) {
+                    Ok(message) => {
+                        connect_notice(tx, true, message);
+                        mcp_reconnect.spawn(true);
+                    }
+                    Err(error) => connect_notice(
+                        tx,
+                        false,
+                        crate::connect_actions::safe_text(&error.to_string()),
+                    ),
+                }
+                send_connect_snapshot(tx, &dir, &cwd, &config, conversation);
+            }
+            Ok(DashboardAction::ConnectReconnectMcp) => mcp_reconnect.spawn(false),
+            Ok(DashboardAction::TestAcpBridge) => {
+                let tx = tx.clone();
+                let config = config.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(TuiEvent::ConnectAcpTestResult(acp_bridge_test(config)));
+                });
+            }
+            Ok(
+                action @ (DashboardAction::ConnectAddAcpAgent { .. }
+                | DashboardAction::ConnectRemoveAcpAgent { .. }
+                | DashboardAction::ConnectAddRemote(_)
+                | DashboardAction::ConnectRemoveRemote { .. }
+                | DashboardAction::ConnectSetRemoteMode { .. }),
+            ) => {
+                let mut change =
+                    crate::connect_actions::change_config(&dir, &cwd, &config, &action);
+                let mut restart_now = false;
+                if let Some(mut updated) = change.updated.take() {
+                    preserve_permission_policy(&mut updated, permission_policy);
+                    last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+                    last_config_error = None;
+                    // The refresh block re-syncs remotes into the tool engine.
+                    refresh_conversation = true;
+                    let rebuild = config_requires_restart(&config, &updated);
+                    let _ = tx.send(TuiEvent::ConfigReloaded(updated.clone()));
+                    config = updated;
+                    if rebuild {
+                        let busy = active_turn.as_ref().is_some_and(|(_, emitted)| {
+                            !emitted.load(std::sync::atomic::Ordering::Acquire)
+                        });
+                        if busy {
+                            pending_restart = Some(config.clone());
+                            change.message.push_str(
+                                " Providers reload after the current turn (background shells are reset).",
+                            );
+                        } else {
+                            restart_now = true;
+                            change
+                                .message
+                                .push_str(" Reloading providers (background shells are reset).");
+                        }
+                    } else if let Some(pending) = pending_restart.as_mut() {
+                        *pending = config.clone();
+                    }
+                }
+                connect_notice(tx, change.ok, change.message);
+                send_connect_snapshot(tx, &dir, &cwd, &config, conversation);
+                if restart_now {
+                    return Ok(Some(config));
+                }
+            }
+            Ok(DashboardAction::TestRemote { id }) => {
+                let remote = config.remotes.iter().find(|r| r.id == id).cloned();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let result = match remote {
+                        Some(remote) => crate::connect_actions::remote_test_result(
+                            &meh_orchestrator::test_remote_connection(&remote),
+                        ),
+                        None => meh_tui::ConnectTestResult {
+                            ok: false,
+                            message: format!("remote '{id}' not found"),
+                            elapsed_ms: None,
+                        },
+                    };
+                    let _ = tx.send(TuiEvent::ConnectRemoteTestResult { id, result });
+                });
+            }
+            Ok(DashboardAction::ShowConnect { section }) => {
+                let snapshot = connect_snapshot(&dir, &cwd, &config, conversation);
+                let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(
+                    crate::connect_actions::summary_text(&snapshot, section),
+                )));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -2128,6 +2489,16 @@ impl meh_protocol::mcp::Backend for ProtocolHost {
             _ => anyhow::bail!("operation unavailable: host authorization is not configured"),
         }
     }
+}
+pub fn acp_self_test_in_process(
+    config: AppConfig,
+) -> anyhow::Result<meh_protocol::acp::AcpHandshakeReport> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(meh_protocol::acp::self_test_in_process(Arc::new(
+            ProtocolHost::new(config),
+        )))
 }
 pub fn serve_acp(config: AppConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2580,6 +2951,20 @@ pub fn run_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_engine_receives_configured_remotes() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.remotes.push(meh_core::RemoteHostConfig::new(
+            "test",
+            "user",
+            "example.com",
+        ));
+        let runner =
+            ConversationRunner::new_with_resolved_mcp(&config, cwd.path(), &[], None).unwrap();
+        assert_eq!(runner.engine.remotes(), config.remotes.as_slice());
+    }
 
     #[test]
     fn config_restart_rules() {

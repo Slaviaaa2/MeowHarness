@@ -67,6 +67,7 @@ meh providers disable openai
 - `meh agents run <PROVIDER>[:<MODEL>] <PROMPT>... [--role <ROLE>] [--worktree]` — Run one subagent synchronously (optionally in an isolated git worktree under `.meh/worktrees/`), print output and token usage/cost, and record usage to SQLite history.
 - `meh mcp list` — List merged MCP servers from `~/.meh/mcp.json`, `.mcp.json`, and `.meh/mcp.json` with secrets redacted.
 - `meh mcp serve [--http [--bind <ADDR>]] [--allow-spawn] [--allow-session-send]` — Serve MCP over stdio (default) or loopback Streamable HTTP (`127.0.0.1:3000`; legacy SSE unsupported). Read-only by default; `--allow-spawn` and `--allow-session-send` opt in to mutations for the server's lifetime.
+- `meh connect <SUBCOMMAND>` — Manage curated MCP connectors, ACP bridge/agents, and SSH/VPS remotes (see [Connector Hub](#7-connector-hub-connect-meh-connect)).
 
 ---
 
@@ -90,6 +91,7 @@ meh providers disable openai
 | `/search [options] <query...>` | `/web`, `/ws` | Search the web in the background and show results in the timeline (see [Web Search](#5-web-search)) |
 | `/mcp` | — | List configured MCP servers (secrets redacted) and connected tools |
 | `/acp` | — | List configured ACP agents and status |
+| `/connect [list\|mcp\|acp\|remote]` | `/conn`, `/integrations` | Open the 3-tab Connector Hub (`Tools (MCP)`, `ACP (T3 Code)`, `Remotes (VPS)`) or run a shortcut (see [Connector Hub](#7-connector-hub-connect-meh-connect)) |
 | `/permissions [ask\|auto-approve\|full-access]` | `/mode` | Open the interactive Permissions modal (**Standard** 3 modes + **Advanced** per-tool rules; `←`/`→` switch tabs, `Enter` edits a tool rule) or set mode directly |
 | `/secrets` | `/secret`, `/vault` | Manage temporary (`once`/`session`) and `persistent` zero-exposure secrets injected into shell commands |
 | `/config [list\|get <key>\|set <key> <value>\|reset <key>\|validate]` | `/settings`, `/cfg` | Open the interactive Config modal, or inspect/edit/reset/validate settings with autocomplete (subcommand `set`/`reset` writes to global scope; use `s` in the modal for project scope) |
@@ -393,3 +395,87 @@ Live subagent runs are tracked with IDs `sa-1`, … alongside their role, `provi
 - **Agent tool & permissions (`spawn_subagent`)**:
   - `spawn_subagent` accepts `action: spawn | list | status | cancel` (default `spawn`), `provider` (`provider_id[:model]`), `model`, `role`, `prompt`, `worktree`, `wait` (block until finished; `timeout_secs` default `600`), and `id`.
   - It has its own managed tool key `spawn_subagent` in `/permissions` → **Advanced** (Shell class: **Ask** under *Ask Me* / *Auto Approve*, **Allow** under *Full Access*). Its read-only `list` and `status` actions never prompt (only an explicit **Deny** blocks them); legacy `plan` mode denies it.
+
+---
+
+## 7. Connector Hub (`/connect`, `meh connect`)
+
+Unified management for curated **MCP tool connectors**, **ACP (T3 Code / Zed)** bridges, and **SSH/VPS remotes**.
+
+### TUI Slash Commands (`/connect`)
+
+Aliases: `/conn`, `/integrations`.
+
+- `/connect` — Open the 3-tab Connector Hub modal (see [TUI Design](./TUI_DESIGN.md#38-connect--connector-hub-3-tab-modal)).
+- `/connect list` — Summarize configured MCP servers, ACP agents, and remotes.
+- `/connect mcp [list|add <preset>|remove <name>]` — List MCP connectors, or open the modal with the 2-step confirmation pre-opened to add `<preset>` or remove `<name>` (nothing is written without confirming).
+- `/connect acp [t3-code|test]` — Show the T3 Code / Zed `meh --acp` config snippet or run a live ACP v1 `initialize` handshake test.
+- `/connect remote [list|test <id>|remove <id>]` — List remotes, run a live SSH `BatchMode` connectivity test, or open the 2-step remove confirmation.
+
+### CLI (`meh connect`)
+
+```bash
+meh connect list [--json]
+meh connect mcp catalog
+meh connect mcp add <PRESET> [--project] [--install] [--yes] [--url <URL>] [--root <DIR>]
+meh connect mcp add-custom <NAME> (--command <CMD> [--arg <ARG>...] | --url <URL>) [--project]
+meh connect mcp remove <NAME> [--project] --yes
+meh connect acp t3-code [--json] [--test]
+meh connect acp test [--in-process]
+meh connect remote list [--json]
+meh connect remote add <ID> <user@host> [--port <PORT>] [--identity <PATH>] [--working-dir <DIR>] [--mode ask|read-only|allow] [--description <TEXT>]
+meh connect remote test <ID>
+meh connect remote remove <ID> --yes
+```
+
+- `meh connect mcp add`: prints the exact server command before writing; `--install` requires `--yes` in non-interactive use; `--url` applies only to `unity` (HTTP bridge); `--root` overrides the workspace root for `filesystem`.
+- `meh connect acp test` (and `acp t3-code --test`): runs a real ACP v1 `initialize` handshake by spawning `meh --acp` (15 s timeout); `--in-process` tests the built-in ACP server without spawning a process.
+- `meh connect remote add` writes to the global `~/.meh/config.toml`; passwords and passphrases are never accepted (use SSH keys / `ssh-agent`).
+
+### Curated MCP Connector Catalog
+
+| ID | Launch Command | Runtimes | Secret Env (never stored in `mcp.json`) | Notes |
+| --- | --- | --- | --- | --- |
+| `blender` | `uvx blender-mcp` | `uvx` (opt: `blender`) | — | Install `blender-mcp` addon in Blender (`127.0.0.1:9876` loopback) |
+| `unity` | `uvx --from mcpforunityserver mcp-for-unity` | `uvx` (opt: `unity`, `unityhub`) | — | Install MCP for Unity via UPM; `--url <URL>` selects HTTP bridge |
+| `godot` | `npx -y @coding-solo/godot-mcp` | `npx` (opt: `godot`, `godot4`) | — | Requires Node.js (`npx`) and Godot 4 on `PATH` (or `GODOT_PATH`) |
+| `playwright` | `npx -y @playwright/mcp@latest` | `npx` | — | Optional install (`--install --yes`): `npx -y playwright install chromium` |
+| `figma` | `npx -y figma-developer-mcp --stdio` | `npx` | `FIGMA_API_KEY` | Export in env or store via `/secrets` |
+| `github` | `npx -y @modelcontextprotocol/server-github` | `npx` | `GITHUB_PERSONAL_ACCESS_TOKEN` | Export fine-grained PAT in env or store via `/secrets` |
+| `context7` | `npx -y @upstash/context7-mcp` | `npx` | — | Optional `CONTEXT7_API_KEY` in env raises rate limits |
+| `filesystem` | `npx -y @modelcontextprotocol/server-filesystem <workspace_root>` | `npx` | — | Sandboxed to workspace root (override with `--root <DIR>`) |
+
+### Remote Agent Tools (`remote_list`, `remote_exec`)
+
+- **`remote_list`**: Read-only tool returning configured enabled remotes (`id`, `user@host:port`, `access_mode`, `working_dir`, `description`). Private key paths/contents are never exposed.
+- **`remote_exec { remote_id, command, timeout_secs? }`**:
+  - **Effective permission**: The stricter of the global `remote_exec` decision (`/permissions` → **Advanced**, Shell class; denied in legacy `plan` mode) and the per-remote `access_mode`:
+    - `ask` *(default)* — Always prompts for interactive approval, even under `Full Access`.
+    - `read-only` — Still prompts like `ask`, and additionally enforces a conservative **allowlist** guard: only `ls`, `cat`, `df`, `uptime`, `ps`, `grep`, `journalctl`, and `git status`/`git log` with a small set of read-only flags, optionally joined by `|`. Redirections (`>`, `<`), chaining (`;`, `&&`, `||`, `&`), substitution/expansion (`` ` ``, `$(`, `${`, globs), quoting, path-qualified programs (`/bin/rm`), and every other utility (`rm`, `mv`, `cp`, `chmod`, `sudo`, `dd`, `kill`, `systemctl`, package managers, `tee`, `sed -i`, `git push`/`reset`/`checkout`, `find -delete`, …) are rejected before `ssh` runs.
+    - `allow` — Follows the global `remote_exec` permission.
+  - **Approval preview**: Displays `[REMOTE user@host:port (mode)] $ <command>`.
+
+### Security & Hardening
+
+- **SSH transport**: `ssh` is invoked directly (never via a local shell) with `-o BatchMode=yes`, `-o StrictHostKeyChecking=yes` (weakest permitted when `strict_host_key_checking = false` is `accept-new`; `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null` are never emitted), password/keyboard-interactive auth disabled, agent forwarding and all port forwardings off, `PermitLocalCommand=no`, and `--` option termination before `user@host` (the remote command is passed as a single final argument; `working_dir` is single-quoted).
+- **Input & key validation**: `id`, `host`, and `user` reject leading `-`, whitespace, control characters, and shell metacharacters; `port` is `1..=65535`; `connect_timeout_secs` is `1..=60`; `identity_file` must have `chmod 600` (not group/world-readable on Unix).
+- **Known hosts**: Hosts must already exist in `~/.ssh/known_hosts` (verify the host fingerprint, then add via `ssh-keyscan` or connect once interactively).
+- **Output & secrets**: `remote_exec` output is capped at **64 KiB**, bounded by timeout, and scrubbed through `SecretVault`. `config.toml` and `mcp.json` never store passwords or tokens (`save_server` refuses plaintext secret-looking env values and embedded URL credentials).
+- **Project scope clamping**: Remotes defined in project `.meh/config.toml` with `access_mode = "allow"` are clamped to `ask` so a cloned repository cannot grant itself auto-run remote access.
+
+### Remotes Configuration (`[[remotes]]`)
+
+```toml
+[[remotes]]
+id = "prod"
+host = "example.com"
+port = 22
+user = "deploy"
+identity_file = "~/.ssh/id_ed25519"
+working_dir = "/srv/app"
+access_mode = "ask"               # ask | read_only | allow
+strict_host_key_checking = true   # true -> yes; false -> accept-new (never no)
+connect_timeout_secs = 10         # 1..=60
+enabled = true
+description = "Production app host"
+```

@@ -408,3 +408,154 @@ mod tests {
         Ok(())
     }
 }
+
+pub fn validate_server_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')),
+        "invalid MCP server name"
+    );
+    Ok(())
+}
+fn secret_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+        .iter()
+        .any(|x| key.contains(x))
+}
+fn placeholder(value: &str) -> bool {
+    let name = value
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| value.strip_prefix('$'));
+    name.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+pub fn validate_server_for_save(config: &ServerConfig) -> Result<()> {
+    match config {
+        ServerConfig::Stdio { command, args, env } => {
+            anyhow::ensure!(
+                !command.trim().is_empty()
+                    && !command.chars().any(char::is_control)
+                    && args.iter().all(|a| !a.chars().any(char::is_control)),
+                "invalid MCP command or arguments"
+            );
+            for (key, value) in env {
+                if secret_key(key) && !value.is_empty() && !placeholder(value) {
+                    anyhow::bail!("refusing to store plaintext secret in mcp.json for env '{}'; export it in your shell environment or store it with `meh secrets`/CredentialStore instead", key.chars().filter(|c| !c.is_control()).collect::<String>());
+                }
+            }
+        }
+        ServerConfig::Http { url } => {
+            let parsed =
+                reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid MCP HTTP URL"))?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https")
+                    && parsed.host_str().is_some()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none(),
+                "invalid MCP HTTP URL: credentials are not allowed"
+            );
+            anyhow::ensure!(
+                !parsed.query_pairs().any(|(key, _)| secret_key(&key)),
+                "refusing secret query parameter in MCP URL; use environment or CredentialStore"
+            );
+        }
+        ServerConfig::HttpWithHeaders { .. } => anyhow::bail!("HTTP headers are session-only"),
+    }
+    Ok(())
+}
+fn read_save_json(path: &Path) -> Result<serde_json::Map<String, Value>> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).context("invalid MCP JSON object"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+fn write_save_json(path: &Path, value: &serde_json::Map<String, Value>) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(&serde_json::to_vec_pretty(value)?)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+pub fn save_server(path: &Path, name: &str, config: &ServerConfig) -> Result<()> {
+    validate_server_name(name)?;
+    validate_server_for_save(config)?;
+    let mut root = read_save_json(path)?;
+    let servers = root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("mcpServers must be an object"))?;
+    servers.insert(name.into(), serde_json::to_value(config)?);
+    write_save_json(path, &root)
+}
+pub fn remove_server(path: &Path, name: &str) -> Result<bool> {
+    validate_server_name(name)?;
+    let mut root = read_save_json(path)?;
+    let Some(servers) = root.get_mut("mcpServers") else {
+        return Ok(false);
+    };
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("mcpServers must be an object"))?;
+    if servers.remove(name).is_none() {
+        return Ok(false);
+    }
+    write_save_json(path, &root)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    #[test]
+    fn save_rejects_secrets_and_preserves_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"other":42,"mcpServers":{"old":{"url":"https://example.com"}}}"#,
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("API_KEY".into(), "private-value".into());
+        let bad = ServerConfig::Stdio {
+            command: "cmd".into(),
+            args: vec![],
+            env,
+        };
+        let before = std::fs::read(&path).unwrap();
+        assert!(!validate_server_for_save(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("private-value"));
+        assert!(save_server(&path, "new", &bad).is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        let good = ServerConfig::Http {
+            url: "https://example.com/path".into(),
+        };
+        save_server(&path, "new", &good).unwrap();
+        let root = read_save_json(&path).unwrap();
+        assert_eq!(root["other"], 42);
+        assert!(root["mcpServers"].get("old").is_some());
+        assert!(remove_server(&path, "new").unwrap());
+        assert!(!remove_server(&path, "new").unwrap());
+    }
+}

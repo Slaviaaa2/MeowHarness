@@ -2224,12 +2224,14 @@ dependencies = [
  "agent-client-protocol",
  "anyhow",
  "axum",
+ "meh-core",
  "reqwest 0.13.5",
  "rmcp",
  "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -1153,6 +1153,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
         ActiveModal::ThemeSlider => draw_theme_modal(frame, state),
         ActiveModal::Agents => crate::agents_modal::draw(frame, state, palette),
         ActiveModal::Shells => crate::shells_modal::draw(frame, state, palette),
+        ActiveModal::Connect => crate::connect_view::draw(frame, state, palette),
         ActiveModal::Models => draw_models_modal(frame, state, palette),
         ActiveModal::Permissions => draw_permissions_modal(frame, state, palette),
         ActiveModal::Secrets => draw_secrets_modal(frame, state, palette),

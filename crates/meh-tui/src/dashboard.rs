@@ -1,6 +1,7 @@
 //! View state and requests for interactive modals (`/providers`, `/model`, `/permissions`,
 //! `/usage`, `/history`, `/sessions`, `/login`, `/help`).
 use crate::{commands, ActiveModal, AppState};
+use crate::{ConnectMcpTarget, ConnectScope};
 use crossterm::event::KeyCode;
 use meh_config::AppConfig;
 use meh_core::{
@@ -9,8 +10,17 @@ use meh_core::{
     ProviderStatus, ResetEvent, ResetEventKind, SecretDelivery, SecretMetadata, SecretScope,
     StartupProviderState, UsageSnapshot, MANAGED_TOOLS,
 };
+use meh_core::{RemoteAccessMode, RemoteHostConfig};
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectSection {
+    All,
+    Mcp,
+    Acp,
+    Remotes,
+}
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct LoginSubmission {
@@ -65,6 +75,46 @@ impl Drop for SecretSubmission {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
+    RefreshConnect,
+    ConnectAddMcpPreset {
+        preset_id: String,
+        scope: ConnectScope,
+        install: bool,
+        url: Option<String>,
+    },
+    ConnectAddMcpCustom {
+        name: String,
+        scope: ConnectScope,
+        target: ConnectMcpTarget,
+    },
+    ConnectRemoveMcp {
+        name: String,
+        scope: ConnectScope,
+    },
+    ConnectReconnectMcp,
+    TestAcpBridge,
+    ConnectAddAcpAgent {
+        id: String,
+        command: String,
+        args: Vec<String>,
+    },
+    ConnectRemoveAcpAgent {
+        id: String,
+    },
+    ConnectAddRemote(RemoteHostConfig),
+    ConnectRemoveRemote {
+        id: String,
+    },
+    ConnectSetRemoteMode {
+        id: String,
+        mode: RemoteAccessMode,
+    },
+    TestRemote {
+        id: String,
+    },
+    ShowConnect {
+        section: ConnectSection,
+    },
     WebSearch(commands::SearchCommand),
     /// Clear the runtime conversation history for this session.
     ClearConversation,
@@ -564,6 +614,7 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
     }
 
     match app.modal {
+        ActiveModal::Connect => crate::connect_modal::handle_key(app, key),
         ActiveModal::Models => handle_models_key(app, key),
         ActiveModal::Permissions => handle_permissions_key(app, key),
         ActiveModal::Secrets => handle_secrets_key(app, key),

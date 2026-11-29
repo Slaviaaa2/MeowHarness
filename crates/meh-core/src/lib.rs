@@ -1,5 +1,6 @@
 //! Pure domain types and state machines for Meow Harness (`meh`).
 
+pub mod connect;
 pub mod error;
 pub mod goal;
 pub mod model_catalog;
@@ -12,6 +13,12 @@ pub mod tasks;
 pub mod theme;
 pub mod usage;
 
+pub use connect::{
+    mcp_connector, parse_remote_target, validate_remote_host, validate_remote_host_config,
+    validate_remote_id, validate_remote_user, McpConnectorCatalogEntry, McpConnectorTransport,
+    RemoteAccessMode, RemoteHostConfig, RemoteValidationError, MCP_CONNECTOR_CATALOG,
+    WORKSPACE_ROOT_PLACEHOLDER,
+};
 pub use error::{MehError, Result};
 pub use goal::{GoalItem, GoalPhase, GoalState};
 pub use model_catalog::{

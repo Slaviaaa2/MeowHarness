@@ -23,6 +23,7 @@ pub struct ToolEngine {
     additional_roots: Vec<PathBuf>,
     policy: PermissionPolicy,
     checkpoints: Vec<Checkpoint>,
+    remotes: Vec<meh_core::RemoteHostConfig>,
     secrets: crate::secrets::SecretVault,
     web_search: meh_config::WebSearchConfig,
     web_search_store: Option<std::sync::Arc<dyn meh_config::credentials::CredentialStore>>,
@@ -196,6 +197,7 @@ impl ToolEngine {
             additional_roots,
             policy,
             checkpoints: Vec::new(),
+            remotes: Vec::new(),
             secrets: crate::secrets::SecretVault::default(),
             web_search: meh_config::WebSearchConfig::default(),
             web_search_store: None,
@@ -218,6 +220,38 @@ impl ToolEngine {
     }
     pub fn decision_for(&self, name: &str) -> Option<PermissionDecision> {
         self.policy.decision_for_tool(name)
+    }
+    pub fn set_remotes(&mut self, remotes: Vec<meh_core::RemoteHostConfig>) {
+        self.remotes = remotes;
+    }
+    pub fn remotes(&self) -> &[meh_core::RemoteHostConfig] {
+        &self.remotes
+    }
+    pub fn remote(&self, id: &str) -> Option<&meh_core::RemoteHostConfig> {
+        self.remotes.iter().find(|r| r.id == id)
+    }
+    pub fn effective_decision(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Option<PermissionDecision> {
+        if name != "remote_exec" {
+            return self.decision_for(name);
+        }
+        let global = self.decision_for(name).unwrap_or(PermissionDecision::Deny);
+        let remote = args
+            .get("remote_id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| self.remote(id))
+            .filter(|r| r.enabled);
+        Some(match remote {
+            None => PermissionDecision::Deny,
+            Some(_) if global == PermissionDecision::Deny => PermissionDecision::Deny,
+            Some(r) if r.access_mode != meh_core::RemoteAccessMode::Allow => {
+                PermissionDecision::Ask
+            }
+            Some(_) => global,
+        })
     }
     fn authorize_tool(&self, tool: &str, approved: bool) -> io::Result<()> {
         match self.policy.decision_for_tool(tool) {
@@ -516,6 +550,56 @@ impl ToolEngine {
                 })
         };
         match name {
+            "remote_list" => {
+                self.authorize_tool(name, approved)?;
+                let entries: Vec<_> = self.remotes.iter().filter(|r| r.enabled).map(|r| serde_json::json!({"id":r.id,"target":r.display_target(),"access_mode":r.access_mode.cli_name(),"working_dir":r.working_dir,"description":r.description,"strict_host_key_checking":r.strict_host_key_checking,"identity_file_configured":r.identity_file.is_some()})).collect();
+                Ok(self
+                    .secrets
+                    .redact_output(&serde_json::to_string(&entries).map_err(io::Error::other)?))
+            }
+            "remote_exec" => {
+                match self.effective_decision(name, args) {
+                    Some(PermissionDecision::Allow) => (),
+                    Some(PermissionDecision::Ask) if approved => (),
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "tool operation not permitted",
+                        ))
+                    }
+                }
+                let remote = self
+                    .remote(arg("remote_id")?)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "remote not found"))?;
+                let output = crate::remote::execute_remote_command(
+                    remote,
+                    arg("command")?,
+                    &self.secrets,
+                    args.get("timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                )?;
+                let exit = if output.timed_out {
+                    "timeout".to_string()
+                } else {
+                    output
+                        .exit_code
+                        .map_or_else(|| "signal".to_string(), |v| v.to_string())
+                };
+                Ok(format!(
+                    "remote: {} ({})\nexit: {}\nstdout:\n{}\nstderr:\n{}{}",
+                    remote.id,
+                    remote.display_target(),
+                    exit,
+                    output.stdout,
+                    output.stderr,
+                    if output.truncated {
+                        "\n[output truncated at 64 KiB]"
+                    } else {
+                        ""
+                    }
+                ))
+            }
             "read_file" => String::from_utf8(self.read_file_with_approval(arg("path")?, approved)?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             "write_file" => {
@@ -651,6 +735,12 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         let properties = fields.iter().map(|field| ((*field).to_owned(), json!({"type": "string"}))).collect::<serde_json::Map<_, _>>();
         meh_providers::ToolDefinition { name: (*name).into(), description: (*description).into(), input_schema: json!({"type": "object", "properties": properties, "required": fields, "additionalProperties": false}) }
     }).collect();
+    defs.push(meh_providers::ToolDefinition {
+        name: "remote_list".into(),
+        description: "List enabled remotes".into(),
+        input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+    });
+    defs.push(meh_providers::ToolDefinition { name: "remote_exec".into(), description: "Execute on a remote with user approval and per-remote ReadOnly, Ask, or Allow policy".into(), input_schema: json!({"type":"object","properties":{"remote_id":{"type":"string"},"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":600}},"required":["remote_id","command"],"additionalProperties":false}) });
     if let Some(shell) = defs.iter_mut().find(|d| d.name == "shell") {
         shell.input_schema["properties"]["background"] = json!({"type":"boolean", "description":"Run command in the background and return immediately with shell task ID (inspect/control via manage_shell or /shells)"});
     }
@@ -1128,6 +1218,128 @@ pub(crate) mod tests {
         let err = denied.execute("update_ui_style", &args, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(sink.applied().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn remote_tool_engine(policy: PermissionPolicy) -> (ToolEngine, PathBuf) {
+        let root = std::env::temp_dir().join(format!("meh-remote-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        let mut ask = meh_core::RemoteHostConfig::new("ask", "deploy", "ask.example.com");
+        ask.access_mode = meh_core::RemoteAccessMode::Ask;
+        let mut ro = meh_core::RemoteHostConfig::new("ro", "deploy", "ro.example.com");
+        ro.access_mode = meh_core::RemoteAccessMode::ReadOnly;
+        let mut allow = meh_core::RemoteHostConfig::new("allow", "deploy", "allow.example.com");
+        allow.access_mode = meh_core::RemoteAccessMode::Allow;
+        allow.identity_file = Some(PathBuf::from("/home/u/.ssh/id_ed25519"));
+        let mut off = meh_core::RemoteHostConfig::new("off", "deploy", "off.example.com");
+        off.access_mode = meh_core::RemoteAccessMode::Allow;
+        off.enabled = false;
+        engine.set_remotes(vec![ask, ro, allow, off]);
+        (engine, root)
+    }
+
+    #[test]
+    fn remote_exec_uses_stricter_of_global_and_per_remote_mode() {
+        use PermissionDecision::{Allow, Ask, Deny};
+        let call = |id: &str| serde_json::json!({"remote_id": id, "command": "uptime"});
+        let mut deny = PermissionPolicy::from_mode(PermissionMode::FullAccess);
+        deny.set_override_for_key("remote_exec", meh_core::ToolPermissionOverride::Deny);
+        let cases = [
+            (
+                PermissionPolicy::from_mode(PermissionMode::FullAccess),
+                "ask",
+                Ask,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::FullAccess),
+                "ro",
+                Ask,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::FullAccess),
+                "allow",
+                Allow,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::FullAccess),
+                "off",
+                Deny,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::FullAccess),
+                "nope",
+                Deny,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::Ask),
+                "allow",
+                Ask,
+            ),
+            (
+                PermissionPolicy::from_mode(PermissionMode::AutoApprove),
+                "allow",
+                Ask,
+            ),
+            (deny, "allow", Deny),
+            (PermissionPolicy::read_only_plan(), "allow", Deny),
+            (PermissionPolicy::read_only_plan(), "ask", Deny),
+        ];
+        for (policy, id, expected) in cases {
+            let label = format!("{:?}/{id}", policy.mode);
+            let (mut engine, root) = remote_tool_engine(policy);
+            assert_eq!(
+                engine.effective_decision("remote_exec", &call(id)),
+                Some(expected),
+                "{label}"
+            );
+            if expected != Allow {
+                // Without approval (or when denied), execution is refused before ssh runs.
+                let err = engine.execute("remote_exec", &call(id), false).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{label}");
+            }
+            if expected == Deny {
+                let err = engine.execute("remote_exec", &call(id), true).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{label}");
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        let (engine, root) =
+            remote_tool_engine(PermissionPolicy::from_mode(PermissionMode::FullAccess));
+        assert_eq!(
+            engine.effective_decision("read_file", &serde_json::json!({})),
+            engine.decision_for("read_file")
+        );
+        assert_eq!(
+            engine.effective_decision("remote_exec", &serde_json::json!({"command": "ls"})),
+            Some(Deny),
+            "missing remote_id"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_list_hides_disabled_remotes_and_key_paths() {
+        let (mut engine, root) =
+            remote_tool_engine(PermissionPolicy::from_mode(PermissionMode::Ask));
+        let out = engine
+            .execute("remote_list", &serde_json::json!({}), false)
+            .unwrap();
+        let list: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let ids: Vec<_> = list.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["ask", "ro", "allow"]);
+        assert_eq!(list[2]["identity_file_configured"], true);
+        assert_eq!(list[1]["access_mode"], "read-only");
+        assert!(!out.contains("id_ed25519"), "{out}");
+        assert!(definitions().iter().any(|d| d.name == "remote_list"));
+        let exec = definitions()
+            .into_iter()
+            .find(|d| d.name == "remote_exec")
+            .unwrap();
+        assert_eq!(
+            exec.input_schema["required"],
+            serde_json::json!(["remote_id", "command"])
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

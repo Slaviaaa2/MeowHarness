@@ -44,7 +44,7 @@ pub async fn serve(
         .name("meh")
         .on_receive_request(
             async move |init: InitializeRequest, responder, _| {
-                responder.respond(InitializeResponse::new(init.protocol_version).agent_capabilities(agent_client_protocol::v1::schema::AgentCapabilities::new().mcp_capabilities(agent_client_protocol::v1::schema::McpCapabilities::new().http(true)).session_capabilities(agent_client_protocol::v1::schema::SessionCapabilities::new().additional_directories(agent_client_protocol::v1::schema::SessionAdditionalDirectoriesCapabilities::new()))))
+                responder.respond(InitializeResponse::new(init.protocol_version).agent_info(agent_client_protocol::v1::schema::Implementation::new("meh", env!("CARGO_PKG_VERSION")).title("Meow Harness")).agent_capabilities(agent_client_protocol::v1::schema::AgentCapabilities::new().mcp_capabilities(agent_client_protocol::v1::schema::McpCapabilities::new().http(true)).session_capabilities(agent_client_protocol::v1::schema::SessionCapabilities::new().additional_directories(agent_client_protocol::v1::schema::SessionAdditionalDirectoriesCapabilities::new()))))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -324,6 +324,18 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn handshake_self_test_and_snippets() {
+        let report = self_test_in_process(Arc::new(Echo)).await.unwrap();
+        assert_eq!(report.protocol_version, "1");
+        assert_eq!(report.agent_name.as_deref(), Some("meh"));
+        assert!(report.agent_version.is_some());
+        assert!(report.mcp_http);
+        let snippets = acp_client_snippets(std::path::Path::new("/tmp/a\"b"));
+        let value: serde_json::Value = serde_json::from_str(&snippets.generic).unwrap();
+        assert_eq!(value["command"], "/tmp/a\"b");
+        assert_eq!(value["args"][0], "--acp");
+    }
+    #[tokio::test]
     async fn initialize_session_and_prompt() -> agent_client_protocol::Result<()> {
         let (server, client) = Channel::duplex();
         let server_future = serve(Arc::new(Echo), server);
@@ -566,4 +578,80 @@ pub async fn drive_session(
             },
         )
         .await
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AcpHandshakeReport {
+    pub protocol_version: String,
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
+    pub mcp_http: bool,
+    pub load_session: bool,
+    pub elapsed_ms: u64,
+}
+pub struct AcpClientSnippets {
+    pub t3_code: String,
+    pub zed: String,
+    pub generic: String,
+}
+pub fn acp_client_snippets(binary: &std::path::Path) -> AcpClientSnippets {
+    let command = binary.to_string_lossy();
+    let generic = serde_json::json!({"command": command, "args": ["--acp"], "env": {}});
+    AcpClientSnippets {
+        t3_code: serde_json::to_string_pretty(&serde_json::json!({"name": "Meow Harness (meh)", "kind": "acp", "command": command, "args": ["--acp"]})).unwrap(),
+        zed: serde_json::to_string_pretty(&serde_json::json!({"agent_servers": {"Meow Harness": generic}})).unwrap(),
+        generic: serde_json::to_string_pretty(&generic).unwrap(),
+    }
+}
+
+pub async fn handshake_transport(
+    transport: impl agent_client_protocol::ConnectTo<agent_client_protocol::Client>,
+) -> agent_client_protocol::Result<AcpHandshakeReport> {
+    use agent_client_protocol::{schema::ProtocolVersion, v1::ConnectionTo, Client};
+    let start = std::time::Instant::now();
+    let output = Arc::new(std::sync::Mutex::new(None));
+    let result = output.clone();
+    Client
+        .v1()
+        .connect_with(
+            transport,
+            move |connection: ConnectionTo<Agent>| async move {
+                let init = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                *result.lock().expect("handshake lock") = Some(AcpHandshakeReport {
+                    protocol_version: init.protocol_version.to_string(),
+                    agent_name: init.agent_info.as_ref().map(|v| v.name.clone()),
+                    agent_version: init.agent_info.as_ref().map(|v| v.version.clone()),
+                    mcp_http: init.agent_capabilities.mcp_capabilities.http,
+                    load_session: init.agent_capabilities.load_session,
+                    elapsed_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                });
+                Ok(())
+            },
+        )
+        .await?;
+    let report = output
+        .lock()
+        .expect("handshake lock")
+        .take()
+        .expect("handshake response");
+    Ok(report)
+}
+pub async fn handshake_command(
+    command: &std::path::Path,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> anyhow::Result<AcpHandshakeReport> {
+    let agent = agent_client_protocol::AcpAgent::new(
+        agent_client_protocol::AcpAgentConfig::new(command.to_path_buf()).args(args.to_vec()),
+    );
+    Ok(tokio::time::timeout(timeout, handshake_transport(agent)).await??)
+}
+pub async fn self_test_in_process(backend: Arc<dyn Backend>) -> anyhow::Result<AcpHandshakeReport> {
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let (server_result, report) = tokio::join!(serve(backend, server), handshake_transport(client));
+    server_result?;
+    Ok(report?)
 }

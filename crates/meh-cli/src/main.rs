@@ -2,6 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use meh_config::AppConfig;
 mod config_commands;
+mod connect_actions;
+mod connect_commands;
 mod exit_summary;
 mod ipc_runtime;
 mod oauth_login;
@@ -68,6 +70,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Manage connectors
+    Connect {
+        #[command(subcommand)]
+        command: connect_commands::ConnectCommand,
+    },
     /// List or run subagents
     Agents {
         #[command(subcommand)]
@@ -480,6 +487,14 @@ fn main() -> Result<()> {
     let global_path = meh_config::global_meh_dir().join("config.toml");
     // These run before the merged config is loaded, because loading it can initialize ~/.meh/config.toml.
     match &cli.command {
+        Some(Commands::Connect { command }) => {
+            return connect_commands::run(
+                command,
+                &meh_config::global_meh_dir(),
+                &cwd,
+                &mut std::io::stdout(),
+            );
+        }
         Some(Commands::Config { command }) => {
             print_report(config_commands::dispatch(command, &global_path, &cwd)?);
             return Ok(());
@@ -521,6 +536,7 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
+        Some(Commands::Connect { .. }) => unreachable!(),
         Some(Commands::Agents { command }) => match command {
             None | Some(AgentsCommand::List) => {
                 for p in config.providers.iter().filter(|p| p.enabled) {

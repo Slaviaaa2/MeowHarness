@@ -697,7 +697,7 @@ pub fn scope_config_path(
     }
 }
 
-fn read_table(path: &Path) -> Result<Option<toml::Table>> {
+pub(crate) fn read_table(path: &Path) -> Result<Option<toml::Table>> {
     match fs::read_to_string(path) {
         Ok(raw) => {
             Ok(Some(toml::from_str(&raw).map_err(|e| {
@@ -709,7 +709,7 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
     }
 }
 
-fn write_table(path: &Path, table: &toml::Table) -> Result<()> {
+pub(crate) fn write_table(path: &Path, table: &toml::Table) -> Result<()> {
     let raw = toml::to_string_pretty(table).map_err(|e| MehError::Config(e.to_string()))?;
     let mut file = new_tempfile(path)?;
     file.write_all(raw.as_bytes())?;

@@ -47,3 +47,5 @@ pub mod acp;
 pub use agent_client_protocol as acp_sdk;
 
 pub mod mcp_client;
+
+pub mod mcp_presets;

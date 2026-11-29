@@ -222,6 +222,51 @@ Alias: `/subagents`.
 | `d` | Remove a finished run entry (2-step confirm) |
 | `Esc` | Discard active form/confirm, or close the modal |
 
+### 3.8 `/connect` — Connector Hub (3-Tab Modal)
+Aliases: `/conn`, `/integrations`.
+
+```text
+╭─────────────────────── Connector Hub (/connect) ─────────────────────────────╮
+│ [Tools (MCP)]  |  ACP (T3 Code)  |  Remotes (VPS)                            │
+│                                                                              │
+│ ❯ blender      [✓ Configured] (uvx)   │ Blender (3D / DCC)                   │
+│   unity        [Available]    (uvx)   │ Transport: stdio · Scope: Global     │
+│   godot        [Available]    (npx)   │ Command: uvx blender-mcp             │
+│   playwright   [Available]    (npx)   │ Notes: Install blender-mcp addon...  │
+├───────────────────────────────────────┴──────────────────────────────────────┤
+│ ←/→/Tab tab · ↑/↓ select · Enter add · s scope · n custom · d rm · t test    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **3 Tabs & Layout**: `Tools (MCP)` | `ACP (T3 Code)` | `Remotes (VPS)`. Uses a 2-pane list + detail layout, renders all borders, badges, and states exclusively from `UiPalette` (`ThemePalette`, zero hardcoded `Color::*`), and enforces **2-step confirmation** before writing `mcp.json`, running optional installers, switching a remote to `Allow`, or removing entries.
+- **Badges**: MCP entries show `✓ Configured` / `Available`, detected runtime (`uvx`/`npx`), and target scope (`Global` / `Project`); Remotes show `Ask` / `ReadOnly` / `Allow` mode badges, `enabled` status, and last SSH test result.
+
+| Scope / Tab | Key | Action |
+| --- | --- | --- |
+| Global (modal) | `←` / `→` / `Tab` / `BackTab` | Switch tabs when no inline form or confirmation is open |
+| Global (modal) | `↑` / `↓` | Select entry in the list |
+| Global (modal) | `Enter` | Open 2-step confirmation / preview (or confirm active form/prompt) |
+| Global (modal) | `Esc` | Cancel active inline form or confirmation first; otherwise close modal |
+| `Tools (MCP)` | `s` | Toggle target scope (`Global ~/.meh/mcp.json` ↔ `Project .meh/mcp.json`) |
+| `Tools (MCP)` | `n` | Open inline Custom MCP form (`name`, `command`/`url`) |
+| `Tools (MCP)` | `d` | Remove configured MCP server (2-step confirm) |
+| `Tools (MCP)` | `t` | Test / reconnect MCP servers live |
+| `Tools (MCP)` | `i` | Toggle optional prerequisite install inside the add confirmation |
+| `Tools (MCP)` | `u` | Edit custom HTTP bridge URL for `unity` |
+| `ACP (T3 Code)` | `t` | Run live ACP v1 `initialize` handshake test against `meh --acp` |
+| `ACP (T3 Code)` | `c` / `Enter` | Post ready-to-copy T3 Code / Zed ACP config snippet to timeline |
+| `ACP (T3 Code)` | `n` | Open inline Add Outbound ACP Agent form |
+| `ACP (T3 Code)` | `d` | Remove outbound ACP provider (2-step confirm) |
+| `Remotes (VPS)` | `n` | Open inline Add Remote form (`id`, `user@host`, `port`, `identity_file`, `mode`) |
+| `Remotes (VPS)` | `m` | Cycle `access_mode` (`Ask` → `ReadOnly` → `Allow`, with warning confirm when entering `Allow`) |
+| `Remotes (VPS)` | `t` | Run live SSH `BatchMode` connectivity test |
+| `Remotes (VPS)` | `d` | Remove remote (2-step confirm) |
+| Confirm bar | `Enter` / `y` · `Esc` / `n` | Confirm / cancel the pending 2-step action (with the Unity URL input open, the first `Esc` closes the input) |
+| Detail pane | `PgUp` / `PgDn` | Scroll the right-hand detail panel |
+
+- **Forms**: `Tab` / `↑` / `↓` move between fields, paste is supported, `Enter` validates and saves, `Esc` discards. Invalid input (e.g. a remote target such as `-oProxyCommand=x@host`, port `0`, a bad MCP name) is shown inline and nothing is sent. Duplicate custom MCP names (same scope), ACP agent ids, and remote ids are rejected instead of silently overwritten. Custom stdio commands are split on whitespace (quoted arguments are not supported; use `meh connect mcp add-custom --arg` for those).
+- **Slash shortcuts**: `/connect mcp add <preset>` and `/connect mcp|remote remove <name>` open the modal with the matching confirmation pre-opened; `/connect acp test` and `/connect remote test <id>` run immediately and report via the modal/timeline.
+
 ---
 
 ## 4. Post-`/quit` Session Summary

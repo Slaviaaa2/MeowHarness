@@ -188,15 +188,28 @@ pub fn run_with_external_streamed_and_secrets_controlled(
                 .and_then(|args| {
                     if call.name == "request_secret" {
                         handle_request_secret(&args, engine, on_secret)
-                    } else if let Some(decision) = engine.decision_for(&call.name) {
+                    } else if let Some(decision) = engine.effective_decision(&call.name, &args) {
                         let read_shell = call.name == "manage_shell"
                             && matches!(
                                 args.get("action").and_then(|v| v.as_str()),
                                 Some("list" | "status")
                             );
+                        let mut display_call = call.clone();
+                        if call.name == "remote_exec" {
+                            if let Some(remote) = args
+                                .get("remote_id")
+                                .and_then(|v| v.as_str())
+                                .and_then(|id| engine.remote(id))
+                            {
+                                display_call.name = crate::remote::remote_approval_preview(
+                                    remote,
+                                    args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                                );
+                            }
+                        }
                         let approved = decision == PermissionDecision::Ask
                             && !read_shell
-                            && approve(&call, &args);
+                            && approve(&display_call, &args);
                         if is_cancelled() {
                             return Err("interrupted by user".into());
                         }
@@ -1030,5 +1043,129 @@ mod external_tests {
             ConversationMessage::ToolResult { is_error: true, .. }
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Calls `remote_exec` once, then echoes the tool result back as its final text.
+    struct RemoteProvider(ProviderConfig);
+    impl ProviderAdapter for RemoteProvider {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        fn health_check(&self) -> Result<ProviderStatus> {
+            Ok(ProviderStatus::Ready)
+        }
+        fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        fn complete(
+            &self,
+            _: meh_providers::CompletionRequest,
+        ) -> Result<meh_providers::CompletionResponse> {
+            unreachable!()
+        }
+        fn complete_conversation(
+            &self,
+            req: ConversationRequest,
+            tools: &[meh_providers::ToolDefinition],
+        ) -> Result<meh_providers::CompletionResponse> {
+            assert!(tools.iter().any(|t| t.name == "remote_exec"));
+            assert!(tools.iter().any(|t| t.name == "remote_list"));
+            let (text, tool_calls) = match req.messages.last() {
+                Some(ConversationMessage::ToolResult { content, .. }) => (content.clone(), vec![]),
+                _ => (
+                    String::new(),
+                    vec![ToolCall {
+                        id: "remote".into(),
+                        name: "remote_exec".into(),
+                        arguments: r#"{"remote_id":"prod","command":"uptime"}"#.into(),
+                    }],
+                ),
+            };
+            Ok(meh_providers::CompletionResponse {
+                text,
+                usage: TokenUsage::default(),
+                provider_items: vec![],
+                tool_calls,
+            })
+        }
+    }
+
+    fn remote_engine(
+        policy: crate::PermissionPolicy,
+        mode: meh_core::RemoteAccessMode,
+    ) -> (ToolEngine, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("meh-loop-remote-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut engine = ToolEngine::with_policy(&root, &[], policy).unwrap();
+        let mut remote = meh_core::RemoteHostConfig::new("prod", "deploy", "example.com");
+        remote.access_mode = mode;
+        engine.set_remotes(vec![remote]);
+        (engine, root)
+    }
+
+    #[test]
+    fn ask_remote_prompts_with_preview_even_under_full_access_and_rejection_never_runs() {
+        let (mut engine, root) = remote_engine(
+            crate::PermissionPolicy::from_mode(crate::PermissionMode::FullAccess),
+            meh_core::RemoteAccessMode::Ask,
+        );
+        let mut prompts = Vec::new();
+        let result = run(
+            &RemoteProvider(style_provider().0),
+            style_request(),
+            &mut engine,
+            3,
+            |call, _| {
+                prompts.push(call.name.clone());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            prompts,
+            ["[REMOTE deploy@example.com:22 (Ask)] $ uptime".to_string()]
+        );
+        assert!(result.text.contains("not permitted"), "{}", result.text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn denied_remote_exec_never_prompts() {
+        let mut policy = crate::PermissionPolicy::from_mode(crate::PermissionMode::FullAccess);
+        policy.set_override_for_key("remote_exec", meh_core::ToolPermissionOverride::Deny);
+        let (mut engine, root) = remote_engine(policy, meh_core::RemoteAccessMode::Allow);
+        let mut prompts = 0;
+        let result = run(
+            &RemoteProvider(style_provider().0),
+            style_request(),
+            &mut engine,
+            3,
+            |_, _| {
+                prompts += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 0);
+        assert!(result.text.contains("not permitted"), "{}", result.text);
+        let (mut engine, root2) = remote_engine(
+            crate::PermissionPolicy::read_only_plan(),
+            meh_core::RemoteAccessMode::Allow,
+        );
+        let result = run(
+            &RemoteProvider(style_provider().0),
+            style_request(),
+            &mut engine,
+            3,
+            |_, _| {
+                prompts += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 0, "plan mode denies remote_exec without asking");
+        assert!(result.text.contains("not permitted"), "{}", result.text);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root2).unwrap();
     }
 }

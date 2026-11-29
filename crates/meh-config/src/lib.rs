@@ -1,5 +1,8 @@
 //! Configuration loading, skill discovery, credential storage, and startup snapshot diffing.
 
+pub mod connect;
+pub mod remotes;
+pub use remotes::*;
 pub mod credentials;
 pub mod settings;
 pub mod skills;
@@ -36,6 +39,8 @@ pub struct AppConfig {
     pub web_search: WebSearchConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<meh_core::RemoteHostConfig>,
 }
 
 /// Customizable composer keybindings (`[keybindings]` in `config.toml`).
@@ -306,7 +311,7 @@ impl AppConfig {
     pub fn load_merged_from(global_dir: &Path, project_root: Option<&Path>) -> Result<Self> {
         let mut config = Self::load(&global_dir.join("config.toml"), true)?;
         if let Some(root) = project_root {
-            config.apply_file(&root.join(".meh/config.toml"))?;
+            config.apply_project_file(&root.join(".meh/config.toml"))?;
         }
         Ok(config)
     }
@@ -319,7 +324,7 @@ impl AppConfig {
     ) -> Result<Self> {
         let mut config = Self::load(global_config_path, false)?;
         if let Some(root) = project_root {
-            config.apply_file(&root.join(".meh/config.toml"))?;
+            config.apply_project_file(&root.join(".meh/config.toml"))?;
         }
         Ok(config)
     }
@@ -327,6 +332,11 @@ impl AppConfig {
     /// Apply only the keys present in an override table. Matching provider IDs
     /// replace their whole entries, and new providers are appended in file order.
     pub fn merge_from(&mut self, mut overrides: toml::Table) -> Result<()> {
+        let remotes = overrides
+            .remove("remotes")
+            .map(toml::Value::try_into::<Vec<meh_core::RemoteHostConfig>>)
+            .transpose()
+            .map_err(|e| config_error("Invalid remotes", &e))?;
         let providers = overrides
             .remove("providers")
             .map(toml::Value::try_into::<Vec<ProviderConfig>>)
@@ -344,6 +354,13 @@ impl AppConfig {
                 *existing = provider;
             } else {
                 config.providers.push(provider);
+            }
+        }
+        for remote in remotes.into_iter().flatten() {
+            if let Some(existing) = config.remotes.iter_mut().find(|r| r.id == remote.id) {
+                *existing = remote;
+            } else {
+                config.remotes.push(remote);
             }
         }
         *self = config;
@@ -432,6 +449,15 @@ impl AppConfig {
     /// Validate structural and semantic invariants without mutating state.
     pub fn validate(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for (i, remote) in self.remotes.iter().enumerate() {
+            if let Err(e) = remote.validate() {
+                issues.push(ConfigIssue::error(format!("remotes[{i}]: {e}")));
+            }
+            if !ids.insert(&remote.id) {
+                issues.push(ConfigIssue::error(format!("remotes[{i}]: duplicate id")));
+            }
+        }
         for issue in self.theme.validation_issues() {
             issues.push(ConfigIssue::error(issue));
         }
@@ -592,6 +618,27 @@ impl AppConfig {
             }
         }
         Ok(config)
+    }
+
+    fn apply_project_file(&mut self, path: &Path) -> Result<bool> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut overrides: toml::Table =
+            toml::from_str(&raw).map_err(|e| config_error(&path.display().to_string(), &e))?;
+        if let Some(toml::Value::Array(remotes)) = overrides.get_mut("remotes") {
+            for remote in remotes {
+                if let Some(table) = remote.as_table_mut() {
+                    if table.get("access_mode").and_then(toml::Value::as_str) == Some("allow") {
+                        table.insert("access_mode".into(), toml::Value::String("ask".into()));
+                    }
+                }
+            }
+        }
+        self.merge_from(overrides)?;
+        Ok(true)
     }
 
     fn apply_file(&mut self, path: &Path) -> Result<bool> {

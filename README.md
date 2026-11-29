@@ -112,6 +112,15 @@ meh mcp serve
   - **Live Subagents (`meh agents`, `/agents`, `spawn_subagent`)**: Spawn concurrent cross-provider subagents (with optional `.meh/worktrees/` git worktrees), inspect live output/tokens/cost, cancel cooperatively, or insert results into the conversation.
   - Cross-session IPC (`/sessions`), and `.agents` / `.meh` skills & instructions (`MEOW.md`, `AGENTS.md`, `CLAUDE.md`).
   - Native **ACP** client & server (`meh --acp`) and **MCP** client & server (`meh mcp serve` over stdio or loopback Streamable HTTP).
+- **Connector Hub (`/connect`, `meh connect`)**: Unified 3-tab hub for external integrations (see [`docs/COMMANDS.md`](./docs/COMMANDS.md#7-connector-hub-connect-meh-connect)):
+  - **Tools (MCP)**: Curated catalog (`blender`, `unity`, `godot`, `playwright`, `figma`, `github`, `context7`, `filesystem`) plus custom stdio/HTTP servers with runtime detection, 2-step confirmation, and zero-secret `mcp.json` persistence.
+  - **ACP (T3 Code)**: Live ACP v1 `initialize` handshake self-test, T3 Code / Zed config snippets, and outbound ACP agent management.
+  - **Remotes (VPS / SSH)**: Hardened SSH remote registry (`BatchMode=yes`, `StrictHostKeyChecking=yes`, `Ask`/`ReadOnly`/`Allow` guardrails, and `SecretVault` redaction) exposed to agents via `remote_list` and `remote_exec`.
+  ```bash
+  meh connect mcp add playwright
+  meh connect acp t3-code
+  meh connect remote add prod deploy@example.com --mode read-only
+  ```
 
 ---
 

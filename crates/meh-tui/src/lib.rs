@@ -4,6 +4,8 @@ mod agents_modal;
 pub mod commands;
 mod completion;
 mod config_modal;
+mod connect_modal;
+mod connect_view;
 pub mod dashboard;
 mod shells_modal;
 pub mod theme;
@@ -13,6 +15,11 @@ mod theme_tests;
 mod timeline;
 mod view;
 
+pub use connect_modal::{
+    ConnectAcpAgent, ConnectAcpBridge, ConnectMcpServer, ConnectMcpTarget, ConnectScope,
+    ConnectSnapshot, ConnectTestResult,
+};
+pub use dashboard::ConnectSection;
 pub use timeline::TimelineEntry;
 pub use view::draw_ui;
 
@@ -66,6 +73,7 @@ pub enum ActiveModal {
     Help,
     Agents,
     Shells,
+    Connect,
 }
 
 enum CommandAction {
@@ -192,6 +200,16 @@ pub enum TuiEvent {
     ShellsUpdated(Vec<meh_core::ShellTaskInfo>),
     /// Full snapshot of live/finished subagent runs (`/agents`).
     SubagentsUpdated(Vec<meh_core::SubagentRunInfo>),
+    ConnectUpdated(Box<ConnectSnapshot>),
+    ConnectAcpTestResult(ConnectTestResult),
+    ConnectRemoteTestResult {
+        id: String,
+        result: ConnectTestResult,
+    },
+    ConnectNotice {
+        ok: bool,
+        message: String,
+    },
     TurnFinished {
         interrupted: bool,
     },
@@ -241,6 +259,8 @@ pub struct AppState {
     pub subagents: Vec<meh_core::SubagentRunInfo>,
     pub(crate) agents_ui: agents_modal::AgentsModalState,
     pub(crate) shells_ui: shells_modal::ShellsModalState,
+    pub(crate) connect_ui: connect_modal::ConnectModalState,
+    pub(crate) connect: ConnectSnapshot,
     pub(crate) agent_started_at: Option<Instant>,
     pub(crate) agent_status: String,
     /// Prompts queued by pressing Enter while the agent is busy.
@@ -330,6 +350,8 @@ impl AppState {
             subagents: Vec::new(),
             agents_ui: agents_modal::AgentsModalState::default(),
             shells_ui: shells_modal::ShellsModalState::default(),
+            connect_ui: connect_modal::ConnectModalState::default(),
+            connect: ConnectSnapshot::default(),
             agent_started_at: None,
             agent_status: String::new(),
             queued_prompts: VecDeque::new(),
@@ -359,6 +381,7 @@ impl AppState {
             cwd: &self.working_directory,
             subagents: &self.subagents,
             shells: &self.shells,
+            connect: &self.connect,
         };
         self.completion.refresh(&self.input, self.input_cursor, ctx);
     }
@@ -517,6 +540,7 @@ impl AppState {
             },
             "/mcp" => self.queue_no_args(raw, args, "/mcp", DashboardAction::ShowMcp),
             "/acp" => self.queue_no_args(raw, args, "/acp", DashboardAction::ShowAcp),
+            "/connect" => connect_modal::run_slash(self, raw, args),
             "/diff" => self.queue_no_args(raw, args, "/diff", DashboardAction::ShowDiff),
             "/undo" => self.queue_no_args(raw, args, "/undo", DashboardAction::Undo),
             "/providers" | "/login" | "/sessions" | "/history" | "/secrets" | "/help" | "/quit" => {
@@ -1082,6 +1106,12 @@ impl AppState {
 
     pub fn handle_event(&mut self, event: TuiEvent) {
         match event {
+            TuiEvent::ConnectUpdated(snapshot) => connect_modal::on_snapshot(self, *snapshot),
+            TuiEvent::ConnectAcpTestResult(result) => connect_modal::on_acp_result(self, result),
+            TuiEvent::ConnectRemoteTestResult { id, result } => {
+                connect_modal::on_remote_result(self, id, result)
+            }
+            TuiEvent::ConnectNotice { ok, message } => connect_modal::on_notice(self, ok, message),
             TuiEvent::GoalHeartbeat => {}
             TuiEvent::ToolApproval {
                 name,
@@ -1447,6 +1477,10 @@ impl AppState {
             }
             return;
         }
+        if self.modal == ActiveModal::Connect && self.pending_approval.is_none() {
+            connect_modal::handle_paste(self, &normalized);
+            return;
+        }
         if self.modal != ActiveModal::None || self.pending_approval.is_some() {
             return;
         }
@@ -1656,6 +1690,15 @@ impl AppState {
         }
 
         match self.modal {
+            ActiveModal::Connect => {
+                // Chords such as Ctrl+D must never type into forms or trigger an action.
+                if !matches!(code, KeyCode::Char(_))
+                    || !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                {
+                    connect_modal::handle_key(self, code);
+                }
+                return;
+            }
             ActiveModal::Config => {
                 config_modal::handle_key(self, code);
                 return;
@@ -2049,6 +2092,8 @@ fn run(
     Ok(())
 }
 
+#[cfg(test)]
+mod connect_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

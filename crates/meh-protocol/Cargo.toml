@@ -16,3 +16,5 @@ agent-client-protocol = { version = "5.6", features = ["stdio", "process"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 axum = "0.8"
+meh-core.workspace = true
+tempfile = "3"

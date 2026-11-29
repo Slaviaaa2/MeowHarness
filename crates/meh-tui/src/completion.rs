@@ -1,6 +1,7 @@
 use crate::{
     commands::{self, match_commands, match_rank},
     dashboard::catalog_models_for_provider,
+    ConnectSnapshot,
 };
 use meh_config::AppConfig;
 use meh_core::{format_context_window, format_model_ref, ModelInfo, PermissionMode};
@@ -67,6 +68,7 @@ pub(crate) struct CompletionContext<'a> {
     pub cwd: &'a Path,
     pub subagents: &'a [meh_core::SubagentRunInfo],
     pub shells: &'a [meh_core::ShellTaskInfo],
+    pub connect: &'a ConnectSnapshot,
 }
 
 #[derive(Default)]
@@ -82,14 +84,7 @@ impl CompletionState {
     }
 
     pub fn refresh(&mut self, input: &str, cursor: usize, ctx: CompletionContext<'_>) {
-        if let Some((range, suggestions)) = argument_suggestions(
-            input,
-            cursor,
-            ctx.config,
-            ctx.models,
-            ctx.subagents,
-            ctx.shells,
-        ) {
+        if let Some((range, suggestions)) = argument_suggestions(input, cursor, &ctx) {
             self.files = None;
             self.popup = (!suggestions.is_empty()).then_some(Completion {
                 kind: CompletionKind::Argument,
@@ -158,11 +153,16 @@ impl CompletionState {
 fn argument_suggestions(
     input: &str,
     cursor: usize,
-    config: &AppConfig,
-    models: &HashMap<String, Vec<ModelInfo>>,
-    subagents: &[meh_core::SubagentRunInfo],
-    shells: &[meh_core::ShellTaskInfo],
+    ctx: &CompletionContext<'_>,
 ) -> Option<(Range<usize>, Vec<Suggestion>)> {
+    let CompletionContext {
+        config,
+        models,
+        subagents,
+        shells,
+        connect,
+        ..
+    } = *ctx;
     let before = &input[..cursor];
     let trimmed_start = before.len() - before.trim_start().len();
     let active = &before[trimmed_start..];
@@ -374,11 +374,73 @@ fn argument_suggestions(
                 .map(|v| (v.into(), "Theme value".into(), false))
                 .collect()
         }
+        ("/connect", words) => connect_candidates(config, connect, words)?,
         _ => return None,
     };
 
     let suggestions = rank_suggestions(candidates, query);
     Some((range, suggestions))
+}
+
+/// Candidates for `/connect` after the already-typed `words`.
+fn connect_candidates(
+    config: &AppConfig,
+    connect: &ConnectSnapshot,
+    words: &[&str],
+) -> Option<Vec<(String, String, bool)>> {
+    let fixed = |items: &[(&str, &str, bool)]| {
+        items
+            .iter()
+            .map(|(label, summary, space)| (label.to_string(), summary.to_string(), *space))
+            .collect()
+    };
+    Some(match words {
+        [] => fixed(&[
+            ("list", "Summarize all connectors", false),
+            ("mcp", "MCP tool connectors", true),
+            ("acp", "ACP / T3 Code", true),
+            ("remote", "SSH/VPS remotes", true),
+        ]),
+        ["mcp"] => fixed(&[
+            ("list", "List MCP servers", false),
+            ("add", "Add a curated preset", true),
+            ("remove", "Remove a server", true),
+        ]),
+        ["mcp", "add"] => meh_core::MCP_CONNECTOR_CATALOG
+            .iter()
+            .map(|e| (e.id.into(), e.description.into(), false))
+            .collect(),
+        ["mcp", "remove"] => {
+            let mut names: Vec<(String, String, bool)> = Vec::new();
+            for server in &connect.mcp_servers {
+                if !names.iter().any(|(name, _, _)| name == &server.name) {
+                    names.push((server.name.clone(), server.scope.label().into(), false));
+                }
+            }
+            names
+        }
+        ["acp"] => fixed(&[
+            ("t3-code", "Show client configuration", false),
+            ("test", "Run the ACP handshake test", false),
+        ]),
+        ["remote"] => fixed(&[
+            ("list", "List remotes", false),
+            ("test", "Test SSH connectivity", true),
+            ("remove", "Remove a remote", true),
+        ]),
+        ["remote", "test" | "remove"] => {
+            let remotes = if connect.remotes.is_empty() {
+                &config.remotes
+            } else {
+                &connect.remotes
+            };
+            remotes
+                .iter()
+                .map(|r| (r.id.clone(), r.display_target(), false))
+                .collect()
+        }
+        _ => return None,
+    })
 }
 
 fn filter_candidates(candidates: Vec<(String, String, bool)>, query: &str) -> Vec<Suggestion> {

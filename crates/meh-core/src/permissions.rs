@@ -244,6 +244,13 @@ pub const MANAGED_TOOLS: &[ManagedToolSpec] = &[
             "Launch & cancel cross-provider background subagents (list/status are read-only)",
         base_access: ToolAccess::Shell,
     },
+    ManagedToolSpec {
+        key: "remote_exec",
+        display_name: "remote_exec (SSH Remotes)",
+        description:
+            "Run commands on registered SSH/VPS remotes (per-remote ReadOnly/Ask/Allow still applies)",
+        base_access: ToolAccess::Shell,
+    },
 ];
 
 /// Complete permission policy combining a Standard base mode with Advanced per-tool overrides.
@@ -281,6 +288,7 @@ impl PermissionPolicy {
         tool_overrides.insert("shell".into(), ToolPermissionOverride::Deny);
         tool_overrides.insert("manage_shell".into(), ToolPermissionOverride::Deny);
         tool_overrides.insert("spawn_subagent".into(), ToolPermissionOverride::Deny);
+        tool_overrides.insert("remote_exec".into(), ToolPermissionOverride::Deny);
         Self {
             mode: PermissionMode::Ask,
             tool_overrides,
@@ -349,9 +357,11 @@ impl PermissionPolicy {
 
     pub fn decision_for_tool(&self, name: &str) -> Option<PermissionDecision> {
         let access = match name {
-            "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" => ToolAccess::Read,
+            "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" | "remote_list" => {
+                ToolAccess::Read
+            }
             "write_file" | "edit_file" => ToolAccess::Edit,
-            "shell" | "manage_shell" | "spawn_subagent" => ToolAccess::Shell,
+            "shell" | "manage_shell" | "spawn_subagent" | "remote_exec" => ToolAccess::Shell,
             _ => return None,
         };
         let base = self.mode.base_decision(access);
@@ -484,8 +494,11 @@ mod tests {
     #[test]
     fn background_task_tools_are_managed_shell_tools_appended_last() {
         let keys: Vec<_> = MANAGED_TOOLS.iter().map(|tool| tool.key).collect();
-        assert_eq!(&keys[keys.len() - 2..], &["manage_shell", "spawn_subagent"]);
-        for key in ["manage_shell", "spawn_subagent"] {
+        assert_eq!(
+            &keys[keys.len() - 3..],
+            &["manage_shell", "spawn_subagent", "remote_exec"]
+        );
+        for key in ["manage_shell", "spawn_subagent", "remote_exec"] {
             let spec = MANAGED_TOOLS.iter().find(|tool| tool.key == key).unwrap();
             assert_eq!(spec.base_access, ToolAccess::Shell);
             for (mode, expected) in [
@@ -500,6 +513,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn remote_exec_is_last_managed_shell_tool_and_denied_in_plan() {
+        let last = MANAGED_TOOLS.last().unwrap();
+        assert_eq!(last.key, "remote_exec");
+        assert_eq!(last.base_access, ToolAccess::Shell);
+        // Existing indices stay stable for persisted `/permissions` cursors.
+        assert_eq!(MANAGED_TOOLS[0].key, "read_file");
+        assert_eq!(MANAGED_TOOLS[11].key, "spawn_subagent");
+        let plan = PermissionPolicy::read_only_plan();
+        assert_eq!(
+            plan.decision_for_tool("remote_exec"),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            plan.decision_for_tool("remote_list"),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            PermissionPolicy::from_mode(PermissionMode::FullAccess)
+                .decision_for_tool("remote_exec"),
+            Some(PermissionDecision::Allow)
+        );
     }
 
     #[test]
