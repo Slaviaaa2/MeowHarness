@@ -500,10 +500,16 @@ fn draw_status_bar(
     palette: &UiPalette,
 ) {
     let theme = &state.config.theme;
-    let mut left = if offset == 0 {
-        format!("{identity} · Latest")
+    let effort = state.config.general.reasoning_effort;
+    let effort_seg = if effort != meh_core::ReasoningEffort::Auto {
+        format!(" · Effort: {}", effort.canonical_name())
     } else {
-        format!("{identity} · ↑ {offset} rows")
+        String::new()
+    };
+    let mut left = if offset == 0 {
+        format!("{identity}{effort_seg} · Latest")
+    } else {
+        format!("{identity}{effort_seg} · ↑ {offset} rows")
     };
     let tokens = state.dashboard.history.total_tokens.total();
     if theme.show_token_bar && tokens > 0 {

@@ -34,6 +34,7 @@ struct Compat {
     headers: HeaderMap,
     anthropic: bool,
     bearer: bool,
+    effort: std::sync::atomic::AtomicU8,
     latest: Mutex<Option<UsageSnapshot>>,
 }
 impl Compat {
@@ -53,6 +54,7 @@ impl Compat {
             headers: HeaderMap::new(),
             anthropic,
             bearer: false,
+            effort: std::sync::atomic::AtomicU8::new(meh_core::ReasoningEffort::Auto.as_u8()),
             latest: Mutex::new(None),
         })
     }
@@ -171,7 +173,26 @@ impl Compat {
             });
         }
         if !status.is_success() {
-            return Err(self.error(&format!("HTTP {status}")));
+            let detail = response
+                .text()
+                .ok()
+                .and_then(|body| {
+                    serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v["error"]["message"]
+                                .as_str()
+                                .or_else(|| v["message"].as_str())
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            let t = body.trim();
+                            (!t.is_empty()).then(|| t.chars().take(240).collect())
+                        })
+                })
+                .map(|m| format!("HTTP {status}: {m}"))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(self.error(&detail));
         }
         Ok(response)
     }
@@ -226,9 +247,17 @@ impl Compat {
         callback: &mut dyn FnMut(&str),
     ) -> Result<CompletionResponse> {
         let messages = encode_messages(&req.messages, self.anthropic)?;
+        let effort = meh_core::ReasoningEffort::from_u8(
+            self.effort.load(std::sync::atomic::Ordering::Acquire),
+        );
         let mut body = if self.anthropic {
-            let mut body =
-                json!({"model":req.model,"max_tokens":4096,"stream":true,"messages":messages});
+            let mut max_tokens: u32 = 16_384;
+            let mut body = json!({"model":req.model,"max_tokens":max_tokens,"stream":true,"messages":messages});
+            if let Some(budget) = effort.anthropic_budget_tokens() {
+                max_tokens = (budget + 8_192).max(16_384);
+                body["max_tokens"] = json!(max_tokens);
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            }
             if let Some(system) = req.system_prompt {
                 body["system"] = json!(system);
             }
@@ -238,7 +267,11 @@ impl Compat {
             if let Some(system) = req.system_prompt {
                 messages.insert(0, json!({"role":"system","content":system}));
             }
-            json!({"model":req.model,"stream":true,"stream_options":{"include_usage":true},"messages":messages})
+            let mut body = json!({"model":req.model,"stream":true,"stream_options":{"include_usage":true},"messages":messages});
+            if let Some(level) = effort.openai_api_value() {
+                body["reasoning_effort"] = json!(level);
+            }
+            body
         };
         if !tools.is_empty() {
             for tool in tools {
@@ -606,6 +639,11 @@ macro_rules! adapter {
             }
             fn list_models(&self) -> Result<Vec<ModelInfo>> {
                 self.0.models(true)
+            }
+            fn set_effort(&self, effort: meh_core::ReasoningEffort) {
+                self.0
+                    .effort
+                    .store(effort.as_u8(), std::sync::atomic::Ordering::Release);
             }
             fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
                 self.0.complete(request, &[], &mut |_| {})

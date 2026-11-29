@@ -1563,8 +1563,8 @@ fn config_set_get_reset_persist_one_key_and_report_errors_without_changes() {
 
     run_command(&mut state, "/config list");
     let listing = last_system(&state);
-    assert_eq!(meh_config::setting_specs().len(), 28);
-    assert_eq!(listing.lines().count(), 28, "{listing}");
+    assert_eq!(meh_config::setting_specs().len(), 29);
+    assert_eq!(listing.lines().count(), 29, "{listing}");
     for spec in meh_config::setting_specs() {
         assert!(listing.contains(spec.key), "missing {}", spec.key);
     }
@@ -2076,4 +2076,47 @@ fn update_and_upgrade_commands_enforce_two_step_confirmation() {
             with_rustxng: true,
         })]
     );
+}
+
+#[test]
+fn effort_slash_command_sets_persists_and_rejects_invalid_values() {
+    let dir = tempdir().unwrap();
+    let mut state = app(AppConfig::default());
+    state.config_path = dir.path().join("config.toml");
+
+    submit(&mut state, "/effort");
+    assert!(last_system(&state).contains("Reasoning effort: Auto"));
+    assert!(queued(&mut state).is_empty());
+
+    submit(&mut state, "/thinking high");
+    assert_eq!(
+        state.config.general.reasoning_effort,
+        meh_core::ReasoningEffort::High
+    );
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::SetEffort(meh_core::ReasoningEffort::High)]
+    );
+    let saved = AppConfig::load_from_path(&state.config_path).unwrap();
+    assert_eq!(
+        saved.general.reasoning_effort,
+        meh_core::ReasoningEffort::High
+    );
+
+    submit(&mut state, "/effort xhigh");
+    assert_eq!(
+        state.config.general.reasoning_effort,
+        meh_core::ReasoningEffort::Max
+    );
+    assert_eq!(
+        queued(&mut state),
+        vec![DashboardAction::SetEffort(meh_core::ReasoningEffort::Max)]
+    );
+
+    submit(&mut state, "/effort bogus");
+    assert!(queued(&mut state).is_empty());
+    assert!(matches!(
+        state.timeline.last(),
+        Some(TimelineEntry::Error(_))
+    ));
 }

@@ -54,6 +54,10 @@ struct Cli {
     #[arg(long, value_enum)]
     permission_mode: Option<PermissionMode>,
 
+    /// Override reasoning / thinking effort level (auto, low, medium, high, max)
+    #[arg(long, value_parser = ["auto", "low", "medium", "high", "max", "xhigh"])]
+    effort: Option<String>,
+
     /// Output format for print mode
     #[arg(long, value_enum, default_value = "text")]
     output_format: OutputFormat,
@@ -551,6 +555,11 @@ fn main() -> Result<()> {
             PermissionMode::Plan => meh_core::PermissionPolicy::read_only_plan(),
         };
         config.set_permissions(policy);
+    }
+    if let Some(raw_effort) = cli.effort.as_deref() {
+        if let Some(effort) = meh_core::ReasoningEffort::parse(raw_effort) {
+            config.general.reasoning_effort = effort;
+        }
     }
 
     if cli.acp {

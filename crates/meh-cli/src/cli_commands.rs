@@ -53,6 +53,9 @@ pub fn print_completion(
         "Print session",
     )?;
     let adapter = Adapter::new(cfg.clone())?;
+    adapter
+        .adapter()
+        .set_effort(config.general.reasoning_effort);
     let mut conversation = ConversationRunner::new(config, &cwd)?;
     let response = conversation.complete(adapter.adapter(), model, prompt, None)?;
     if json {

@@ -75,6 +75,19 @@ pub struct CompletionResponse {
     pub provider_items: Vec<serde_json::Value>,
 }
 
+/// Runtime callbacks and policy context passed to native-session CLI/agent adapters
+/// (`ClaudeCli`, `CodexCli`, `CustomCli`, `AcpAgent`).
+pub struct NativeTurnContext<'a> {
+    pub cwd: Option<&'a std::path::Path>,
+    pub policy: &'a meh_core::PermissionPolicy,
+    pub effort: meh_core::ReasoningEffort,
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    pub on_text: &'a mut dyn FnMut(&str),
+    pub on_status: &'a mut dyn FnMut(&str),
+    pub on_tool: &'a mut dyn FnMut(&str, &str),
+    pub approve: &'a mut dyn FnMut(&str, &str) -> bool,
+}
+
 /// Core trait implemented by OpenAI-compat, Anthropic-compat, Claude CLI/SDK,
 /// Sign in with ChatGPT OAuth, Codex CLI, Grok, ACP, and Custom CLI adapters.
 pub trait ProviderAdapter: Send + Sync {
@@ -88,6 +101,18 @@ pub trait ProviderAdapter: Send + Sync {
     fn health_check(&self) -> Result<ProviderStatus>;
     fn list_models(&self) -> Result<Vec<ModelInfo>>;
     fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse>;
+    /// Update the active reasoning effort level for subsequent turns on this adapter.
+    fn set_effort(&self, _effort: meh_core::ReasoningEffort) {}
+    /// Reset any provider-managed native conversation/thread session (called on `/clear`).
+    fn reset_session(&self) {}
+    /// Execute a turn with full live policy, effort, streaming, tool-event, approval, and cancel hooks.
+    fn complete_native_turn(
+        &self,
+        request: CompletionRequest,
+        ctx: &mut NativeTurnContext<'_>,
+    ) -> Result<CompletionResponse> {
+        self.complete_streamed(request, ctx.on_text)
+    }
     /// Deliver text as it becomes available; non-streaming adapters emit once on success.
     fn complete_streamed(
         &self,

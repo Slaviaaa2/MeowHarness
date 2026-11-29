@@ -79,6 +79,7 @@ meh providers disable openai
 | `/login` | `/add-provider`, `/auth` | Open the 9-template provider onboarding wizard |
 | `/providers` | `/p` | Browse providers, status, recovery state, and switch models |
 | `/model [<provider>:]<model>` | `/m` | Open the categorized model picker (with API pricing & specs) or switch directly to `provider:model` |
+| `/effort [auto\|low\|medium\|high\|max]` | `/thinking` | Inspect or set reasoning/thinking effort (`general.reasoning_effort`); maps to Claude `--effort`, Codex `model_reasoning_effort`, OpenAI `reasoning_effort`, Anthropic `thinking`, and ACP `ThoughtLevel` |
 | `/usage` | `/u`, `/limits` | View quota windows, reset tickets (`[r]` to redeem), and reset logs |
 | `/usage record-ticket <provider> <label> [note]` | — | Log an externally used reset ticket locally |
 | `/history` | `/stats`, `/tokens` | View token totals, provider/model breakdowns, and past sessions |

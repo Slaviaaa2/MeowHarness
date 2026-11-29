@@ -506,6 +506,7 @@ impl AppState {
             "/agents" => self.run_agents(raw, args),
             "/shells" => self.run_shells(raw, args),
             "/model" => self.run_model(raw, args),
+            "/effort" => self.run_effort(args),
             "/permissions" => self.run_permissions(raw, args),
             "/reload" => self.run_reload(raw, args),
             "/theme" => self.run_theme(args),
@@ -556,6 +557,47 @@ impl AppState {
             other => self
                 .timeline
                 .push(TimelineEntry::System(format!("{other} is not available."))),
+        }
+    }
+
+    fn run_effort(&mut self, args: &str) {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            let current = self.config.general.reasoning_effort;
+            let choices = meh_core::ReasoningEffort::ALL
+                .iter()
+                .map(|e| {
+                    let marker = if *e == current { "●" } else { "○" };
+                    format!("  {marker} {:<7} — {}", e.canonical_name(), e.description())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.timeline.push(TimelineEntry::System(format!(
+                "Reasoning effort: {} ({})\n{choices}\nSet with `/effort <auto|low|medium|high|max>`.",
+                current.display_name(),
+                current.canonical_name()
+            )));
+            return;
+        }
+        let Some(effort) = meh_core::ReasoningEffort::parse(trimmed) else {
+            self.timeline.push(TimelineEntry::Error(format!(
+                "Unknown effort level '{trimmed}'. Expected: auto, low, medium, high, or max."
+            )));
+            return;
+        };
+        self.config.general.reasoning_effort = effort;
+        self.dashboard
+            .actions
+            .push_back(DashboardAction::SetEffort(effort));
+        match self.config.save_to_path(&self.config_path) {
+            Ok(()) => self.timeline.push(TimelineEntry::System(format!(
+                "Reasoning effort set to {} ({}).",
+                effort.display_name(),
+                effort.canonical_name()
+            ))),
+            Err(err) => self.timeline.push(TimelineEntry::Error(format!(
+                "Reasoning effort set for this session, but could not save config: {err}"
+            ))),
         }
     }
 

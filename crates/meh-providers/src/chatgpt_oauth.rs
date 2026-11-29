@@ -606,6 +606,7 @@ pub struct ChatGptOAuthAdapter {
     client: reqwest::blocking::Client,
     base_url: String,
     usage_client: crate::reset_credits::CodexUsageClient,
+    effort: std::sync::atomic::AtomicU8,
 }
 impl ChatGptOAuthAdapter {
     pub fn new(
@@ -625,6 +626,7 @@ impl ChatGptOAuthAdapter {
             client,
             base_url: RESOURCE.into(),
             usage_client: crate::reset_credits::CodexUsageClient::new(),
+            effort: std::sync::atomic::AtomicU8::new(meh_core::ReasoningEffort::Auto.as_u8()),
         })
     }
     pub fn with_usage_client(mut self, client: crate::reset_credits::CodexUsageClient) -> Self {
@@ -746,6 +748,12 @@ impl ChatGptOAuthAdapter {
         }
         let token = self.access_token()?;
         let mut body = serde_json::json!({"model": request.model, "input": input, "store": false, "stream": true});
+        let effort = meh_core::ReasoningEffort::from_u8(
+            self.effort.load(std::sync::atomic::Ordering::Acquire),
+        );
+        if let Some(level) = effort.openai_api_value() {
+            body["reasoning"] = serde_json::json!({"effort": level});
+        }
         if let Some(system) = request.system_prompt {
             body["instructions"] = serde_json::Value::String(system);
         }
@@ -921,6 +929,10 @@ impl ChatGptOAuthAdapter {
 impl crate::ProviderAdapter for ChatGptOAuthAdapter {
     fn config(&self) -> &meh_core::ProviderConfig {
         &self.config
+    }
+    fn set_effort(&self, effort: meh_core::ReasoningEffort) {
+        self.effort
+            .store(effort.as_u8(), std::sync::atomic::Ordering::Release);
     }
     fn health_check(&self) -> Result<meh_core::ProviderStatus> {
         if !self.config.enabled {

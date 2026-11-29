@@ -286,10 +286,11 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         aliases: &[],
         summary: "Inspect ACP agent connections",
     },
+    SlashCommandDef { name: "/model", aliases: &["/m"], summary: "Browse and switch active provider:model with API pricing & specs" },
     SlashCommandDef {
-        name: "/model",
-        aliases: &["/m"],
-        summary: "Browse and switch active provider:model with API pricing & specs",
+        name: "/effort",
+        aliases: &["/thinking"],
+        summary: "Inspect or set reasoning effort level (auto | low | medium | high | max)",
     },
     SlashCommandDef {
         name: "/permissions",

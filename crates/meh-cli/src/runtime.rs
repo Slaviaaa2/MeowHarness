@@ -395,6 +395,8 @@ impl meh_orchestrator::tool_loop::ExternalTools for McpTools {
 
 /// Conversation history and tool permissions for a single client session.
 struct ConversationRunner {
+    cwd: std::path::PathBuf,
+    effort: meh_core::ReasoningEffort,
     history: HashMap<(String, String), Vec<meh_providers::ConversationMessage>>,
     engine: meh_orchestrator::tools::ToolEngine,
     system_prompt: Option<String>,
@@ -444,6 +446,8 @@ impl ConversationRunner {
             .secrets_mut()
             .set_persistent_store(Arc::new(KeyringCredentialStore::new()));
         Ok(Self {
+            cwd: cwd.to_path_buf(),
+            effort: config.general.reasoning_effort,
             history: HashMap::new(),
             engine,
             system_prompt: skill_prompt(&registry, additional_roots),
@@ -487,19 +491,68 @@ impl ConversationRunner {
                     adapter.id()
                 )));
             }
-            let response = adapter.complete_streamed(
+            let mut on_text = |delta: &str| {
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
+                    }
+                }
+            };
+            let mut on_status = |status: &str| {
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let _ = tx.send(TuiEvent::Activity(status.to_string()));
+                    }
+                }
+            };
+            let mut on_tool = |tool_name: &str, raw_args: &str| {
+                if !is_cancelled() {
+                    if let Some(tx) = approval_tx {
+                        let detail = compact_tool_detail(tool_name, raw_args);
+                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
+                            name: tool_name.to_string(),
+                            detail,
+                        }));
+                    }
+                }
+            };
+            let mut approve = |tool_name: &str, arguments: &str| -> bool {
+                if is_cancelled() {
+                    return false;
+                }
+                let Some(tx) = approval_tx else {
+                    return false;
+                };
+                let (reply, rx) = mpsc::channel();
+                if tx
+                    .send(TuiEvent::ToolApproval {
+                        name: tool_name.to_string(),
+                        arguments: arguments.to_string(),
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                rx.recv().unwrap_or(false)
+            };
+            let mut ctx = meh_providers::NativeTurnContext {
+                cwd: Some(&self.cwd),
+                policy: self.engine.policy(),
+                effort: self.effort,
+                cancel,
+                on_text: &mut on_text,
+                on_status: &mut on_status,
+                on_tool: &mut on_tool,
+                approve: &mut approve,
+            };
+            let response = adapter.complete_native_turn(
                 meh_providers::CompletionRequest {
                     model: model.into(),
                     system_prompt: self.system_prompt.clone(),
                     prompt: prompt.into(),
                 },
-                &mut |delta| {
-                    if !is_cancelled() {
-                        if let Some(tx) = approval_tx {
-                            let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
-                        }
-                    }
-                },
+                &mut ctx,
             )?;
             if is_cancelled() {
                 return Err(MehError::Interrupted);
@@ -1172,7 +1225,10 @@ fn dashboard_run(
             acp_decision.clone(),
         ));
         match Adapter::new_with_permissions(cfg.clone(), permissions) {
-            Ok(a) => adapters.push(Arc::new(a)),
+            Ok(a) => {
+                a.adapter().set_effort(config.general.reasoning_effort);
+                adapters.push(Arc::new(a));
+            }
             Err(e) => {
                 unavailable.insert(
                     cfg.id.clone(),
@@ -1381,6 +1437,9 @@ fn dashboard_run(
             Ok(DashboardAction::ClearConversation) => {
                 if let Ok(mut guard) = conversation.try_lock() {
                     guard.history.clear();
+                    for a in &adapters {
+                        a.adapter().reset_session();
+                    }
                     report(tx, "Conversation history cleared.");
                 } else {
                     report(
@@ -1399,6 +1458,16 @@ fn dashboard_run(
                 );
                 *permission_policy = policy;
                 refresh_conversation = true;
+                last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
+            }
+            Ok(DashboardAction::SetEffort(effort)) => {
+                config.general.reasoning_effort = effort;
+                for a in &adapters {
+                    a.adapter().set_effort(effort);
+                }
+                if let Ok(mut guard) = conversation.try_lock() {
+                    guard.effort = effort;
+                }
                 last_config_fp = meh_config::config_files_fingerprint(&dir, Some(&cwd));
             }
             Ok(DashboardAction::SelectModel { .. }) => {
@@ -1746,12 +1815,16 @@ fn dashboard_run(
                     let events_tx = tx.clone();
                     let done_tx = turn_done_tx.clone();
                     let remotes = config.remotes.clone();
+                    let turn_policy = permission_policy.clone();
+                    let turn_effort = config.general.reasoning_effort;
                     thread::spawn(move || {
                         let kind = adapter.adapter().kind();
+                        adapter.adapter().set_effort(turn_effort);
                         let outcome = match conv.lock() {
                             Ok(mut guard) => {
-                                // A remote removed or tightened during the previous turn
-                                // must not survive into this one.
+                                // Always sync latest permission policy, effort, and remotes before each turn.
+                                guard.engine.set_policy(turn_policy);
+                                guard.effort = turn_effort;
                                 guard.engine.set_remotes(remotes);
                                 guard.complete_controlled(
                                     adapter.adapter(),
@@ -2418,6 +2491,7 @@ impl ProtocolHost {
         &self,
         current_provider_id: &str,
         current_model_id: &str,
+        current_effort: meh_core::ReasoningEffort,
     ) -> Vec<agent_client_protocol::v1::schema::SessionConfigOption> {
         use agent_client_protocol::v1::schema::{
             SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
@@ -2470,10 +2544,21 @@ impl ProtocolHost {
         if options.is_empty() {
             return Vec::new();
         }
+        let effort_options: Vec<SessionConfigSelectOption> = meh_core::ReasoningEffort::ALL
+            .iter()
+            .map(|e| {
+                SessionConfigSelectOption::new(e.canonical_name(), e.display_name())
+                    .description(e.description())
+            })
+            .collect();
+        let current_effort = current_effort.canonical_name();
         vec![
             SessionConfigOption::select("model", "Model", current_ref, options)
                 .category(SessionConfigOptionCategory::Model)
                 .description("Active provider and model routed by Meow Harness"),
+            SessionConfigOption::select("effort", "Effort", current_effort, effort_options)
+                .category(SessionConfigOptionCategory::ThoughtLevel)
+                .description("Reasoning / thinking effort level"),
         ]
     }
 }
@@ -2606,11 +2691,15 @@ impl meh_protocol::acp::Backend for ProtocolHost {
         let Some(session) = session else {
             return Vec::new();
         };
-        let (provider_id, model) = match session.lock() {
-            Ok(guard) => (guard.provider_id.clone(), guard.model.clone()),
+        let (provider_id, model, effort) = match session.lock() {
+            Ok(guard) => (
+                guard.provider_id.clone(),
+                guard.model.clone(),
+                guard.conversation.effort,
+            ),
             Err(_) => return Vec::new(),
         };
-        self.build_config_options(&provider_id, &model)
+        self.build_config_options(&provider_id, &model, effort)
     }
     fn set_session_config_option(
         &self,
@@ -2618,13 +2707,13 @@ impl meh_protocol::acp::Backend for ProtocolHost {
     ) -> anyhow::Result<Vec<agent_client_protocol::v1::schema::SessionConfigOption>> {
         let session_id = request.session_id.to_string();
         let config_id = request.config_id.to_string();
-        if config_id != "model" {
+        if config_id != "model" && config_id != "effort" {
             anyhow::bail!("unsupported session config option '{config_id}'");
         }
         let raw_value = request
             .value
             .as_value_id()
-            .ok_or_else(|| anyhow::anyhow!("model config option expects a string value"))?
+            .ok_or_else(|| anyhow::anyhow!("config option '{config_id}' expects a string value"))?
             .to_string();
         let session = self
             .sessions
@@ -2633,6 +2722,19 @@ impl meh_protocol::acp::Backend for ProtocolHost {
             .get(&session_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+        if config_id == "effort" {
+            let effort = meh_core::ReasoningEffort::parse(&raw_value)
+                .ok_or_else(|| anyhow::anyhow!("invalid effort level '{raw_value}'"))?;
+            let mut guard = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
+            guard.conversation.effort = effort;
+            guard.adapter.adapter().set_effort(effort);
+            let current_provider = guard.provider_id.clone();
+            let current_model = guard.model.clone();
+            drop(guard);
+            return Ok(self.build_config_options(&current_provider, &current_model, effort));
+        }
         let enabled_ids: Vec<&str> = self
             .config
             .providers
@@ -2658,16 +2760,18 @@ impl meh_protocol::acp::Backend for ProtocolHost {
                     resolved.provider_id
                 )
             })?;
+        let current_effort = guard.conversation.effort;
         if guard.provider_id != target_cfg.id {
             let servers = merged_mcp_servers(&guard.cwd, guard.client_servers.clone())?;
             let nested = target_cfg.kind == ProviderKind::AcpAgent;
             let nested_servers = nested.then(|| to_acp_mcp_servers(servers.clone()));
-            let conversation = ConversationRunner::new_with_resolved_mcp(
+            let mut conversation = ConversationRunner::new_with_resolved_mcp(
                 &self.config,
                 &guard.cwd,
                 &guard.additional_roots,
                 if nested { None } else { Some(servers) },
             )?;
+            conversation.effort = current_effort;
             let adapter = Adapter::new_with_permissions_at(
                 target_cfg.clone(),
                 guard.approval.clone(),
@@ -2675,6 +2779,7 @@ impl meh_protocol::acp::Backend for ProtocolHost {
                 nested_servers,
                 &guard.additional_roots,
             )?;
+            adapter.adapter().set_effort(current_effort);
             guard.provider_id = target_cfg.id;
             guard.adapter = adapter;
             guard.conversation = conversation;
@@ -2683,7 +2788,7 @@ impl meh_protocol::acp::Backend for ProtocolHost {
         let current_provider = guard.provider_id.clone();
         let current_model = guard.model.clone();
         drop(guard);
-        Ok(self.build_config_options(&current_provider, &current_model))
+        Ok(self.build_config_options(&current_provider, &current_model, current_effort))
     }
     fn prompt(
         &self,
@@ -4259,10 +4364,14 @@ for line in sys.stdin:
             .new_session(NewSessionRequest::new(dir.path().to_path_buf()))
             .unwrap();
         let options = host.session_config_options(&session_id);
-        assert_eq!(options.len(), 1);
+        assert_eq!(options.len(), 2);
         assert_eq!(
             options[0].category,
             Some(SessionConfigOptionCategory::Model)
+        );
+        assert_eq!(
+            options[1].category,
+            Some(SessionConfigOptionCategory::ThoughtLevel)
         );
         let SessionConfigKind::Select(select) = &options[0].kind else {
             panic!("expected model select option");
@@ -4289,5 +4398,15 @@ for line in sys.stdin:
             panic!("expected model select option");
         };
         assert_eq!(updated_select.current_value.to_string(), "p2:gpt-6.2-sol");
+
+        let effort_updated = host
+            .set_session_config_option(SetSessionConfigOptionRequest::new(
+                session_id, "effort", "high",
+            ))
+            .unwrap();
+        let SessionConfigKind::Select(effort_select) = &effort_updated[1].kind else {
+            panic!("expected effort select option");
+        };
+        assert_eq!(effort_select.current_value.to_string(), "high");
     }
 }

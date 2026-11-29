@@ -375,6 +375,16 @@ fn argument_suggestions(
                 .collect()
         }
         ("/connect", words) => connect_candidates(config, connect, words)?,
+        ("/effort", []) => meh_core::ReasoningEffort::ALL
+            .iter()
+            .map(|e| {
+                (
+                    e.canonical_name().to_string(),
+                    e.description().to_string(),
+                    false,
+                )
+            })
+            .collect(),
         ("/update", words) => {
             let candidates = [
                 ("check", "Check latest release without installing", false),

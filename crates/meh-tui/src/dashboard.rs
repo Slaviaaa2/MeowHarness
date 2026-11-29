@@ -126,6 +126,8 @@ pub enum DashboardAction {
     ClearConversation,
     /// Update the active permission policy (base mode + per-tool overrides).
     SetPermissionPolicy(PermissionPolicy),
+    /// Update the active reasoning / thinking effort level (`/effort`).
+    SetEffort(meh_core::ReasoningEffort),
     /// Notify the runtime when the active `provider_id:model_id` selection changes.
     SelectModel {
         provider_id: String,
