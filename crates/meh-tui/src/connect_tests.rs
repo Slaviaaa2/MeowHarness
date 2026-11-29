@@ -39,6 +39,7 @@ fn snapshot() -> ConnectSnapshot {
             binary_path: "/opt/meh".into(),
             t3_code_snippet: "{\n  \"t3\": true\n}".into(),
             zed_snippet: "{\"zed\": true}".into(),
+            opencode_snippet: "{\"mcp\":{}}".into(),
             generic_snippet: "{\"generic\": true}".into(),
             clients: vec![
                 ConnectAcpClientStatus {
@@ -894,7 +895,7 @@ fn completion_covers_every_level() {
     );
     assert_eq!(
         completions(&mut state, "/connect acp install "),
-        ["t3-code", "zed"]
+        ["t3-code", "zed", "opencode"]
     );
     assert_eq!(
         completions(&mut state, "/connect remote "),

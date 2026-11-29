@@ -502,14 +502,26 @@ fn draw_status_bar(
     let theme = &state.config.theme;
     let effort = state.config.general.reasoning_effort;
     let effort_seg = if effort != meh_core::ReasoningEffort::Auto {
-        format!(" · Effort: {}", effort.canonical_name())
+        format!(" · effort:{}", effort.canonical_name())
     } else {
         String::new()
     };
-    let mut left = if offset == 0 {
-        format!("{identity}{effort_seg} · Latest")
+    let tools = state.config.general.cli_tool_mode;
+    let tools_seg = if tools != meh_core::CliToolMode::default() {
+        format!(" · tools:{}", tools.canonical_name())
     } else {
-        format!("{identity}{effort_seg} · ↑ {offset} rows")
+        String::new()
+    };
+    let branch_seg = state
+        .git_branch
+        .as_deref()
+        .map(|branch| format!(" · ⎇ {}", terminal_text(branch)))
+        .unwrap_or_default();
+    let segments = format!("{identity}{branch_seg}{effort_seg}{tools_seg}");
+    let mut left = if offset == 0 {
+        format!("{segments} · Latest")
+    } else {
+        format!("{segments} · ↑ {offset} rows")
     };
     let tokens = state.dashboard.history.total_tokens.total();
     if theme.show_token_bar && tokens > 0 {
@@ -523,10 +535,16 @@ fn draw_status_bar(
     if !theme.show_footer_hints || room < 8 {
         return;
     }
-    let hints = format!(
-        "shift+tab mode · ctrl+o tools · pgup/pgdn scroll · {} newline · /help",
-        format_chord_label(&state.config.keybindings.newline)
+    let newline = format_chord_label(&state.config.keybindings.newline);
+    // `ctrl+t effort` is the first hint dropped: it only appears when the full list fits.
+    let full_hints = format!(
+        "shift+tab mode · ctrl+o tools · ctrl+t effort · pgup/pgdn scroll · {newline} newline · /help"
     );
+    let hints = if Line::raw(full_hints.as_str()).width() <= room {
+        full_hints
+    } else {
+        format!("shift+tab mode · ctrl+o tools · pgup/pgdn scroll · {newline} newline · /help")
+    };
     let hints = truncate_to_width(&hints, room, false);
     let width = Line::raw(hints.as_str()).width() as u16;
     frame.render_widget(
@@ -2280,10 +2298,11 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 palette,
             );
             let inner_h = usize::from(block.inner(area).height);
-            let lines: Vec<Line> = TEMPLATES
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
+            let header = local_cli_status_lines(d.cli_availability, palette);
+            let header_len = header.len();
+            let lines: Vec<Line> = header
+                .into_iter()
+                .chain(TEMPLATES.iter().enumerate().map(|(i, t)| {
                     Line::styled(
                         format!("{} {t}", if i == d.login_template { "›" } else { " " }),
                         if i == d.login_template {
@@ -2294,13 +2313,13 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                             Style::default().fg(palette.text_primary)
                         },
                     )
-                })
+                }))
                 .chain([
                     Line::raw(""),
                     Line::raw("Enter: start selected setup · Esc: cancel"),
                 ])
                 .collect();
-            let scroll = scroll_window(d.login_template, lines.len(), inner_h);
+            let scroll = scroll_window(header_len + d.login_template, lines.len(), inner_h);
             frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
         }
         ActiveModal::Usage => {
@@ -2316,37 +2335,151 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
             )];
             let mut focus_line = 0usize;
             if d.usage_tab == 0 {
-                if d.usage.is_empty() {
-                    lines.push(Line::raw(
-                        "No usage readings available. Press R to refresh.",
-                    ));
-                }
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                // Every enabled provider, plus any provider that still has a cached snapshot,
+                // so a provider never silently disappears from `/usage`.
+                let mut providers: Vec<(String, Option<&'static str>)> = state
+                    .config
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| (p.id.clone(), Some(p.kind.label())))
+                    .collect();
                 for u in &d.usage {
-                    lines.push(Line::styled(
-                        terminal_text(&u.provider_id),
-                        Style::default().fg(palette.accent_soft),
-                    ));
-                    for w in &u.windows {
+                    if !providers.iter().any(|(id, _)| *id == u.provider_id) {
+                        providers.push((u.provider_id.clone(), None));
+                    }
+                }
+                providers.sort_by_key(|(id, _)| {
+                    (
+                        !d.usage
+                            .iter()
+                            .any(|u| u.provider_id == *id && !u.windows.is_empty()),
+                        id.to_lowercase(),
+                    )
+                });
+                let offset = meh_providers::local_time::local_utc_offset_secs();
+                let bar_width = usize::from(area.width.saturating_sub(52)).clamp(18, 26);
+                let muted = Style::default().fg(palette.text_muted);
+                for (id, kind_label) in &providers {
+                    let usage = d.usage.iter().find(|u| u.provider_id == *id);
+                    let meta = d.usage_meta.get(id);
+                    let (status, color) = match d.statuses.get(id) {
+                        Some(meh_core::ProviderStatus::Ready) => ("Ready", palette.success),
+                        Some(meh_core::ProviderStatus::RateLimited { .. }) => {
+                            ("Rate Limited", palette.warning)
+                        }
+                        Some(meh_core::ProviderStatus::AuthExpired { .. }) => {
+                            ("Auth Expired", palette.error)
+                        }
+                        Some(meh_core::ProviderStatus::Disabled) => {
+                            ("Disabled", palette.text_muted)
+                        }
+                        Some(meh_core::ProviderStatus::Offline { .. }) => {
+                            ("Offline", palette.error)
+                        }
+                        None => ("Checking…", palette.text_muted),
+                    };
+                    lines.push(Line::default());
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            terminal_text(id),
+                            Style::default()
+                                .fg(palette.accent_soft)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  {}  ", kind_label.unwrap_or("provider")), muted),
+                        Span::styled(format!("● {status}"), Style::default().fg(color)),
+                    ]));
+                    // Plan / source note + freshness on one line.
+                    let mut info = Vec::new();
+                    if let Some(note) = usage.and_then(|u| u.source_note.as_deref()) {
+                        info.push(terminal_text(note));
+                    }
+                    if let Some(m) = meta {
+                        if let Some(t) = m.fetched_at_unix {
+                            info.push(format!(
+                                "{} {} ago",
+                                if m.stale { "cached" } else { "updated" },
+                                meh_core::usage::format_duration_compact(
+                                    now.saturating_sub(t).max(0) as u64
+                                )
+                            ));
+                        }
+                        if let Some(until) = m.backoff_until_unix.filter(|t| *t > now) {
+                            info.push(format!(
+                                "rate-limited, retry in {}",
+                                meh_core::usage::format_duration_compact((until - now) as u64)
+                            ));
+                        }
+                    }
+                    if !info.is_empty() {
+                        lines.push(Line::styled(format!("  {}", info.join(" · ")), muted));
+                    }
+                    if let Some(error) = meta.and_then(|m| m.error.as_deref()) {
+                        lines.push(Line::styled(
+                            format!("  ⚠ live quota unavailable: {}", terminal_text(error)),
+                            Style::default().fg(palette.warning),
+                        ));
+                    }
+                    let windows = usage.map(|u| u.windows.as_slice()).unwrap_or_default();
+                    let label_width = windows
+                        .iter()
+                        .map(|w| w.label.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .min(28);
+                    for w in windows {
                         let percent = if w.used_percent.is_finite() {
                             w.used_percent.clamp(0.0, 100.0)
                         } else {
                             0.0
                         };
-                        let n = (percent / 10.0).round() as usize;
-                        lines.push(Line::raw(format!(
-                            " {} [{}{}] {:.0}%  reset: {}",
-                            terminal_text(&w.label),
-                            "█".repeat(n),
-                            "░".repeat(10 - n),
-                            percent,
-                            w.remaining_secs
-                                .map(|v| format!("{v}s"))
-                                .unwrap_or_else(|| "unknown".into())
-                        )));
+                        let filled =
+                            ((percent * bar_width as f32 / 100.0).round() as usize).min(bar_width);
+                        let bar_color = match meh_core::usage::usage_severity(percent) {
+                            meh_core::usage::UsageSeverity::Ok => palette.success,
+                            meh_core::usage::UsageSeverity::Warn => palette.warning,
+                            meh_core::usage::UsageSeverity::Critical => palette.error,
+                        };
+                        // Recomputed live from the absolute deadline on every frame.
+                        let reset = match (w.reset_at_unix, w.remaining_secs) {
+                            (Some(at), _) if at <= now => "resetting…".to_string(),
+                            (Some(at), _) => format!(
+                                "resets in {}",
+                                meh_core::usage::format_reset_eta(at, now, offset)
+                            ),
+                            (None, Some(secs)) => format!(
+                                "resets in {}",
+                                meh_core::usage::format_duration_compact(secs)
+                            ),
+                            (None, None) => String::new(),
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw(format!("  {:<label_width$} ", terminal_text(&w.label))),
+                            Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
+                            Span::styled("░".repeat(bar_width - filled), muted),
+                            Span::styled(
+                                format!(" {percent:>3.0}% used"),
+                                Style::default().fg(bar_color),
+                            ),
+                            Span::styled(format!(" ({:.0}% left)", 100.0 - percent), muted),
+                            Span::styled(
+                                if reset.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("  {reset}")
+                                },
+                                muted,
+                            ),
+                        ]));
                     }
-                    for t in &u.reset_tickets {
+                    for t in usage
+                        .map(|u| u.reset_tickets.as_slice())
+                        .unwrap_or_default()
+                    {
                         lines.push(Line::raw(format!(
-                            " Ticket: {} · {} · remaining {}",
+                            "  Ticket: {} · {} · remaining {}",
                             terminal_text(&t.label),
                             if t.eligible {
                                 "eligible"
@@ -2358,6 +2491,27 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                                 .unwrap_or_else(|| "unknown".into())
                         )));
                     }
+                    if usage.is_none() && meta.is_none_or(|m| m.error.is_none()) {
+                        lines.push(Line::styled("  no live quota endpoint", muted));
+                    }
+                    let local = match d.history.by_provider.iter().find(|x| x.provider_id == *id) {
+                        Some(stats) => {
+                            let cost = if stats.plan_covered_requests > 0
+                                && stats.estimated_cost_usd <= f64::EPSILON
+                            {
+                                "plan-covered".to_string()
+                            } else {
+                                format!("${:.2} est.", stats.estimated_cost_usd)
+                            };
+                            format!(
+                                "  local: {} tokens · {} requests · {cost}",
+                                compact_count(stats.tokens.total()),
+                                stats.requests
+                            )
+                        }
+                        None => "  local: no recorded usage".into(),
+                    };
+                    lines.push(Line::styled(local, muted));
                 }
                 let tickets = eligible_tickets(d);
                 if let Some((provider, ticket)) = tickets.get(d.selected_ticket) {
@@ -2371,7 +2525,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 lines.push(Line::raw(if d.confirm_ticket {
                     "Confirm ticket use? Enter confirms · Esc cancels"
                 } else {
-                    "↑/↓ select ticket · r use ticket · R refresh · Tab logs · Esc close"
+                    "R refresh · ↑↓ select ticket · PgUp/PgDn scroll · Tab switch · Esc close"
                 }));
             } else {
                 let filter = FILTERS[d.log_filter.min(FILTERS.len() - 1)];
@@ -2394,7 +2548,12 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 }
                 lines.push(Line::raw("Tab quotas · R refresh · Esc close"));
             }
-            let scroll = scroll_window(focus_line, lines.len(), inner_h);
+            let scroll = if d.usage_scroll > 0 {
+                d.usage_scroll
+                    .min(lines.len().saturating_sub(inner_h) as u16)
+            } else {
+                scroll_window(focus_line, lines.len(), inner_h)
+            };
             frame.render_widget(
                 Paragraph::new(lines)
                     .block(block)
@@ -2580,4 +2739,31 @@ fn daily_trend(days: &[meh_storage::DailyUsagePoint]) -> String {
         date(start),
         date(end)
     )
+}
+
+/// The `/login` "Local CLIs" summary row, or nothing when detection has not run.
+fn local_cli_status_lines(
+    availability: Option<crate::cli_detect::CliAvailability>,
+    palette: &UiPalette,
+) -> Vec<Line<'static>> {
+    let Some(cli) = availability else {
+        return Vec::new();
+    };
+    let badge = |name: &'static str, found: bool| {
+        let (mark, color) = if found {
+            ("✓", palette.success)
+        } else {
+            ("✗", palette.text_muted)
+        };
+        Span::styled(format!("{name} {mark}  "), Style::default().fg(color))
+    };
+    vec![
+        Line::from(vec![
+            Span::styled("Local CLIs: ", Style::default().fg(palette.text_muted)),
+            badge("claude", cli.claude),
+            badge("codex", cli.codex),
+            badge("opencode", cli.opencode),
+        ]),
+        Line::raw(""),
+    ]
 }

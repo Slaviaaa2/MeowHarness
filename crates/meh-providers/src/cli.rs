@@ -89,14 +89,14 @@ fn cli_models_with_defaults(config: &ProviderConfig) -> Vec<ModelInfo> {
     models
 }
 
-fn failure(config: &ProviderConfig, message: &str) -> MehError {
+pub(crate) fn failure(config: &ProviderConfig, message: &str) -> MehError {
     MehError::ProviderUnavailable {
         provider: config.id.clone(),
         message: message.into(),
     }
 }
 
-fn looks_like_rate_limit(text: &str) -> bool {
+pub(crate) fn looks_like_rate_limit(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("rate limit")
         || lower.contains("rate_limit")
@@ -107,7 +107,7 @@ fn looks_like_rate_limit(text: &str) -> bool {
         || lower.contains("usage limit")
 }
 
-fn trim_error_snippet(raw: &str) -> String {
+pub(crate) fn trim_error_snippet(raw: &str) -> String {
     let cleaned: String = raw
         .lines()
         .map(str::trim)
@@ -123,7 +123,7 @@ fn trim_error_snippet(raw: &str) -> String {
     }
 }
 
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(unix)]
     let _ = Command::new("kill")
         .args(["-TERM", "--", &format!("-{pid}")])
@@ -174,7 +174,9 @@ impl Drop for CancelWatch {
     }
 }
 
-fn spawn_stderr_collector(stderr: Option<std::process::ChildStderr>) -> thread::JoinHandle<String> {
+pub(crate) fn spawn_stderr_collector(
+    stderr: Option<std::process::ChildStderr>,
+) -> thread::JoinHandle<String> {
     thread::spawn(move || {
         let Some(mut err) = stderr else {
             return String::new();
@@ -192,7 +194,7 @@ fn spawn_stderr_collector(stderr: Option<std::process::ChildStderr>) -> thread::
     })
 }
 
-fn spawn_command(
+pub(crate) fn spawn_command(
     config: &ProviderConfig,
     default: &str,
     args: &[String],
@@ -331,7 +333,7 @@ pub fn claude_tool_decision(policy: &PermissionPolicy, tool_name: &str) -> Permi
     }
 }
 
-fn is_pure_full_access(policy: &PermissionPolicy) -> bool {
+pub(crate) fn is_pure_full_access(policy: &PermissionPolicy) -> bool {
     let allows = |v: ToolPermissionOverride| {
         matches!(
             v,

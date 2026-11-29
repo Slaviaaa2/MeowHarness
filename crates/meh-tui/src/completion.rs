@@ -236,6 +236,13 @@ fn argument_suggestions(
     }
 
     let candidates: Vec<(String, String, bool)> = match (cmd.name, prev_words.as_slice()) {
+        ("/copy", []) => [
+            ("code", "Copy the last fenced code block"),
+            ("all", "Copy the whole conversation transcript"),
+        ]
+        .iter()
+        .map(|(s, d)| ((*s).into(), (*d).into(), false))
+        .collect(),
         ("/config", []) => ["list", "get", "set", "reset", "validate"]
             .iter()
             .map(|s| {
@@ -466,6 +473,11 @@ fn connect_candidates(
         ["acp", "install" | "remove"] => fixed(&[
             ("t3-code", "T3 Code (~/.t3/userdata/settings.json)", false),
             ("zed", "Zed (~/.config/zed/settings.json)", false),
+            (
+                "opencode",
+                "OpenCode (~/.config/opencode/opencode.json)",
+                false,
+            ),
         ]),
         ["remote"] => fixed(&[
             ("list", "List remotes", false),
@@ -663,12 +675,16 @@ fn scan_files(root: &Path) -> Vec<String> {
                 continue;
             };
             if kind.is_dir() && depth < MAX_DEPTH {
-                if !name.starts_with('.') && !matches!(name, "target" | "node_modules") {
+                if !name.starts_with('.') && !crate::file_mention::is_skipped_dir(name) {
                     directories.push_back((entry.path(), depth + 1));
                 }
             } else if kind.is_file() {
                 let path = entry.path();
                 let relative = path.strip_prefix(root).unwrap_or(&path);
+                // Never offer secret-looking files (`.env*`, `*.pem`, `*.key`, …) for attachment.
+                if crate::file_mention::is_sensitive_path(relative) {
+                    continue;
+                }
                 if let Some(path) = relative.to_str().filter(|p| !p.contains(char::is_control)) {
                     paths.push(path.replace(std::path::MAIN_SEPARATOR, "/"));
                 }

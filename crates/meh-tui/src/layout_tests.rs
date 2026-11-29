@@ -305,7 +305,7 @@ fn status_bar_hints_and_tokens_follow_theme_settings() {
     for expected in [
         "Latest",
         "tokens: 12.3k total",
-        "shift+tab mode · ctrl+o tools · pgup/pgdn scroll · Alt+Enter newline · /help",
+        "shift+tab mode · ctrl+o tools · ctrl+t effort · pgup/pgdn scroll · Alt+Enter newline · /help",
     ] {
         assert!(status.contains(expected), "{expected:?}: {status}");
     }
@@ -313,6 +313,7 @@ fn status_bar_hints_and_tokens_follow_theme_settings() {
     let (rows, _) = render(&state, SIZES[0]);
     assert!(rows.last().unwrap().contains("Latest"));
     assert!(rows.last().unwrap().trim_end().ends_with('…'));
+    assert!(!rows.last().unwrap().contains("ctrl+t effort"));
 
     state.config.theme.show_footer_hints = false;
     state.config.theme.show_token_bar = false;
@@ -412,4 +413,43 @@ fn alt_arrows_scroll_the_timeline_by_three_rows() {
     assert_eq!(state.scroll_offset, 6);
     press(&mut state, KeyCode::Down, KeyModifiers::ALT);
     assert_eq!(state.scroll_offset, 3);
+}
+
+#[test]
+fn status_bar_shows_effort_tools_and_git_branch_when_set() {
+    let mut state = app();
+    state.config.general.reasoning_effort = meh_core::ReasoningEffort::High;
+    state.config.general.cli_tool_mode = meh_core::CliToolMode::Hybrid;
+    state.git_branch = Some("main".into());
+    // The wide terminal leaves room for the `ctrl+t effort` hint as well.
+    let (rows, _) = render(&state, (200, 40));
+    let status = rows.last().unwrap();
+    for expected in ["effort:high", "tools:hybrid", "⎇ main", "ctrl+t effort"] {
+        assert!(status.contains(expected), "{expected:?}: {status}");
+    }
+    // At 160 columns the hint is the first thing dropped, while the state segments stay.
+    let (rows, _) = render(&state, (160, 40));
+    let status = rows.last().unwrap();
+    assert!(status.contains("effort:high"), "{status}");
+    assert!(!status.contains("ctrl+t effort"), "{status}");
+
+    // Auto effort and the native tool mode are the defaults, so neither is shown.
+    state.config.general.reasoning_effort = meh_core::ReasoningEffort::Auto;
+    state.config.general.cli_tool_mode = meh_core::CliToolMode::Native;
+    state.git_branch = None;
+    let (rows, _) = render(&state, (160, 40));
+    let status = rows.last().unwrap();
+    assert!(!status.contains("effort:"), "{status}");
+    assert!(!status.contains("tools:"), "{status}");
+    assert!(!status.contains('⎇'), "{status}");
+}
+
+#[test]
+fn status_bar_branch_refresh_is_skipped_in_tests() {
+    let mut state = app();
+    let now = Instant::now();
+    // Test builds never read the filesystem, so the cache stays unset.
+    assert!(!state.refresh_git_branch(now));
+    assert_eq!(state.git_branch, None);
+    assert_eq!(state.git_branch_checked_at, None);
 }

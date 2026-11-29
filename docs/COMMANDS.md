@@ -23,11 +23,24 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 ## 2. CLI Subcommands
 
 ### Providers & Auth
-- `meh login chatgpt` — Sign in with ChatGPT via browser OAuth PKCE + loopback callback (creates provider `chatgpt`, stores credentials in OS keyring). Use `/login` in the TUI for all 9 templates.
+- `meh login chatgpt` — Sign in with ChatGPT via browser OAuth PKCE + loopback callback (creates provider `chatgpt`, stores credentials in OS keyring). Use `/login` in the TUI for all 10 templates.
+- `meh login opencode` (aliases `oc`, `opencode_cli`) — Find `opencode` on `PATH` or at `~/.opencode/bin/opencode`, check `opencode --version`, and register an `opencode` provider. No secret is stored: OpenCode manages its own credentials (`opencode auth login`). Pick a model afterwards with `/model`.
 - `meh providers [--json]` — Probe enabled providers, compare against the previous session snapshot, and list reachable models (offline providers are reported without failing).
 - `meh providers enable <ID>` / `meh providers disable <ID>` — Enable or disable a provider across every config file that defines it.
 - `meh providers set <ID> [--display-name <NAME>] [--base-url <URL>] [--default-model <MODEL>]` — Update a provider's display name (non-empty), base URL (`http://` or `https://`), or default model; passing `""` clears `--base-url` or `--default-model`.
 - `meh providers remove <ID> --yes` — Remove a provider and any `general.default_provider` / `general.default_model` reference to it (`--yes` required).
+
+#### OpenCode CLI Provider (`open_code_cli`)
+
+Provider kind `open_code_cli` (config aliases `opencode`, `opencode_cli`; label "OpenCode CLI") runs turns through the local OpenCode CLI:
+
+- **Turns**: `opencode run --format json --model <provider/model>[#variant] [--session <id>] [--thinking] [--auto] -- <prompt>`.
+- **Models**: discovered via `opencode models`, with a curated fallback list.
+- **Effort**: `/effort` `low` / `medium` / `high` / `max` maps to the `#low` / `#medium` / `#high` / `#max` model variant; `high` and `max` also add `--thinking`.
+- **Permissions**: `--auto` is passed only under a pure full-access policy (no per-tool overrides). Auto-approve still asks before shell in meh, and OpenCode has no sandbox, so it does not get `--auto`.
+- **Sessions**: multi-turn conversations resume with `--session <id>`.
+- **Cancel**: `Esc` cancels the running turn and kills the whole process tree.
+- **Usage**: `/usage` shows a 7-day OpenCode summary from `opencode stats --days 7 --json` (see [Usage Display](#usage-display)).
 
 ### Configuration
 All `meh config` keys accept either a dotted key (`keybindings.newline`) or a unique bare field name (`newline`). Secrets are never stored in or exposed via `config.toml` (use `/secrets`).
@@ -49,11 +62,39 @@ meh providers disable openai
 ```
 
 ### Usage, Reset Tickets & History
-- `meh usage [--provider <ID>]` — Live-probe enabled providers (or one provider), persist statuses/recoveries, and display status, startup diff, quota windows, and eligible reset tickets.
+- `meh usage [--provider <ID>]` — Live-probe enabled providers (or one provider), persist statuses/recoveries, and display every enabled provider's status, startup diff, quota windows, and eligible reset tickets (see [Usage Display](#usage-display)). `R` in the view forces a fresh fetch.
 - `meh usage --logs [--provider <ID>]` — Show recorded reset event logs from SQLite.
 - `meh usage --use-ticket <PROVIDER> --ticket-id <ID> --yes` — Redeem a real provider reset ticket (`--yes` required), log a `ManualTicket` event, and print refreshed usage.
 - `meh usage --record-ticket <PROVIDER> --ticket-label <LABEL> [--note <TEXT>]` — Record a ticket already used outside `meh` (does not contact the provider).
 - `meh history [--provider <ID>] [--days <N>]` — Print token totals, provider/model breakdowns, and recent sessions (`N >= 1`).
+
+#### Usage Display
+
+`/usage` and `meh usage` both list every enabled provider: live-quota providers first, then API and local ones. Each entry shows:
+
+- **Status badge**: `Ready`, `Rate Limited`, `Auth Expired`, or `Offline`.
+- **Plan / source note**, such as `Plan: Plus` or `Plan: Max`.
+- **Freshness**, such as `updated 12s ago` or `cached 3m ago · rate-limited, retry in 4m`.
+- **Live-quota error**: when the usage endpoint fails, its reason is shown and cached windows stay visible.
+- **Local total**: token and cost totals from history.
+
+Each quota window has a wide bar (green below 65%, amber 65–89%, red at 90% or more, using theme colors), a `XX% used (YY% left)` label, and a live countdown with the local clock time, such as `resets in 2h 19m · 14:30` or `6d 2h · Dec 05 20:00`. A countdown past its reset time shows `resetting…`.
+
+- **Claude**: `5h`, weekly, and `Weekly (Opus)` / `Weekly (Sonnet)` when present.
+- **Codex**: windows labelled from their real length (`5h`, `7d`, `30d`), plus `Code review · …` limits.
+- **OpenCode**: a 7-day summary from `opencode stats --days 7 --json` (sessions, prompts, tokens, cost).
+- **Expired Claude login**: shows `Claude OAuth token expired — run 'claude' to refresh login`.
+
+Background refresh is cached: usage endpoints are polled at most every 120 s. On HTTP 429 the interval backs off exponentially (120 s → 240 s → 480 s, capped at 900 s). `R` always forces a fresh fetch.
+
+Keys in the `/usage` view:
+
+| Key | Action |
+| --- | --- |
+| `R` | Refresh now (forced fetch) |
+| `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Scroll |
+| `Tab` | Switch tab |
+| `Esc` | Close |
 
 ### Web Search
 - `meh search [OPTIONS] <QUERY>...` — Search the web from the command line (see [Web Search](#5-web-search)).
@@ -78,11 +119,11 @@ meh providers disable openai
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `/login` | `/add-provider`, `/auth` | Open the 9-template provider onboarding wizard |
+| `/login` | `/add-provider`, `/auth` | Open the 10-template provider onboarding wizard |
 | `/providers` | `/p` | Browse providers, status, recovery state, and switch models |
 | `/model [<provider>:]<model>` | `/m` | Open the categorized model picker (with API pricing & specs) or switch directly to `provider:model` |
-| `/effort [auto\|low\|medium\|high\|max]` | `/thinking` | Inspect or set reasoning/thinking effort (`general.reasoning_effort`); maps to Claude `--effort`, Codex `model_reasoning_effort`, OpenAI `reasoning_effort`, Anthropic `thinking`, and ACP `ThoughtLevel` |
-| `/usage` | `/u`, `/limits` | View quota windows, reset tickets (`[r]` to redeem), and reset logs |
+| `/effort [auto\|low\|medium\|high\|max]` | `/thinking` | Inspect or set reasoning/thinking effort (`general.reasoning_effort`); maps to Claude `--effort`, Codex `model_reasoning_effort`, OpenAI `reasoning_effort`, Anthropic `thinking`, ACP `ThoughtLevel`, and OpenCode `#low`/`#medium`/`#high`/`#max` model variants |
+| `/usage` | `/u`, `/limits` | View quota windows for every enabled provider (status, freshness, local token/cost totals; `R` refreshes, see [Usage Display](#usage-display)), reset tickets (`[r]` to redeem), and reset logs |
 | `/usage record-ticket <provider> <label> [note]` | — | Log an externally used reset ticket locally |
 | `/history` | `/stats`, `/tokens` | View token totals, provider/model breakdowns, and past sessions |
 | `/theme [<preset>\|set <field> <value>\|reset]` | `/color` | Open the 3-tab theme & style customizer (`Presets` \| `Colors (HSL)` \| `Style & Layout`), apply a preset, set a field, or reset |
@@ -103,7 +144,9 @@ meh providers disable openai
 | `/update [check\|apply\|confirm\|nightly\|source\|--with-rustxng\|--yes]` | `/upgrade` | Check for newer releases or self-update `meh` with 2-step confirmation and SHA-256 verification |
 | `/compact` | — | Summarize older conversation turns (preserves tool-call/result pairs) |
 | `/context` | — | Show loaded instruction docs, skills, prompt size, turns, and MCP tool count |
+| `/status` | `/cost`, `/info` | One-shot status card: active `provider:model`, permission mode, effort, CLI tool mode, cwd with git branch and dirty count, session tokens and estimated cost (or plan-covered), MCP servers and skills loaded, and the latest quota summary |
 | `/diff` / `/undo` | — | Inspect or revert the latest file checkpoint |
+| `/copy [code\|all]` | — | Copy the last assistant reply (default), its last fenced code block (`code`), or the whole transcript (`all`) via OSC 52 plus a native clipboard tool when available (`wl-copy`, `xclip`, `xsel`, `pbcopy`); terminal drag-select still works (no forced mouse capture) |
 | `/clear` | — | Clear timeline and conversation history |
 | `/help` | `/?` | Interactive command launcher and keybindings reference |
 | `/quit` | `/exit`, `/q` | Save provider snapshot and exit |
@@ -118,6 +161,9 @@ meh providers disable openai
 7. **Gemini** — API key & optional base URL (defaults to Google's OpenAI-compatible endpoint)
 8. **ACP** — Agent command (whitespace-split args; no shell quoting), optional model, `AuthMethod::None`
 9. **Custom CLI** — Command template (`{{prompt}}`, `{{model}}`, `{{system_prompt}}`)
+10. **OpenCode CLI** — Local `opencode` CLI (provider kind `open_code_cli`, config aliases `opencode`, `opencode_cli`). No secret is stored; OpenCode manages its own credentials via `opencode auth login`.
+
+`/login` also shows local CLI detection badges (`claude ✓`, `codex ✓`, `opencode ✓`).
 
 ---
 
@@ -125,7 +171,6 @@ meh providers disable openai
 
 ### Composer & Running-Agent Controls
 - **Submit / Queue**: `Enter` sends your prompt when idle, or queues a follow-up prompt when the agent is busy (auto-dispatched once the current turn finishes).
-- **Background Shell Shortcut (`!<command>`)**: Typing `!<command>` (e.g., `!cargo test`) in the main composer launches it as a background shell instead of sending a prompt.
 - **Force-send (Steer)**: `Ctrl+S` (configurable via `[keybindings].steer_send`) interrupts an in-flight turn and immediately sends the composer text.
 - **Interrupt / Edit Queue**: `Esc` when busy with queued prompts and an empty composer pulls all queued prompts back into the composer for editing and clears the queue (without interrupting). Otherwise `Esc` interrupts a running agent turn, or when idle closes the active modal, popup, or toast.
 - **Quick Permission Cycle**: `Shift+Tab` (when idle on the main screen with no modal, approval, or completion open) cycles permission mode `Ask Me` → `Auto Approve` → `Full Access` → `Ask Me` and persists the selection.
@@ -134,6 +179,18 @@ meh providers disable openai
 - **Newline (Multiline Composer)**: `Alt+Enter` by default (configurable via `[keybindings].newline`: `alt+enter`, `shift+enter`, `ctrl+enter`, `ctrl+j`), plus `Shift+Enter`, `Ctrl+J`, trailing `\` + `Enter`, and bracketed paste. The input box auto-expands up to 8 rows.
 - **Input History & Readline Shortcuts**: `↑` / `↓` move between lines inside multiline text and browse prior prompts at the top/bottom boundary; `Ctrl+A` / `Ctrl+E` (line start/end), `Ctrl+U` / `Ctrl+K` (kill before/after cursor), `Ctrl+W` (delete word), `Ctrl+L` (clear timeline), `Ctrl+C` (clears input → interrupts busy agent → exits when idle & empty).
 - **Consistent 2-Step Modal Navigation**: In tabbed or multi-pane modals (`/config`, `/permissions`, `/providers`, `/theme`), `←` / `→` / `Tab` always navigate between tabs/panes, `↑` / `↓` move inside the focused list, `Enter` enters edit/selection mode and confirms, and `Esc` discards only the current edit or steps back one level.
+
+### Composer Input Shortcuts
+
+| Input | Action |
+| --- | --- |
+| `!<command>` | **Shell escape**: runs `<command>` inline in the workspace directory and shows its output (exit code, capped and secret-redacted) in the timeline without an LLM turn. Gated by the permission policy for the `shell` tool: **Ask** shows an approval card, **Deny** refuses it. |
+| `!&<command>` | Starts `<command>` as a background shell (the previous `!` behavior; see [Background Shells](#6-background-shells--live-subagents)). |
+| `@` | Opens fuzzy workspace file completion. Skips `.git`, `target`, `node_modules`, `.meh`, `dist`, `build`, and similar directories, plus secret files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`). Paths with spaces use quotes: `@"my dir/file.txt"`. |
+| `Ctrl+T` | Cycles reasoning effort Auto → Low → Medium → High → Max (persisted like `/effort`). |
+
+- **`@file` attachments**: On submit, referenced files inside the workspace are attached as `<attached_file path="…">` blocks. Only UTF-8 text is attached (32 KiB per file, 96 KiB total); symlink and `..` escapes are rejected. A system line lists the attached and skipped files.
+- **Status footer**: Shows `effort:<level>` when effort is not `auto`, `tools:<mode>` when `general.cli_tool_mode` is not `native`, and the current git branch.
 
 ### Docked Tool Approval Card
 When a tool requires approval, a compact card docks directly above the composer (keeping the timeline visible above) with a structured preview (`$ <command>`, compact diff for `edit_file`/`write_file`, or key-value arguments) and three choices:
@@ -372,7 +429,7 @@ meh config set web_search.rustxng_url http://127.0.0.1:29483
 
 ## 6. Background Shells & Live Subagents
 
-### Background Shells (`!<command>`, `/shells`, `shell`, `manage_shell`)
+### Background Shells (`!&<command>`, `/shells`, `shell`, `manage_shell`)
 
 Background shells run via `sh -c` (Unix) or `cmd /C` (Windows) with piped stdin/stdout/stderr and IDs `sh-1`, `sh-2`, …. Active secrets (from `/secrets` or `request_secret`) are injected identically to foreground `shell`, and all output is scrubbed of secret values before it is stored or shown. Output is kept in a bounded **64 KiB** buffer (oldest output dropped and marked truncated). Killing a shell terminates its entire process group, and all background shells are killed when `meh` exits.
 
@@ -384,7 +441,7 @@ Background shells run via `sh -c` (Unix) or `cmd /C` (Windows) with piped stdin/
   - `/shells input <id> <text>` — Send stdin input to a running/waiting shell.
   - `/shells kill <id>` — Terminate a background shell's process group.
   - `/shells show <id>` — Inspect a background shell's status and output.
-- **Composer shortcut**: `!<command>` (e.g., `!cargo test`) runs `<command>` directly as a background shell without sending a prompt.
+- **Composer shortcut**: `!&<command>` (e.g., `!&cargo test`) runs `<command>` directly as a background shell without sending a prompt. A plain `!<command>` is a foreground [shell escape](#composer-input-shortcuts) that shows its output inline.
 - **Agent tools & permissions**:
   - `shell` accepts optional `background: true`, returning `{id, pid, status, command}` immediately. Background shells follow the `shell` permission rule.
   - `manage_shell` manages background shells with `action: list | status | send_input | kill`, `id`, `input`, and `tail_bytes`. It has its own managed tool key `manage_shell` in `/permissions` → **Advanced** (Shell class: **Ask** under *Ask Me* / *Auto Approve*, **Allow** under *Full Access*). Its read-only `list` and `status` actions never prompt (only an explicit **Deny** blocks them); legacy `plan` mode denies it.
@@ -416,7 +473,7 @@ Aliases: `/conn`, `/integrations`.
 - `/connect` — Open the 3-tab Connector Hub modal (see [TUI Design](./TUI_DESIGN.md#38-connect--connector-hub-3-tab-modal)).
 - `/connect list` — Summarize configured MCP servers, ACP agents, and remotes.
 - `/connect mcp [list|add <preset>|remove <name>]` — List MCP connectors, or open the modal with the 2-step confirmation pre-opened to add `<preset>` or remove `<name>` (nothing is written without confirming).
-- `/connect acp [t3-code|test|install <t3-code|zed>|remove <t3-code|zed>]` — Show T3 Code / Zed `meh --acp` config, run a live ACP v1 `initialize` handshake test, or open the 2-step confirmation to auto-configure / remove `meh` in T3 Code (`~/.t3/userdata/settings.json`) or Zed (`~/.config/zed/settings.json`).
+- `/connect acp [t3-code|test|install <t3-code|zed|opencode>|remove <t3-code|zed|opencode>]` — Show T3 Code / Zed `meh --acp` config, run a live ACP v1 `initialize` handshake test, or open the 2-step confirmation to auto-configure / remove `meh` in T3 Code (`~/.t3/userdata/settings.json`) or Zed (`~/.config/zed/settings.json`). `opencode` adds or removes the `meh` MCP entry in OpenCode's config (see below).
 - `/connect remote [list|test <id>|remove <id>]` — List remotes, run a live SSH `BatchMode` connectivity test, or open the 2-step remove confirmation.
 
 ### CLI (`meh connect`)
@@ -427,7 +484,7 @@ meh connect mcp catalog
 meh connect mcp add <PRESET> [--project] [--install] [--yes] [--url <URL>] [--root <DIR>]
 meh connect mcp add-custom <NAME> (--command <CMD> [--arg <ARG>...] | --url <URL>) [--project]
 meh connect mcp remove <NAME> [--project] --yes
-meh connect acp install <t3-code|zed> [--path <SETTINGS_JSON>] [--remove] [--yes] [--no-test]
+meh connect acp install <t3-code|zed|opencode> [--path <SETTINGS_JSON>] [--remove] [--yes] [--no-test]
 meh connect acp t3-code [--json] [--test]
 meh connect acp test [--in-process]
 meh connect remote list [--json]
@@ -438,6 +495,8 @@ meh connect remote remove <ID> --yes
 
 - `meh connect mcp add`: prints the exact server command before writing; `--install` requires `--yes` in non-interactive use; `--url` applies only to `unity` (HTTP bridge); `--root` overrides the workspace root for `filesystem`.
 - `meh connect acp install <t3-code|zed>`: atomically merges Meow Harness (`meh --acp`) into the client's `settings.json` (creating a `.bak` backup and preserving all other providers/keys) and runs a live ACP handshake check. Pass `--remove --yes` to uninstall cleanly.
+- `meh connect acp install opencode` (aliases `open-code`, `oc`) / `--remove`: adds or removes `mcp."meow-harness" = {"type":"local","command":["<meh>","mcp","serve"],"enabled":true}` in `~/.config/opencode/opencode.json`, so OpenCode can use `meh` tools over MCP. Respects `OPENCODE_CONFIG` and `$XDG_CONFIG_HOME`, writes a `.bak` backup, preserves all other keys, and refuses to touch JSONC or invalid JSON.
+- OpenCode as an outbound ACP agent: in `/connect` → ACP, add an agent with the command `opencode acp`.
 - `meh connect acp test` (and `acp t3-code --test`): runs a real ACP v1 `initialize` handshake by spawning `meh --acp` (15 s timeout); `--in-process` tests the built-in ACP server without spawning a process. `meh --acp` advertises all enabled providers' models via ACP v1 `SessionConfigOptionCategory::Model` (`session/new` & `session/set_config_option`).
 - `meh connect remote add` writes to the global `~/.meh/config.toml`; passwords and passphrases are never accepted (use SSH keys / `ssh-agent`).
 

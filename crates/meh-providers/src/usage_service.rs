@@ -63,6 +63,32 @@ pub struct ProviderReading {
     pub status: ProviderStatus,
     pub usage: Option<UsageSnapshot>,
     pub usage_error: Option<String>,
+    /// Time the retained snapshot was fetched.
+    pub usage_fetched_at_unix: Option<i64>,
+    /// Whether the returned snapshot was retained from an earlier poll.
+    pub usage_stale: bool,
+    /// Earliest scheduled retry after a rate limit.
+    pub usage_backoff_until_unix: Option<i64>,
+}
+
+/// Minimum interval between automatic usage requests.
+pub const USAGE_TTL_SECS: i64 = 120;
+
+/// Identify a usage endpoint rate limit.
+pub fn is_rate_limit_error(error: &MehError) -> bool {
+    matches!(error, MehError::RateLimited { .. }) || {
+        let text = error.to_string().to_lowercase();
+        text.contains("429") || text.contains("rate limit")
+    }
+}
+
+#[derive(Default)]
+struct UsageState {
+    snapshot: Option<UsageSnapshot>,
+    last_success: Option<i64>,
+    error: Option<String>,
+    next: i64,
+    limits: u32,
 }
 
 pub struct UsageService<'a> {
@@ -72,6 +98,7 @@ pub struct UsageService<'a> {
     explicit_limits: HashMap<String, ProviderStatus>,
     sink: &'a dyn ResetEventSink,
     subscribers: Vec<Sender<RecoveryAlert>>,
+    usage_state: HashMap<String, UsageState>,
 }
 
 impl<'a> UsageService<'a> {
@@ -83,6 +110,7 @@ impl<'a> UsageService<'a> {
             explicit_limits: HashMap::new(),
             sink,
             subscribers: Vec::new(),
+            usage_state: HashMap::new(),
         }
     }
 
@@ -179,6 +207,15 @@ impl<'a> UsageService<'a> {
 
     /// Probe enabled providers independently, preserving failures as offline readings.
     pub fn poll(&mut self, now_unix: i64) -> Result<Vec<ProviderReading>> {
+        self.poll_with_options(now_unix, false)
+    }
+
+    /// Poll providers, optionally bypassing usage TTL and backoff.
+    pub fn poll_with_options(
+        &mut self,
+        now_unix: i64,
+        force_usage_refresh: bool,
+    ) -> Result<Vec<ProviderReading>> {
         let mut readings = Vec::new();
         for provider in &self.providers {
             if !provider.adapter.config().enabled {
@@ -214,11 +251,43 @@ impl<'a> UsageService<'a> {
                 },
                 other => other,
             };
-            let (usage, usage_error) = match provider.tracker.map(UsageTracker::fetch_usage) {
-                Some(Ok(snapshot)) => (Some(snapshot), None),
-                Some(Err(e)) => (None, Some(e.to_string())),
-                None => (None, None),
-            };
+            let state = self.usage_state.entry(id.to_owned()).or_default();
+            let mut fetched = false;
+            if let Some(tracker) = provider.tracker {
+                if force_usage_refresh
+                    || state.last_success.is_none() && state.error.is_none()
+                    || now_unix >= state.next
+                {
+                    match tracker.fetch_usage() {
+                        Ok(snapshot) => {
+                            state.snapshot = Some(snapshot);
+                            state.last_success = Some(now_unix);
+                            state.error = None;
+                            state.limits = 0;
+                            state.next = now_unix.saturating_add(USAGE_TTL_SECS);
+                            fetched = true;
+                        }
+                        Err(error) => {
+                            if is_rate_limit_error(&error) {
+                                state.limits = state.limits.saturating_add(1);
+                                let delay = 120_i64
+                                    .saturating_mul(1_i64 << state.limits.saturating_sub(1).min(3))
+                                    .min(900);
+                                state.next = now_unix.saturating_add(delay);
+                            } else {
+                                state.limits = 0;
+                                state.next = now_unix.saturating_add(USAGE_TTL_SECS);
+                            }
+                            state.error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+            let usage = state.snapshot.clone();
+            let usage_error = state.error.clone();
+            let usage_fetched_at_unix = state.last_success;
+            let usage_stale = usage.is_some() && !fetched;
+            let usage_backoff_until_unix = (state.limits > 0).then_some(state.next);
             if status.is_rate_limited() {
                 self.recovery_logged.remove(id);
             }
@@ -243,6 +312,9 @@ impl<'a> UsageService<'a> {
                 status,
                 usage,
                 usage_error,
+                usage_fetched_at_unix,
+                usage_stale,
+                usage_backoff_until_unix,
             });
         }
         Ok(readings)
@@ -573,6 +645,53 @@ mod tests {
             },
             status: Mutex::new(limited()),
         }
+    }
+    #[test]
+    fn usage_ttl_force_backoff_and_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Tracker(AtomicUsize);
+        impl UsageTracker for Tracker {
+            fn fetch_usage(&self) -> Result<UsageSnapshot> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if (1..=4).contains(&n) {
+                    return Err(MehError::RateLimited {
+                        provider: "p".into(),
+                        retry_after_secs: None,
+                        message: "rate limit".into(),
+                    });
+                }
+                Ok(UsageSnapshot {
+                    provider_id: "p".into(),
+                    captured_at_unix: 0,
+                    windows: vec![],
+                    reset_tickets: vec![],
+                    source_note: None,
+                })
+            }
+            fn use_reset_ticket(&self, _: &str) -> Result<UsageSnapshot> {
+                self.fetch_usage()
+            }
+        }
+        let provider = mock();
+        let tracker = Tracker(AtomicUsize::new(0));
+        let sink = Sink::default();
+        let mut service = UsageService::new(
+            vec![Provider {
+                adapter: &provider,
+                tracker: Some(&tracker),
+            }],
+            &sink,
+        );
+        assert!(!service.poll(0).unwrap()[0].usage_stale);
+        assert!(service.poll(1).unwrap()[0].usage_stale);
+        assert_eq!(tracker.0.load(Ordering::SeqCst), 1);
+        for (now, delay) in [(1, 120), (2, 240), (3, 480), (4, 900)] {
+            let reading = service.poll_with_options(now, true).unwrap().remove(0);
+            assert!(reading.usage.is_some() && reading.usage_error.is_some());
+            assert_eq!(reading.usage_backoff_until_unix, Some(now + delay));
+        }
+        let reading = service.poll_with_options(5, true).unwrap().remove(0);
+        assert!(reading.usage_error.is_none() && !reading.usage_stale);
     }
     #[test]
     fn restored_inference_limit_survives_health_probes_and_offline_restart() {

@@ -23,6 +23,23 @@ pub struct SearchCommand {
     pub include_raw_content: bool,
 }
 
+/// Destination selected by `/copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    LastReply,
+    LastCode,
+    All,
+}
+/// Parse `/copy` arguments, defaulting to the last reply.
+pub fn parse_copy_target(args: &str) -> Result<CopyTarget, String> {
+    match args.trim() {
+        "" => Ok(CopyTarget::LastReply),
+        "code" => Ok(CopyTarget::LastCode),
+        "all" => Ok(CopyTarget::All),
+        _ => Err("Usage: /copy [code|all]".into()),
+    }
+}
+
 pub fn parse_search_args(args: &str) -> Result<SearchCommand, String> {
     let mut words = args.split_whitespace().peekable();
     let (mut provider, mut max_results, mut language, mut time_range, mut raw) =
@@ -345,6 +362,8 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { name: "/config", aliases: &["/settings", "/cfg"], summary: "Inspect and change settings: /config list|get|set|reset|validate" },
     SlashCommandDef { name: "/search", aliases: &["/web", "/ws"], summary: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback)" },
     SlashCommandDef { name: "/update", aliases: &["/upgrade"], summary: "Check for updates or self-update meh: /update [check|apply|nightly|source|confirm]" },
+    SlashCommandDef { name: "/copy", aliases: &[], summary: "Copy last reply, last code block, or transcript to clipboard" },
+    SlashCommandDef { name: "/status", aliases: &["/cost", "/info"], summary: "Show session status: model, permissions, effort, tokens, cost, git, MCP, quota" },
 ];
 
 /// Match slash commands and aliases, preferring exact and prefix matches.

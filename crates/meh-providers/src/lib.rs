@@ -3,7 +3,10 @@
 pub mod chatgpt_oauth;
 pub mod cli;
 pub mod compat;
+pub mod local_time;
+pub mod opencode;
 pub use cli::{ClaudeCliAdapter, CodexCliAdapter, GenericCliAdapter};
+pub use opencode::OpenCodeCliAdapter;
 pub mod reset_credits;
 pub use reset_credits::{
     deterministic_request_id, ClaudeUsageClient, CodexUsageClient, ResetCreditCoordinator,

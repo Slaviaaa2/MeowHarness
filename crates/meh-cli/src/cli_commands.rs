@@ -178,7 +178,7 @@ fn probe(config: &AppConfig, only: Option<&str>) -> anyhow::Result<ProbeReport> 
     let mut service = super::UsageService::new(refs, &sink);
     service.restore_inference_limits(&previous);
     let now = super::now();
-    let readings = service.poll(now)?;
+    let readings = service.poll_with_options(now, true)?;
     let startup = service.startup_report_for_readings(&previous, &readings, now)?;
     for r in &readings {
         statuses.insert(r.provider_id.clone(), r.status.clone());
@@ -302,14 +302,29 @@ fn format_usage_entry(
     match usage {
         Some(usage) if !usage.windows.is_empty() || !usage.reset_tickets.is_empty() => {
             for w in &usage.windows {
-                let reset = remaining(w.reset_at_unix, w.remaining_secs, now)
-                    .map(|s| format!("resets in {}", format_duration(s)))
+                let reset = w
+                    .reset_at_unix
+                    .map(|t| {
+                        format!(
+                            "resets in {}",
+                            meh_core::usage::format_reset_eta(
+                                t,
+                                now,
+                                meh_providers::local_time::local_utc_offset_secs()
+                            )
+                        )
+                    })
+                    .or_else(|| {
+                        w.remaining_secs
+                            .map(|s| format!("resets in {}", format_duration(s)))
+                    })
                     .unwrap_or_else(|| "reset time unknown".into());
                 out.push_str(&format!(
-                    "  {} [{}]: {:.1}% used, {reset}\n",
+                    "  {} [{}]: {:.1}% used ({:.1}% left), {reset}\n",
                     w.label,
                     w.kind.label(),
-                    w.used_percent
+                    w.used_percent,
+                    100.0 - w.used_percent.clamp(0.0, 100.0)
                 ));
             }
             let eligible: Vec<_> = usage
@@ -744,7 +759,7 @@ mod tests {
         );
         assert!(text.contains("status:  ready"));
         assert!(text.contains("RecoveredSinceLastSession"));
-        assert!(text.contains("42.0% used, resets in 2h 13m"));
+        assert!(text.contains("42.0% used (58.0% left), resets in 2h 13m"));
         assert!(text.contains("reset ticket: bonus (2 left)"));
         assert!(!text.contains("spent"));
         assert!(!text.contains("no live quota data"));

@@ -473,6 +473,7 @@ fn acp_detail(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
     for (title, snippet) in [
         ("T3 Code snippet (reference)", &bridge.t3_code_snippet),
         ("Zed snippet (reference)", &bridge.zed_snippet),
+        ("OpenCode snippet (reference)", &bridge.opencode_snippet),
     ] {
         lines.push(heading(p, title));
         lines.extend(snippet.lines().map(|line| Line::raw(clean(line))));

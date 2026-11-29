@@ -80,6 +80,7 @@ pub struct ConnectAcpBridge {
     pub binary_path: String,
     pub t3_code_snippet: String,
     pub zed_snippet: String,
+    pub opencode_snippet: String,
     pub generic_snippet: String,
     pub clients: Vec<ConnectAcpClientStatus>,
 }
@@ -501,13 +502,16 @@ fn start_remote_test(app: &mut AppState, id: &str) -> bool {
 /// Post the client snippets to the timeline so they can be copied from the terminal.
 fn post_snippets(app: &mut AppState) {
     let bridge = &app.connect.acp_bridge;
-    if bridge.t3_code_snippet.is_empty() && bridge.zed_snippet.is_empty() {
+    if bridge.t3_code_snippet.is_empty()
+        && bridge.zed_snippet.is_empty()
+        && bridge.opencode_snippet.is_empty()
+    {
         note(app, false, "ACP configuration is not loaded yet.");
         return;
     }
     let text = format!(
-        "ACP client configuration for meh --acp\n\nT3 Code:\n{}\n\nZed:\n{}\n\nGeneric ACP client:\n{}",
-        bridge.t3_code_snippet, bridge.zed_snippet, bridge.generic_snippet
+        "ACP client configuration for meh --acp\n\nT3 Code:\n{}\n\nZed:\n{}\n\nOpenCode:\n{}\n\nGeneric ACP client:\n{}",
+        bridge.t3_code_snippet, bridge.zed_snippet, bridge.opencode_snippet, bridge.generic_snippet
     );
     app.timeline.push(TimelineEntry::System(text));
     app.scroll_offset = 0;

@@ -234,6 +234,7 @@ pub(crate) fn build_snapshot(
             binary_path: binary.display().to_string(),
             t3_code_snippet: snippets.t3_code,
             zed_snippet: snippets.zed,
+            opencode_snippet: snippets.opencode,
             generic_snippet: snippets.generic,
             clients,
         },
@@ -337,7 +338,7 @@ pub(crate) fn remove_mcp(
 
 pub(crate) fn install_acp_client(client: &str, remove: bool) -> Result<String> {
     let target = meh_protocol::acp::AcpClientTarget::parse(client)
-        .context("unknown ACP client (expected `t3-code` or `zed`)")?;
+        .context("unknown ACP client (expected `t3-code`, `zed`, or `opencode`)")?;
     let settings_path = target
         .default_settings_path()
         .context("could not determine default settings.json path for this client")?;
@@ -720,9 +721,14 @@ pub(crate) fn summary_text(snapshot: &ConnectSnapshot, section: ConnectSection) 
                 clean(&client.settings_path)
             ));
         }
-        lines.push("  auto-configure: /connect acp install t3-code (or zed)".into());
+        lines.push("  auto-configure: /connect acp install t3-code (or zed, opencode)".into());
         lines.push(format!("T3 Code:\n{}", bridge.t3_code_snippet));
         lines.push(format!("Zed:\n{}", bridge.zed_snippet));
+        lines.push(format!("OpenCode:\n{}", bridge.opencode_snippet));
+        lines.push(
+            "  Add OpenCode as an ACP agent: /connect → ACP → add agent (id `opencode`, command `opencode acp`)"
+                .into(),
+        );
         if snapshot.acp_agents.is_empty() {
             lines.push("  (no outbound ACP agents)".into());
         }

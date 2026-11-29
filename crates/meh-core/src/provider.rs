@@ -9,6 +9,8 @@ pub enum ProviderKind {
     ClaudeCli,
     ChatGptOAuth,
     CodexCli,
+    #[serde(alias = "opencode", alias = "opencode_cli")]
+    OpenCodeCli,
     Grok,
     Gemini,
     AcpAgent,
@@ -23,6 +25,7 @@ impl ProviderKind {
             Self::ClaudeCli => "Claude CLI/SDK",
             Self::ChatGptOAuth => "ChatGPT (Sign in)",
             Self::CodexCli => "Codex CLI",
+            Self::OpenCodeCli => "OpenCode CLI",
             Self::Grok => "Grok (xAI)",
             Self::Gemini => "Gemini",
             Self::AcpAgent => "ACP Agent",

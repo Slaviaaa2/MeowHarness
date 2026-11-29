@@ -151,6 +151,8 @@ pub enum DashboardAction {
         reload: bool,
     },
     ShowContext,
+    /// One-shot `/status` card: model, permissions, effort, tools, git, session cost, quota.
+    ShowStatus,
     CompactConversation,
     ShowMcp,
     ShowAcp,
@@ -179,8 +181,14 @@ pub enum DashboardAction {
     },
     /// Ask the runtime to push a fresh `TuiEvent::SubagentsUpdated` snapshot.
     RefreshSubagents,
-    /// Spawn a background shell command (`/shells run`, `! <cmd>`).
+    /// Spawn a background shell command (`/shells run`, `!&<cmd>`). The runtime gates it
+    /// through the `shell` permission rule (Allow / Ask approval card / Deny).
     RunShell {
+        command: String,
+    },
+    /// Run a shell escape (`!<cmd>`) inline in the workspace and echo its output into the
+    /// timeline without an LLM turn. Gated by the same `shell` permission rule as `RunShell`.
+    RunInlineShell {
         command: String,
     },
     /// Write a line to a background shell's stdin.
@@ -267,6 +275,14 @@ pub struct SessionInfo {
     pub is_current: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageMeta {
+    pub fetched_at_unix: Option<i64>,
+    pub stale: bool,
+    pub error: Option<String>,
+    pub backoff_until_unix: Option<i64>,
+}
+
 /// Fresh snapshots from the application. No data is invented by the view.
 #[derive(Debug, Clone, Default)]
 pub struct DashboardData {
@@ -274,6 +290,7 @@ pub struct DashboardData {
     pub startup: HashMap<String, StartupProviderState>,
     pub models: HashMap<String, Vec<ModelInfo>>,
     pub usage: Vec<UsageSnapshot>,
+    pub usage_meta: HashMap<String, UsageMeta>,
     pub reset_events: Vec<ResetEvent>,
     pub history: HistorySummary,
     pub history_models: Vec<meh_storage::ModelStats>,
@@ -306,6 +323,7 @@ pub struct DashboardState {
     pub startup: HashMap<String, StartupProviderState>,
     pub models: HashMap<String, Vec<ModelInfo>>,
     pub usage: Vec<UsageSnapshot>,
+    pub usage_meta: HashMap<String, UsageMeta>,
     pub reset_events: Vec<ResetEvent>,
     pub history: HistorySummary,
     pub history_models: Vec<meh_storage::ModelStats>,
@@ -318,6 +336,7 @@ pub struct DashboardState {
     pub selected_session: usize,
     pub history_scroll: u16,
     pub usage_tab: usize,
+    pub usage_scroll: u16,
     pub log_filter: usize,
     pub selected_ticket: usize,
     pub confirm_ticket: bool,
@@ -326,6 +345,8 @@ pub struct DashboardState {
     pub login_field: usize,
     pub login_error: Option<String>,
     pub login_pending: bool,
+    /// Local CLI detection shown in `/login`; set when the modal opens, never per frame.
+    pub cli_availability: Option<crate::cli_detect::CliAvailability>,
     pub sessions: Vec<SessionInfo>,
     pub selected_remote_session: usize,
     pub session_message: Option<String>,
@@ -370,6 +391,7 @@ impl DashboardState {
         self.startup = data.startup;
         self.models = data.models;
         self.usage = data.usage;
+        self.usage_meta = data.usage_meta;
         self.reset_events = data.reset_events;
         self.history = data.history;
         self.history_models = data.history_models;
@@ -390,7 +412,7 @@ pub const FILTERS: [Option<ResetEventKind>; 6] = [
     Some(ResetEventKind::Scheduled1m),
     Some(ResetEventKind::SpecialDetected),
 ];
-pub const TEMPLATES: [&str; 9] = [
+pub const TEMPLATES: [&str; 10] = [
     "OpenAI compatible",
     "Anthropic compatible",
     "Claude CLI/SDK",
@@ -400,6 +422,7 @@ pub const TEMPLATES: [&str; 9] = [
     "Gemini",
     "ACP",
     "Custom CLI",
+    "OpenCode CLI",
 ];
 
 pub fn template_provider_kind(template: usize) -> ProviderKind {
@@ -409,6 +432,7 @@ pub fn template_provider_kind(template: usize) -> ProviderKind {
         2 => ProviderKind::ClaudeCli,
         3 => ProviderKind::ChatGptOAuth,
         4 => ProviderKind::CodexCli,
+        9 => ProviderKind::OpenCodeCli,
         5 => ProviderKind::Grok,
         6 => ProviderKind::Gemini,
         7 => ProviderKind::AcpAgent,
@@ -648,6 +672,10 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 KeyCode::Left | KeyCode::Char('h') => d.usage_tab = 0,
                 KeyCode::Right | KeyCode::Char('l') => d.usage_tab = 1,
                 KeyCode::Tab => d.usage_tab = 1 - d.usage_tab,
+                KeyCode::PageDown => d.usage_scroll = d.usage_scroll.saturating_add(8),
+                KeyCode::PageUp => d.usage_scroll = d.usage_scroll.saturating_sub(8),
+                KeyCode::Home => d.usage_scroll = 0,
+                KeyCode::End => d.usage_scroll = u16::MAX,
                 KeyCode::Char('R') => d.actions.push_back(DashboardAction::RefreshUsage),
                 KeyCode::Char('r') | KeyCode::Enter
                     if d.usage_tab == 0 && !eligible_tickets(d).is_empty() =>
@@ -822,7 +850,7 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                     d.login_template = (d.login_template + 1).min(TEMPLATES.len() - 1)
                 }
                 KeyCode::Enter => {
-                    if matches!(d.login_template, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8) {
+                    if matches!(d.login_template, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9) {
                         d.login_field = 0;
                         d.login_error = None;
                         let mut form = LoginSubmission::default();
@@ -1075,6 +1103,7 @@ fn handle_providers_key(app: &mut AppState, key: KeyCode) {
             app.dashboard.login_form = None;
             app.dashboard.login_error = None;
             app.dashboard.login_field = 0;
+            app.dashboard.cli_availability = Some(crate::cli_detect::detect());
             app.modal = ActiveModal::Login;
         }
         KeyCode::Char('t') if !d.providers_focus_models => {

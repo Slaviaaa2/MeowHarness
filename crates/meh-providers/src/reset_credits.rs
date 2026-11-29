@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 const CLAUDE_API_BASE: &str = "https://api.anthropic.com";
 const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
-const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.273 (external, cli)";
+const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.332 (external, cli)";
 const CODEX_API_BASE: &str = "https://chatgpt.com/backend-api/wham";
 
 /// A provider's interpretation of a redemption attempt.
@@ -180,6 +180,15 @@ impl ClaudeUsageClient {
             .as_ref()
             .map(|dir| dir.join(".credentials.json"));
         let value = read_json(provider, path, "Claude sign-in required")?;
+        if value["claudeAiOauth"]["expiresAt"]
+            .as_i64()
+            .is_some_and(|expiry| expiry <= unix_now().saturating_mul(1000))
+        {
+            return Err(unavailable(
+                provider,
+                "Claude OAuth token expired — run 'claude' to refresh login",
+            ));
+        }
         value["claudeAiOauth"]["accessToken"]
             .as_str()
             .filter(|token| !token.is_empty())
@@ -229,24 +238,20 @@ impl ClaudeUsageClient {
             .json()
             .map_err(|_| unavailable(provider_id, "invalid usage response"))?;
         let now = unix_now();
-        let windows = [
-            ("five_hour", QuotaWindowKind::Session5h),
-            ("seven_day", QuotaWindowKind::Weekly1w),
-        ]
-        .into_iter()
-        .filter_map(|(key, kind)| {
-            let used = value[key]["utilization"].as_f64()?;
-            let reset = value[key]["resets_at"].as_str().and_then(parse_time);
-            Some(window(kind, used, reset, now))
-        })
-        .collect();
-        Ok(UsageSnapshot {
-            provider_id: provider_id.into(),
-            captured_at_unix: now,
-            windows,
-            reset_tickets: claude_tickets(&value["cedar_ember"], now),
-            source_note: None,
-        })
+        let mut snapshot = parse_claude_usage(&value, provider_id, now);
+        if snapshot.source_note.is_none() {
+            let path = self
+                .config_dir
+                .as_ref()
+                .map(|dir| dir.join(".credentials.json"));
+            if let Ok(credentials) = read_json(provider_id, path, "Claude sign-in required") {
+                snapshot.source_note = plan_note(
+                    &credentials["claudeAiOauth"]["subscriptionType"],
+                    &credentials["claudeAiOauth"]["rateLimitTier"],
+                );
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Redeem one reset grant. The request ID is reused until the server gives a
@@ -282,6 +287,85 @@ impl ClaudeUsageClient {
             )
         });
         outcome_result(provider_id, outcome)
+    }
+}
+
+fn plan_note(plan: &serde_json::Value, tier: &serde_json::Value) -> Option<String> {
+    let plan = plan.as_str()?;
+    let mut chars = plan.chars();
+    let name = chars.next()?.to_uppercase().collect::<String>() + chars.as_str();
+    let tier = tier
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    Some(format!("Plan: {name}{tier}"))
+}
+
+fn parse_claude_usage(value: &serde_json::Value, provider: &str, now: i64) -> UsageSnapshot {
+    let mut windows = Vec::new();
+    let mut add = |name: &str, v: &serde_json::Value| {
+        if !v.is_object() {
+            return;
+        }
+        let lower = name.to_lowercase();
+        let (kind, label) = if lower.contains("opus") {
+            (QuotaWindowKind::Custom, "Weekly (Opus)".to_owned())
+        } else if lower.contains("sonnet") {
+            (QuotaWindowKind::Custom, "Weekly (Sonnet)".to_owned())
+        } else if lower.contains("five_hour") || lower.contains("5h") || lower.contains("session") {
+            (
+                QuotaWindowKind::Session5h,
+                QuotaWindowKind::Session5h.label().into(),
+            )
+        } else if lower.contains("seven_day") || lower.contains("weekly") || lower.contains("7d") {
+            (
+                QuotaWindowKind::Weekly1w,
+                QuotaWindowKind::Weekly1w.label().into(),
+            )
+        } else {
+            (QuotaWindowKind::Custom, name.into())
+        };
+        // A window without a utilization reading is unknown, not "0% used".
+        let Some(used) = ["utilization", "used_percent", "percent"]
+            .iter()
+            .find_map(|k| v[*k].as_f64())
+        else {
+            return;
+        };
+        let reset = v["resets_at"]
+            .as_str()
+            .or_else(|| v["reset_at"].as_str())
+            .and_then(parse_time);
+        let mut w = window(kind, used, reset, now);
+        w.label = label;
+        windows.push(w);
+    };
+    let keys = [
+        "five_hour",
+        "seven_day",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ];
+    if keys.iter().any(|k| value.get(*k).is_some()) {
+        for key in keys {
+            add(key, &value[key]);
+        }
+    } else if let Some(limits) = value["limits"].as_array() {
+        for item in limits {
+            let name = ["type", "name", "window", "id"]
+                .iter()
+                .find_map(|k| item[*k].as_str())
+                .unwrap_or("Custom");
+            add(name, item);
+        }
+    }
+    UsageSnapshot {
+        provider_id: provider.into(),
+        captured_at_unix: now,
+        windows,
+        reset_tickets: claude_tickets(&value["cedar_ember"], now),
+        source_note: plan_note(&value["subscriptionType"], &value["rateLimitTier"]),
     }
 }
 
@@ -425,26 +509,50 @@ impl CodexUsageClient {
             .json()
             .map_err(|_| unavailable(provider, "invalid usage response"))?;
         let mut windows = Vec::new();
-        for (key, mut kind) in [
-            ("primary_window", QuotaWindowKind::Session5h),
-            ("secondary_window", QuotaWindowKind::Weekly1w),
-        ] {
-            let w = &value["rate_limit"][key];
-            let Some(used) = w["used_percent"].as_f64() else {
-                continue;
-            };
-            if key == "primary_window"
-                && (matches!(value["plan_type"].as_str(), Some("free" | "go"))
-                    || w["limit_window_seconds"].as_u64().unwrap_or(0) >= 30 * 86400)
-            {
-                kind = QuotaWindowKind::Monthly1m;
+        for block in ["rate_limit", "code_review_rate_limit"] {
+            for (key, default_kind) in [
+                ("primary_window", QuotaWindowKind::Session5h),
+                ("secondary_window", QuotaWindowKind::Weekly1w),
+            ] {
+                let w = &value[block][key];
+                let Some(used) = w["used_percent"].as_f64() else {
+                    continue;
+                };
+                let seconds = w["limit_window_seconds"].as_u64();
+                let kind = seconds
+                    .map(|n| {
+                        if n <= 6 * 3600 {
+                            QuotaWindowKind::Session5h
+                        } else if n <= 8 * 86400 {
+                            QuotaWindowKind::Weekly1w
+                        } else if n >= 28 * 86400 {
+                            QuotaWindowKind::Monthly1m
+                        } else {
+                            QuotaWindowKind::Custom
+                        }
+                    })
+                    .unwrap_or(default_kind);
+                let reset = w["reset_at"].as_i64().or_else(|| {
+                    w["reset_after_seconds"]
+                        .as_i64()
+                        .map(|n| now.saturating_add(n))
+                });
+                let mut item = window(kind, used, reset, now);
+                if let Some(n) = seconds {
+                    item.label = if n % 86400 == 0 {
+                        format!("{}d Window", n / 86400)
+                    } else if n % 3600 == 0 {
+                        format!("{}h Window", n / 3600)
+                    } else {
+                        format!("{n}s Window")
+                    };
+                }
+                if block == "code_review_rate_limit" {
+                    item.label = format!("Code review · {}", item.label);
+                    item.kind = QuotaWindowKind::Custom;
+                }
+                windows.push(item);
             }
-            let reset = w["reset_at"].as_i64().or_else(|| {
-                w["reset_after_seconds"]
-                    .as_i64()
-                    .map(|n| now.saturating_add(n))
-            });
-            windows.push(window(kind, used, reset, now));
         }
         let credits = self
             .request(
@@ -460,6 +568,11 @@ impl CodexUsageClient {
         let (reset_tickets, source_note) = match credits {
             Some(credits) => (codex_tickets(&credits, now), None),
             None => (Vec::new(), Some("Reset credits unavailable".into())),
+        };
+        let plan = plan_note(&value["plan_type"], &serde_json::Value::Null);
+        let source_note = match (plan, source_note) {
+            (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+            (a, b) => a.or(b),
         };
         Ok(UsageSnapshot {
             provider_id: provider.into(),
@@ -899,6 +1012,100 @@ mod tests {
     }
 
     #[test]
+    fn claude_expired_oauth_token_is_actionable_and_secret_free() {
+        let dir = TempDir::new();
+        dir.write(
+            ".credentials.json",
+            &json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-secret", "expiresAt": 1_000}}),
+        );
+        let error = ClaudeUsageClient::new()
+            .with_config_dir(&dir.0)
+            .with_api_base("http://127.0.0.1:9")
+            .fetch_usage("claude")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Claude OAuth token expired"), "{error}");
+        assert!(error.contains("run 'claude'"), "{error}");
+        assert!(!error.contains("sk-ant-oat-secret"));
+    }
+
+    #[test]
+    fn claude_null_utilization_is_skipped_and_plan_note_is_set() {
+        let snapshot = parse_claude_usage(
+            &json!({"five_hour":{"utilization":null},"seven_day":{"utilization":3.5},
+                    "subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}),
+            "claude",
+            0,
+        );
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].kind, QuotaWindowKind::Weekly1w);
+        assert_eq!(
+            snapshot.source_note.as_deref(),
+            Some("Plan: Max (default_claude_max_20x)")
+        );
+    }
+
+    #[test]
+    fn codex_windows_follow_limit_seconds_with_code_review_and_plan() {
+        let w = |seconds: u64, used: f64| json!({"used_percent": used, "limit_window_seconds": seconds, "reset_after_seconds": 60});
+        let server = MockServer::start(vec![
+            ok(json!({
+                "plan_type": "plus",
+                "rate_limit": {"primary_window": w(18_000, 10.0), "secondary_window": w(604_800, 20.0)},
+                "code_review_rate_limit": {"primary_window": w(2_592_000, 30.0), "secondary_window": w(172_800, 40.0)},
+            })),
+            Reply::Json(404, json!({})),
+        ]);
+        let snapshot = CodexUsageClient::new()
+            .with_api_base(&server.base)
+            .fetch_usage("codex", "token", None, 1_000)
+            .unwrap();
+        let got: Vec<_> = snapshot
+            .windows
+            .iter()
+            .map(|w| (w.kind, w.label.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (QuotaWindowKind::Session5h, "5h Window"),
+                (QuotaWindowKind::Weekly1w, "7d Window"),
+                (QuotaWindowKind::Custom, "Code review · 30d Window"),
+                (QuotaWindowKind::Custom, "Code review · 2d Window"),
+            ]
+        );
+        assert!(snapshot.windows.iter().all(|w| w.reset_at_unix.is_some()));
+        assert_eq!(
+            snapshot.source_note.as_deref(),
+            Some("Plan: Plus · Reset credits unavailable")
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn claude_extra_windows_and_fallback() {
+        let data = json!({"five_hour":{"utilization":42},"seven_day":{"utilization":12},"seven_day_opus":{"utilization":1},"seven_day_sonnet":{"utilization":2}});
+        let snapshot = parse_claude_usage(&data, "claude", 0);
+        assert_eq!(snapshot.windows.len(), 4);
+        assert_eq!(snapshot.windows[2].label, "Weekly (Opus)");
+        assert_eq!(snapshot.windows[3].label, "Weekly (Sonnet)");
+        let snapshot = parse_claude_usage(
+            &json!({"limits":[{"name":"five_hour", "used_percent":5},{"name":"weekly", "percent":7}]}),
+            "claude",
+            0,
+        );
+        assert_eq!(snapshot.windows[0].kind, QuotaWindowKind::Session5h);
+        assert_eq!(snapshot.windows[1].kind, QuotaWindowKind::Weekly1w);
+        assert_eq!(
+            parse_claude_usage(&json!({"seven_day_opus":null}), "claude", 0)
+                .windows
+                .len(),
+            0
+        );
+        assert_eq!(CLAUDE_USER_AGENT, "claude-cli/2.1.332 (external, cli)");
+    }
+
+    #[test]
     fn claude_fetch_parses_windows_and_groups_grants() {
         let grants = json!([
             with(
@@ -1206,7 +1413,14 @@ mod tests {
                 .fetch_usage("codex", "token", None, 0)
                 .unwrap();
             assert_eq!(snapshot.windows.len(), 1);
-            assert_eq!(snapshot.windows[0].kind, QuotaWindowKind::Monthly1m);
+            assert_eq!(
+                snapshot.windows[0].kind,
+                if seconds >= 28 * 86_400 {
+                    QuotaWindowKind::Monthly1m
+                } else {
+                    QuotaWindowKind::Session5h
+                }
+            );
             assert!(snapshot.reset_tickets.is_empty());
             assert!(snapshot.source_note.is_some());
             let requests = server.finish();

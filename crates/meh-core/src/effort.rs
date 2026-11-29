@@ -18,6 +18,10 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// Advance through Auto, Low, Medium, High, and Max, then wrap to Auto.
+    pub fn next(self) -> Self {
+        self.cycle_next()
+    }
     pub const ALL: [Self; 5] = [Self::Auto, Self::Low, Self::Medium, Self::High, Self::Max];
 
     pub fn canonical_name(self) -> &'static str {

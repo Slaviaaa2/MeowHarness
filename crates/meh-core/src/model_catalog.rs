@@ -813,6 +813,13 @@ pub fn default_models_for_kind(kind: ProviderKind) -> Vec<ModelInfo> {
             "gpt-6.2-astra",
             "gpt-6-luna",
         ],
+        ProviderKind::OpenCodeCli => &[
+            "opencode/big-pickle",
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/beam-free",
+            "opencode/flint-40b-free",
+            "opencode/mimo-v2.6-flash-free",
+        ],
         ProviderKind::OpenAiCompat => &[
             "gpt-6.2-sol",
             "gpt-6.1-terra",

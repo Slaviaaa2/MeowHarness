@@ -1,12 +1,16 @@
 //! Sakura Blush TUI shell and interactive modals for Meow Harness (`meh`).
 
 mod agents_modal;
+pub mod cli_detect;
+pub mod clipboard;
 pub mod commands;
 mod completion;
 mod config_modal;
 mod connect_modal;
 mod connect_view;
 pub mod dashboard;
+pub mod file_mention;
+pub mod git_info;
 mod shells_modal;
 pub mod theme;
 mod theme_modal;
@@ -240,6 +244,7 @@ pub enum TuiEvent {
 /// Interactive TUI application state.
 pub struct AppState {
     pub config: AppConfig,
+    pub clipboard_copy: fn(&str) -> clipboard::CopyOutcome,
     pub config_path: PathBuf,
     pub project_root: Option<PathBuf>,
     pub working_directory: PathBuf,
@@ -281,7 +286,13 @@ pub struct AppState {
     light_terminal: bool,
     toast_queue: VecDeque<ToastNotification>,
     active_toast: Option<(ToastNotification, Instant)>,
+    /// Cached current git branch for the footer; refreshed at most every [`GIT_BRANCH_REFRESH`].
+    pub(crate) git_branch: Option<String>,
+    pub(crate) git_branch_checked_at: Option<Instant>,
 }
+
+/// How often the footer re-reads the git branch from `.git/HEAD`.
+const GIT_BRANCH_REFRESH: Duration = Duration::from_secs(5);
 
 struct ToolApproval {
     name: String,
@@ -331,6 +342,7 @@ impl AppState {
         };
         Self {
             config,
+            clipboard_copy: clipboard::copy_to_clipboard,
             config_path,
             project_root: if cfg!(test) {
                 None
@@ -373,7 +385,33 @@ impl AppState {
             ),
             toast_queue: VecDeque::new(),
             active_toast: None,
+            git_branch: None,
+            git_branch_checked_at: None,
         }
+    }
+
+    /// Re-reads the footer's git branch at most every [`GIT_BRANCH_REFRESH`].
+    ///
+    /// Uses [`git_info::read_branch_fast`], which reads `.git/HEAD` without spawning git.
+    /// Returns `true` when the cached branch changed so the caller can redraw. Test builds
+    /// never touch the filesystem: tests set `git_branch` explicitly.
+    pub(crate) fn refresh_git_branch(&mut self, now: Instant) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        if self
+            .git_branch_checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < GIT_BRANCH_REFRESH)
+        {
+            return false;
+        }
+        self.git_branch_checked_at = Some(now);
+        let branch = git_info::read_branch_fast(&self.working_directory);
+        if branch == self.git_branch {
+            return false;
+        }
+        self.git_branch = branch;
+        true
     }
 
     pub(crate) fn refresh_completion(&mut self) {
@@ -407,18 +445,34 @@ impl AppState {
         if raw.is_empty() {
             return;
         }
-        if let Some(command) = raw.strip_prefix('!') {
-            let command = command.trim();
+        if let Some(rest) = raw.strip_prefix('!') {
+            if self.input_history.last().map(String::as_str) != Some(raw) {
+                self.input_history.push(raw.to_string());
+            }
+            // `!&cmd` → background shell (/shells); `!cmd` → inline, output in the timeline.
+            let (background, command) = match rest.strip_prefix('&') {
+                Some(command) => (true, command.trim()),
+                None => (false, rest.trim()),
+            };
             if command.is_empty() {
-                self.push_usage("Usage: !<command>");
-            } else {
+                self.push_usage("!<command> (inline) or !&<command> (background)");
+            } else if background {
                 self.dashboard.actions.push_back(DashboardAction::RunShell {
                     command: command.into(),
                 });
                 self.timeline.push(TimelineEntry::System(format!(
-                    "Running background shell: {command} (/shells)"
+                    "Starting background shell: {command} (/shells)"
                 )));
+            } else {
+                self.dashboard
+                    .actions
+                    .push_back(DashboardAction::RunInlineShell {
+                        command: command.into(),
+                    });
+                self.timeline
+                    .push(TimelineEntry::System(format!("$ {command}")));
             }
+            self.scroll_offset = 0;
             return;
         }
         if self.input_history.last().map(String::as_str) != Some(raw) {
@@ -451,6 +505,26 @@ impl AppState {
 
     fn dispatch_prompt(&mut self, prompt: String) {
         self.timeline.push(TimelineEntry::User(prompt.clone()));
+        let prompt = if prompt.contains('@') {
+            let expanded = file_mention::expand_file_mentions(
+                &prompt,
+                &self.working_directory,
+                file_mention::AttachmentLimits::default(),
+            );
+            if !expanded.attached.is_empty() {
+                self.timeline.push(TimelineEntry::System(format!(
+                    "Attached: {}",
+                    expanded.attached.join(", ")
+                )));
+            }
+            for (path, reason) in expanded.skipped {
+                self.timeline
+                    .push(TimelineEntry::System(format!("Skipped {path} ({reason})")));
+            }
+            expanded.text
+        } else {
+            prompt
+        };
         if let Some(active) = self.config.active_model_ref() {
             self.agent_busy = true;
             self.agent_started_at = Some(Instant::now());
@@ -499,6 +573,50 @@ impl AppState {
         let command = parsed.definition;
         let args = parsed.args.as_str();
         match command.name {
+            "/copy" => {
+                let result = commands::parse_copy_target(args).and_then(|target| {
+                    let last = self.timeline.iter().rev().find_map(|entry| match entry {
+                        TimelineEntry::Assistant(text) => Some(text.as_str()),
+                        _ => None,
+                    });
+                    let text = match target {
+                        commands::CopyTarget::LastReply => last.map(str::to_owned),
+                        commands::CopyTarget::LastCode => Some(
+                            clipboard::last_fenced_code_block(last.unwrap_or_default())
+                                .ok_or("No code block in the last reply.")?,
+                        ),
+                        commands::CopyTarget::All => Some(
+                            self.timeline
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    TimelineEntry::User(text) => Some(format!("> {text}")),
+                                    TimelineEntry::Assistant(text) => Some(text.clone()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        ),
+                    };
+                    text.filter(|s| !s.is_empty())
+                        .ok_or_else(|| "Nothing to copy.".to_string())
+                });
+                match result {
+                    Ok(text) => {
+                        let outcome = (self.clipboard_copy)(&text);
+                        let mut summary = outcome.summary();
+                        if !outcome.osc52 {
+                            if let Some(error) = outcome.error {
+                                summary.push_str(&format!(" ({error})"));
+                            }
+                        }
+                        self.timeline.push(TimelineEntry::System(summary));
+                    }
+                    Err(error) => self.timeline.push(TimelineEntry::Error(error)),
+                }
+            }
+            "/status" => {
+                self.queue_no_args(raw, args, "/status", DashboardAction::ShowStatus);
+            }
             "/config" => self.run_config(args),
             "/goal" => self.run_goal(raw, args),
             "/usage" if args.is_empty() => self.open_command(command),
@@ -775,6 +893,12 @@ impl AppState {
         match CommandAction::dispatch(command) {
             CommandAction::Open(modal) => {
                 match modal {
+                    ActiveModal::Usage => {
+                        self.dashboard.usage_scroll = 0;
+                        self.dashboard
+                            .actions
+                            .push_back(DashboardAction::RefreshUsage);
+                    }
                     ActiveModal::Sessions => {
                         self.dashboard
                             .actions
@@ -792,6 +916,9 @@ impl AppState {
                     }
                     ActiveModal::Permissions => {
                         dashboard::init_permissions_modal(self);
+                    }
+                    ActiveModal::Login => {
+                        self.dashboard.cli_availability = Some(cli_detect::detect());
                     }
                     ActiveModal::ThemeSlider => {
                         self.theme_slider = ThemeSliderState::new(self.config.theme.clone());
@@ -1829,6 +1956,12 @@ impl AppState {
             }
         }
 
+        if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('t' | 'T')) {
+            let effort = self.config.general.reasoning_effort.next();
+            self.run_effort(effort.canonical_name());
+            return;
+        }
+
         // Ctrl+O toggles expanded tool cards; it never reaches the composer and works while busy.
         if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('o' | 'O')) {
             self.tools_expanded = !self.tools_expanded;
@@ -2158,6 +2291,7 @@ fn run(
             }
         }
         dirty |= state.update_toasts(Instant::now());
+        dirty |= state.refresh_git_branch(Instant::now());
         if state.agent_busy || state.has_active_background_tasks() {
             dirty = true;
         }
@@ -2203,3 +2337,5 @@ mod tasks_tests;
 mod tests;
 #[cfg(test)]
 mod timeline_tests;
+#[cfg(test)]
+mod usage_tests;

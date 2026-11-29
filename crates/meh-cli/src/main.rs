@@ -7,6 +7,7 @@ mod connect_commands;
 mod exit_summary;
 mod ipc_runtime;
 mod oauth_login;
+mod opencode_login;
 mod runtime;
 mod search_commands;
 mod session_history;
@@ -91,7 +92,8 @@ enum Commands {
     },
     /// Register or authenticate a provider (/login)
     Login {
-        /// Optional provider kind (openai_compat, anthropic_compat, claude_cli, chatgpt_oauth, etc.)
+        /// Provider to set up: `chatgpt` (browser sign-in) or `opencode` (register the local OpenCode CLI).
+        /// Other provider kinds are configured with /login in the TUI.
         kind: Option<String>,
     },
     /// Show registered providers, status, recovery flags, and models; manage them with a subcommand
@@ -520,6 +522,7 @@ fn print_report(report: String) {
 }
 
 fn main() -> Result<()> {
+    meh_providers::local_time::init_local_offset();
     let cli = Cli::parse();
     let cwd = std::env::current_dir()?;
     let global_path = meh_config::global_meh_dir().join("config.toml");
@@ -545,6 +548,10 @@ fn main() -> Result<()> {
             ..
         }) => {
             print_report(config_commands::providers(command, &global_path, &cwd)?);
+            return Ok(());
+        }
+        Some(Commands::Login { kind: Some(kind) }) if opencode_login::is_opencode_kind(kind) => {
+            print_report(opencode_login::run_login_opencode(&global_path)?);
             return Ok(());
         }
         _ => {}
@@ -609,7 +616,7 @@ fn main() -> Result<()> {
         Some(Commands::Login { kind }) => match kind.as_deref() {
             Some("chatgpt") | Some("chatgpt_oauth") => oauth_login::login()?,
             _ => println!(
-                "Use `meh login chatgpt` for ChatGPT, or /login in the TUI for other providers."
+                "Use `meh login chatgpt` for ChatGPT, `meh login opencode` for OpenCode, or /login in the TUI for other providers."
             ),
         },
         Some(Commands::Providers {

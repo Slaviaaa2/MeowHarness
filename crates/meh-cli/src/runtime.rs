@@ -61,6 +61,7 @@ enum Adapter {
     ChatGpt(meh_providers::chatgpt_oauth::ChatGptOAuthAdapter),
     Claude(ClaudeCliAdapter),
     Codex(CodexCliAdapter),
+    OpenCode(meh_providers::OpenCodeCliAdapter),
     Generic(GenericCliAdapter),
     Acp(AcpAgentAdapter),
 }
@@ -137,6 +138,9 @@ impl Adapter {
             }
             ProviderKind::ClaudeCli => Self::Claude(ClaudeCliAdapter::new(config)),
             ProviderKind::CodexCli => Self::Codex(CodexCliAdapter::new(config)),
+            ProviderKind::OpenCodeCli => {
+                Self::OpenCode(meh_providers::OpenCodeCliAdapter::new(config))
+            }
             ProviderKind::CustomCli => Self::Generic(GenericCliAdapter::new(config)),
             ProviderKind::AcpAgent => {
                 let cwd = match cwd {
@@ -166,6 +170,7 @@ impl Adapter {
             Self::ChatGpt(x) => x,
             Self::Claude(x) => x,
             Self::Codex(x) => x,
+            Self::OpenCode(x) => x,
             Self::Generic(x) => x,
             Self::Acp(x) => x,
         }
@@ -179,6 +184,7 @@ impl Adapter {
             Self::ChatGpt(x) => Some(x),
             Self::Claude(x) => Some(x),
             Self::Codex(x) => Some(x),
+            Self::OpenCode(x) => Some(x),
             _ => None,
         }
     }
@@ -193,6 +199,7 @@ impl Adapter {
             Self::ChatGpt(x) => Arc::new(x),
             Self::Claude(x) => Arc::new(x),
             Self::Codex(x) => Arc::new(x),
+            Self::OpenCode(x) => Arc::new(x),
             Self::Generic(x) => Arc::new(x),
             Self::Acp(x) => Arc::new(x),
         }
@@ -780,6 +787,7 @@ fn register_provider_at(
         1 => ProviderKind::AnthropicCompat,
         2 => ProviderKind::ClaudeCli,
         4 => ProviderKind::CodexCli,
+        9 => ProviderKind::OpenCodeCli,
         5 => ProviderKind::Grok,
         6 => ProviderKind::Gemini,
         7 => ProviderKind::AcpAgent,
@@ -791,6 +799,7 @@ fn register_provider_at(
         kind,
         ProviderKind::ClaudeCli
             | ProviderKind::CodexCli
+            | ProviderKind::OpenCodeCli
             | ProviderKind::CustomCli
             | ProviderKind::AcpAgent
     );
@@ -916,6 +925,147 @@ fn store(path: &Path) -> meh_core::Result<SqliteHistoryStore> {
 }
 fn report(tx: &Sender<TuiEvent>, message: impl Into<String>) {
     let _ = tx.send(TuiEvent::Entry(TimelineEntry::System(message.into())));
+}
+
+/// Maximum time an inline `!command` may run before it is left running in `/shells`.
+const INLINE_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum bytes of inline `!command` output echoed into the timeline (tail kept).
+const INLINE_SHELL_OUTPUT_CAP: usize = 16 * 1024;
+
+/// A user-typed `!command` (inline) or `!&command` (background) awaiting execution.
+struct ShellEscape {
+    command: String,
+    inline: bool,
+    decision: meh_core::PermissionDecision,
+}
+
+/// Permission decision for user shell escapes: the same `shell` tool rule the agent obeys.
+/// Unknown/unmapped decisions fail closed.
+fn shell_escape_decision(policy: &meh_core::PermissionPolicy) -> meh_core::PermissionDecision {
+    policy
+        .decision_for_tool("shell")
+        .unwrap_or(meh_core::PermissionDecision::Deny)
+}
+
+/// Keep the last `cap` bytes of shell output on a char boundary, marking the cut.
+fn tail_output(output: &str, cap: usize) -> (String, bool) {
+    if output.len() <= cap {
+        return (output.to_string(), false);
+    }
+    let mut start = output.len() - cap;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    (output[start..].to_string(), true)
+}
+
+/// Gate a shell escape through the permission policy (Allow / Ask → approval card /
+/// Deny), then run it with the conversation's secret vault. Runs on its own thread so
+/// the dashboard loop never blocks on approval or on the command itself.
+fn spawn_gated_shell(
+    escape: ShellEscape,
+    cwd: std::path::PathBuf,
+    shells: Arc<meh_orchestrator::shell_manager::ShellManager>,
+    conversation: Arc<std::sync::Mutex<ConversationRunner>>,
+    tx: Sender<TuiEvent>,
+) {
+    use meh_core::PermissionDecision;
+    std::thread::spawn(move || {
+        let ShellEscape {
+            command,
+            inline,
+            decision,
+        } = escape;
+        let approved = match decision {
+            PermissionDecision::Allow => true,
+            PermissionDecision::Ask => {
+                let (reply, answer) = mpsc::channel();
+                tx.send(TuiEvent::ToolApproval {
+                    name: "shell".into(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                    reply,
+                })
+                .is_ok()
+                    && answer.recv().unwrap_or(false)
+            }
+            PermissionDecision::Deny => {
+                let _ = tx.send(TuiEvent::Entry(TimelineEntry::Error(
+                    "Shell command denied by permission policy (/permissions).".into(),
+                )));
+                return;
+            }
+        };
+        if !approved {
+            report(&tx, format!("Shell command not approved: {command}"));
+            return;
+        }
+        let spawned = match conversation.try_lock() {
+            Ok(guard) => shells.spawn(&command, &cwd, guard.engine.secrets()),
+            Err(_) => shells.spawn(
+                &command,
+                &cwd,
+                &meh_orchestrator::secrets::SecretVault::default(),
+            ),
+        };
+        let info = match spawned {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = tx.send(TuiEvent::Entry(TimelineEntry::Error(format!(
+                    "Could not start shell: {e}"
+                ))));
+                return;
+            }
+        };
+        let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+        if !inline {
+            report(
+                &tx,
+                format!("Started background shell {}: {command} (/shells)", info.id),
+            );
+            return;
+        }
+        let started = std::time::Instant::now();
+        let finished = loop {
+            match shells.get(&info.id) {
+                Some(current) if !current.status.is_active() => break Some(current),
+                None => break None,
+                Some(_) if started.elapsed() >= INLINE_SHELL_TIMEOUT => {
+                    report(
+                        &tx,
+                        format!(
+                            "`{command}` is still running after {}s — left running as {} (/shells).",
+                            INLINE_SHELL_TIMEOUT.as_secs(),
+                            info.id
+                        ),
+                    );
+                    return;
+                }
+                Some(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        let Some(done) = finished else {
+            return;
+        };
+        let (output, cut) = tail_output(done.output.trim_end(), INLINE_SHELL_OUTPUT_CAP);
+        let status = match done.status {
+            meh_core::ShellStatus::Exited(code) => format!("exit {code}"),
+            other => other.label().to_ascii_lowercase(),
+        };
+        let mut detail = format!("{command} · {status}");
+        if cut || done.output_truncated {
+            detail.push_str("\n…[earlier output truncated]");
+        }
+        if !output.is_empty() {
+            detail.push('\n');
+            detail.push_str(&output);
+        }
+        let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
+            name: "shell".into(),
+            detail,
+        }));
+        let _ = shells.remove_finished(&info.id);
+        let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+    });
 }
 
 fn start_oauth_worker(
@@ -1304,6 +1454,7 @@ fn dashboard_run(
     service.subscribe(recovery_tx);
     let mut data = DashboardData::default();
     let mut first = true;
+    let mut force_usage = false;
     enum TurnOutcome {
         Completed {
             provider_id: String,
@@ -1435,14 +1586,31 @@ fn dashboard_run(
             }
         }
         let captured_at = now();
-        let readings = service.poll(captured_at)?;
+        let readings = service.poll_with_options(captured_at, std::mem::take(&mut force_usage))?;
         data.statuses = unavailable.clone();
         data.usage.clear();
+        data.usage_meta.clear();
         if first {
             data.startup =
                 service.startup_report_for_readings(&previous, &readings, captured_at)?;
         }
         for reading in readings {
+            data.usage_meta.insert(
+                reading.provider_id.clone(),
+                meh_tui::dashboard::UsageMeta {
+                    fetched_at_unix: reading.usage_fetched_at_unix,
+                    stale: reading.usage_stale,
+                    error: reading.usage_error.map(|e| {
+                        e.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(160)
+                            .collect()
+                    }),
+                    backoff_until_unix: reading.usage_backoff_until_unix,
+                },
+            );
             data.statuses.insert(reading.provider_id, reading.status);
             if let Some(usage) = reading.usage {
                 data.usage.push(usage);
@@ -1728,7 +1896,10 @@ fn dashboard_run(
                     );
                 }
             }
-            Ok(DashboardAction::RefreshUsage) => {}
+            Ok(DashboardAction::RefreshUsage) => {
+                force_usage = true;
+                continue;
+            }
             Ok(DashboardAction::UseResetTicket {
                 provider_id,
                 ticket_id,
@@ -1966,6 +2137,46 @@ fn dashboard_run(
                     );
                 }
             }
+            Ok(DashboardAction::ShowStatus) => {
+                // Never block on the conversation lock: MCP tool counts are marked busy instead.
+                let guard = conversation.try_lock().ok();
+                let session = match db.session_usage_summary(&session_id.to_string()) {
+                    Ok(Some(summary)) => Some(dashboard_actions::SessionUsage {
+                        requests: summary.requests,
+                        input_tokens: summary.totals.tokens.input_tokens,
+                        output_tokens: summary.totals.tokens.output_tokens,
+                        estimated_cost_usd: summary.totals.estimated_cost_usd,
+                        plan_covered_requests: summary.totals.plan_covered_requests,
+                    }),
+                    Ok(None) => Some(Default::default()),
+                    Err(_) => None,
+                };
+                let input = dashboard_actions::StatusInput {
+                    model: config
+                        .active_model_ref()
+                        .map(|m| meh_core::format_model_ref(&m.provider_id, &m.model_id)),
+                    permission_mode: permission_policy.mode.display_name().into(),
+                    permission_overrides: permission_policy.override_count(),
+                    effort: config.general.reasoning_effort.canonical_name().into(),
+                    cli_tool_mode: config.general.cli_tool_mode.canonical_name().into(),
+                    cwd: cwd.display().to_string(),
+                    git: meh_tui::git_info::read_git_info(&cwd),
+                    session,
+                    mcp_servers: merged_mcp_servers(&cwd, Default::default())
+                        .ok()
+                        .map(|servers| servers.keys().cloned().collect()),
+                    mcp_tools: guard
+                        .as_ref()
+                        .map(|runner| runner.mcp.as_ref().map_or(0, |m| m.0.tools().len())),
+                    skills: meh_config::skills::SkillRegistry::discover(Some(&cwd), &config.skills)
+                        .skills
+                        .len(),
+                    usage: data.usage.clone(),
+                    now_unix: now(),
+                    utc_offset_secs: meh_providers::local_time::local_utc_offset_secs(),
+                };
+                report(tx, dashboard_actions::status_card(&input));
+            }
             Ok(DashboardAction::CompactConversation) => {
                 if let Ok(mut guard) = conversation.try_lock() {
                     let before: usize = guard.history.values().map(Vec::len).sum();
@@ -2060,19 +2271,30 @@ fn dashboard_run(
                 let _ = tx.send(TuiEvent::SubagentsUpdated(registry.list()));
             }
             Ok(DashboardAction::RunShell { command }) => {
-                let result = if let Ok(guard) = conversation.try_lock() {
-                    shells.spawn(&command, &cwd, guard.engine.secrets())
-                } else {
-                    shells.spawn(
-                        &command,
-                        &cwd,
-                        &meh_orchestrator::secrets::SecretVault::default(),
-                    )
-                };
-                if let Err(e) = result {
-                    report(tx, format!("Could not start shell: {e}"));
-                }
-                let _ = tx.send(TuiEvent::ShellsUpdated(shells.list()));
+                spawn_gated_shell(
+                    ShellEscape {
+                        command,
+                        inline: false,
+                        decision: shell_escape_decision(permission_policy),
+                    },
+                    cwd.clone(),
+                    shells.clone(),
+                    conversation.clone(),
+                    tx.clone(),
+                );
+            }
+            Ok(DashboardAction::RunInlineShell { command }) => {
+                spawn_gated_shell(
+                    ShellEscape {
+                        command,
+                        inline: true,
+                        decision: shell_escape_decision(permission_policy),
+                    },
+                    cwd.clone(),
+                    shells.clone(),
+                    conversation.clone(),
+                    tx.clone(),
+                );
             }
             Ok(DashboardAction::ShellInput { id, input }) => {
                 if let Err(e) = shells.send_input(&id, &input) {
@@ -3390,6 +3612,89 @@ pub fn run_agent(
 }
 
 #[cfg(test)]
+mod shell_escape_tests {
+    use super::*;
+    use meh_core::{PermissionDecision, PermissionMode, PermissionPolicy, ToolPermissionOverride};
+
+    #[test]
+    fn shell_escape_follows_the_shell_tool_policy_and_fails_closed() {
+        let ask = PermissionPolicy::from_mode(PermissionMode::Ask);
+        let expected_ask = ask.decision_for_tool("shell").unwrap();
+        assert_eq!(shell_escape_decision(&ask), expected_ask);
+        // AutoApprove auto-approves edits only; shell escapes still ask.
+        assert_eq!(
+            shell_escape_decision(&PermissionPolicy::from_mode(PermissionMode::AutoApprove)),
+            PermissionDecision::Ask
+        );
+        let mut denied = PermissionPolicy::from_mode(PermissionMode::FullAccess);
+        assert_eq!(shell_escape_decision(&denied), PermissionDecision::Allow);
+        denied
+            .tool_overrides
+            .insert("shell".into(), ToolPermissionOverride::Deny);
+        assert_eq!(shell_escape_decision(&denied), PermissionDecision::Deny);
+    }
+
+    #[test]
+    fn inline_shell_output_keeps_the_tail_on_char_boundaries() {
+        assert_eq!(tail_output("short", 16), ("short".to_string(), false));
+        let (tail, cut) = tail_output("ééééé", 3);
+        assert!(cut);
+        assert_eq!(tail, "é");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gated_shell_runs_inline_or_refuses_without_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Arc::new(meh_orchestrator::shell_manager::ShellManager::new());
+        let conversation = Arc::new(std::sync::Mutex::new(
+            ConversationRunner::new_with_resolved_mcp(&AppConfig::default(), dir.path(), &[], None)
+                .unwrap(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        let run = |decision| {
+            spawn_gated_shell(
+                ShellEscape {
+                    command: "echo meh-inline".into(),
+                    inline: true,
+                    decision,
+                },
+                dir.path().to_path_buf(),
+                shells.clone(),
+                conversation.clone(),
+                tx.clone(),
+            )
+        };
+        let next_entry = || loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                TuiEvent::Entry(entry) => break entry,
+                TuiEvent::ToolApproval { reply, .. } => {
+                    let _ = reply.send(false);
+                }
+                _ => {}
+            }
+        };
+        run(PermissionDecision::Allow);
+        match next_entry() {
+            TimelineEntry::ToolCall { name, detail } => {
+                assert_eq!(name, "shell");
+                assert!(detail.starts_with("echo meh-inline · exit 0"), "{detail}");
+                assert!(detail.contains("meh-inline"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        run(PermissionDecision::Deny);
+        assert!(matches!(next_entry(), TimelineEntry::Error(text) if text.contains("denied")));
+        // `Ask` answered "no" by the approval card never runs the command.
+        run(PermissionDecision::Ask);
+        assert!(
+            matches!(next_entry(), TimelineEntry::System(text) if text.contains("not approved"))
+        );
+        assert!(shells.list().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4350,6 +4655,60 @@ for line in sys.stdin:
             .unwrap()
             .contains("acp-secret-test-value"));
         assert_eq!(secrets.get_secret("fake-agent").unwrap(), None);
+    }
+
+    #[test]
+    fn opencode_login_template_with_empty_endpoint_uses_discovered_binary() {
+        // The login probe runs `opencode --version` for real, so this needs an installed
+        // OpenCode on PATH or in ~/.opencode/bin (the same lookup the adapter uses).
+        let installed = meh_providers::opencode::resolve_opencode_binary(
+            None,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .as_deref(),
+        );
+        if installed == Path::new("opencode") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(9, "oc", "", "");
+        let (_, provider) = register_provider_at(&form, &path, secrets.clone()).unwrap();
+        assert_eq!(provider.kind, ProviderKind::OpenCodeCli);
+        assert_eq!(provider.auth_method, meh_core::AuthMethod::CliSession);
+        assert_eq!(provider.command, None);
+        assert_eq!(provider.base_url, None);
+        assert_eq!(secrets.get_secret("oc").unwrap(), None);
+        let saved = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(saved.providers.len(), 1);
+        assert_eq!(saved.providers[0].command, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_login_template_stores_explicit_endpoint_as_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("opencode");
+        std::fs::write(&binary, "#!/bin/sh\necho 1.4.2\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let endpoint = binary.to_string_lossy().into_owned();
+        let path = dir.path().join("config.toml");
+        let secrets = Arc::new(InMemoryCredentialStore::default());
+        let form = login_form(9, "oc", &endpoint, "");
+        let (_, provider) = register_provider_at(&form, &path, secrets.clone()).unwrap();
+        assert_eq!(provider.kind, ProviderKind::OpenCodeCli);
+        assert_eq!(provider.auth_method, meh_core::AuthMethod::CliSession);
+        assert_eq!(provider.command.as_deref(), Some(endpoint.as_str()));
+        assert_eq!(provider.base_url, None);
+        assert_eq!(secrets.get_secret("oc").unwrap(), None);
+        let saved = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(
+            saved.providers[0].command.as_deref(),
+            Some(endpoint.as_str())
+        );
     }
 
     #[test]

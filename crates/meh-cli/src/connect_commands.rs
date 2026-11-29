@@ -21,7 +21,7 @@ pub enum ConnectCommand {
         #[command(subcommand)]
         command: McpCommand,
     },
-    /// `meh --acp` bridge snippets (T3 Code / Zed) and live handshake test
+    /// `meh --acp` bridge snippets (T3 Code / Zed / OpenCode) and live handshake test
     Acp {
         #[command(subcommand)]
         command: AcpCommand,
@@ -81,9 +81,9 @@ pub enum AcpCommand {
         #[arg(long)]
         test: bool,
     },
-    /// Automatically configure T3 Code or Zed to launch `meh --acp` (creates a .bak backup)
+    /// Automatically configure T3 Code, Zed, or OpenCode to use Meow Harness (creates a .bak backup)
     Install {
-        /// Target ACP client (`t3-code` or `zed`)
+        /// Target ACP client (`t3-code`, `zed`, or `opencode`)
         #[arg(value_parser = ["t3-code", "zed"])]
         client: String,
         /// Override the target settings.json file path
@@ -397,10 +397,11 @@ fn run_with(
                 } else {
                     writeln!(
                         out,
-                        "Binary: {}\nTip: run `meh connect acp install t3-code` (or `zed`) to configure automatically.\n\nT3 Code:\n{}\n\nZed:\n{}\n\nGeneric:\n{}",
+                        "Binary: {}\nTip: run `meh connect acp install t3-code` (or `zed`, `opencode`) to configure automatically. Add OpenCode as an ACP agent via /connect → ACP → add agent (command `opencode acp`) or /login → OpenCode CLI.\n\nT3 Code:\n{}\n\nZed:\n{}\n\nOpenCode:\n{}\n\nGeneric:\n{}",
                         exe.display(),
                         s.t3_code,
                         s.zed,
+                        s.opencode,
                         s.generic
                     )?;
                 }
@@ -427,7 +428,7 @@ fn run_with(
                 no_test,
             } => {
                 let target = meh_protocol::acp::AcpClientTarget::parse(client)
-                    .context("unknown ACP client (expected `t3-code` or `zed`)")?;
+                    .context("unknown ACP client (expected `t3-code`, `zed`, or `opencode`)")?;
                 let settings_path = match path {
                     Some(custom) => custom.clone(),
                     None => target.default_settings_path().context(

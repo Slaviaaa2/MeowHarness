@@ -2120,3 +2120,102 @@ fn effort_slash_command_sets_persists_and_rejects_invalid_values() {
         Some(TimelineEntry::Error(_))
     ));
 }
+
+#[test]
+fn copy_code_uses_injected_clipboard() {
+    fn copy(text: &str) -> clipboard::CopyOutcome {
+        assert_eq!(text, "hello");
+        clipboard::CopyOutcome {
+            native_tool: None,
+            osc52: true,
+            bytes: text.len(),
+            lines: 1,
+            error: None,
+        }
+    }
+    let mut state = app(AppConfig::default());
+    state.clipboard_copy = copy;
+    state
+        .timeline
+        .push(TimelineEntry::Assistant("```text\nhello\n```".into()));
+    state.input = "/copy code".into();
+    state.submit_input();
+    assert!(
+        matches!(state.timeline.last(), Some(TimelineEntry::System(s)) if s.contains("Copied"))
+    );
+}
+
+#[test]
+fn ctrl_t_changes_and_persists_effort() {
+    let mut state = app(AppConfig::default());
+    state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(
+        state.config.general.reasoning_effort,
+        meh_core::ReasoningEffort::Low
+    );
+    assert!(matches!(
+        state.dashboard.actions.back(),
+        Some(DashboardAction::SetEffort(meh_core::ReasoningEffort::Low))
+    ));
+    assert!(state.config_path.exists());
+    let _ = std::fs::remove_file(&state.config_path);
+}
+
+#[test]
+fn login_modal_shows_local_cli_badges_and_opencode_form_has_no_secret_field() {
+    use crate::cli_detect::CliAvailability;
+    let mut state = app(AppConfig::default());
+    state.modal = ActiveModal::Login;
+    state.dashboard.cli_availability = Some(CliAvailability {
+        claude: true,
+        codex: false,
+        opencode: true,
+    });
+    let rendered = text(draw(&mut terminal(), &state));
+    assert!(rendered.contains("Local CLIs:"), "{rendered}");
+    assert!(rendered.contains("claude ✓"), "{rendered}");
+    assert!(rendered.contains("codex ✗"), "{rendered}");
+    assert!(rendered.contains("opencode ✓"), "{rendered}");
+    assert!(rendered.contains("OpenCode CLI"), "{rendered}");
+
+    for _ in 0..9 {
+        key(&mut state, KeyCode::Down);
+    }
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        state.dashboard.login_form.as_ref().map(|f| f.template),
+        Some(9)
+    );
+    let form = text(draw(&mut terminal(), &state));
+    assert!(form.contains("Base URL (optional)"), "{form}");
+    assert!(!form.contains("API key"), "{form}");
+}
+
+#[test]
+fn opening_login_detects_local_clis_once_on_open() {
+    let mut state = app(AppConfig::default());
+    assert!(state.dashboard.cli_availability.is_none());
+    state.input = "/login".into();
+    state.submit_input();
+    assert_eq!(state.modal, ActiveModal::Login);
+    assert!(state.dashboard.cli_availability.is_some());
+}
+
+#[test]
+fn status_command_and_aliases_queue_show_status_without_a_modal() {
+    for input in ["/status", "/cost", "/info"] {
+        let mut state = app(AppConfig::default());
+        submit(&mut state, input);
+        assert_eq!(
+            queued(&mut state),
+            vec![DashboardAction::ShowStatus],
+            "{input}"
+        );
+        assert_eq!(state.modal, ActiveModal::None, "{input}");
+    }
+
+    let mut state = app(AppConfig::default());
+    submit(&mut state, "/status now");
+    assert!(last_system(&state).starts_with("Usage: /status"));
+    assert!(queued(&mut state).is_empty());
+}

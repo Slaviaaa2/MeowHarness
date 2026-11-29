@@ -279,15 +279,35 @@ fn live_badges_transition_toasts_bang_shortcut_and_completions_work() {
                 .any(|t| t.body.contains("waiting") || t.title.contains("Shell"))
     );
 
-    // `! echo hi` dispatches RunShell directly without sending to the LLM.
+    // `! echo hi` runs inline (policy-gated by the runtime) without sending to the LLM.
     state.input = "! echo hi".into();
     state.submit_input();
     assert_eq!(
         state.dashboard.actions.pop_front(),
-        Some(DashboardAction::RunShell {
+        Some(DashboardAction::RunInlineShell {
             command: "echo hi".into(),
         })
     );
+    assert!(!state.agent_busy);
+    // `!& cmd` starts a background shell instead.
+    state.input = "!& sleep 1".into();
+    state.submit_input();
+    assert_eq!(
+        state.dashboard.actions.pop_front(),
+        Some(DashboardAction::RunShell {
+            command: "sleep 1".into(),
+        })
+    );
+    // A bare `!` / `!&` only prints usage.
+    for bare in ["!", "!&  "] {
+        state.input = bare.into();
+        state.submit_input();
+        assert!(state.dashboard.actions.is_empty());
+    }
+    assert!(matches!(
+        state.timeline.last(),
+        Some(TimelineEntry::System(text)) if text.starts_with("Usage: !<command>")
+    ));
 
     // Completion suggests `/shells kill sh-1` and `/agents show sa-1`.
     state.input.clear();

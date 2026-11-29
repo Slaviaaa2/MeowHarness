@@ -380,6 +380,66 @@ mod tests {
     }
 
     #[test]
+    fn opencode_mcp_install_update_remove_round_trip() {
+        assert_eq!(
+            AcpClientTarget::parse("OpenCode"),
+            Some(AcpClientTarget::OpenCode)
+        );
+        assert_eq!(
+            AcpClientTarget::parse("oc"),
+            Some(AcpClientTarget::OpenCode)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let bin = std::path::Path::new("/opt/meh/bin/meh");
+
+        // Missing file: created with `$schema` and the meow-harness MCP entry.
+        let fresh = dir.path().join("nested").join("opencode.json");
+        let outcome = install_acp_client_config(AcpClientTarget::OpenCode, &fresh, bin).unwrap();
+        assert!(!outcome.updated);
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(root["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(
+            root["mcp"]["meow-harness"],
+            serde_json::json!({"type":"local","command":["/opt/meh/bin/meh","mcp","serve"],"enabled":true})
+        );
+        assert!(inspect_acp_client_config(AcpClientTarget::OpenCode, &fresh).configured);
+
+        // Existing file: unrelated keys and MCP servers survive; a backup is written.
+        let existing = dir.path().join("opencode.json");
+        let original = serde_json::json!({
+            "$schema": "https://opencode.ai/config.json",
+            "theme": "sakura",
+            "mcp": {"unityMCP": {"type":"remote","url":"http://127.0.0.1:8080/mcp","enabled":true}}
+        });
+        std::fs::write(&existing, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        assert!(!inspect_acp_client_config(AcpClientTarget::OpenCode, &existing).configured);
+        let outcome = install_acp_client_config(AcpClientTarget::OpenCode, &existing, bin).unwrap();
+        assert!(outcome.backup_path.as_ref().is_some_and(|p| p.exists()));
+        let second = install_acp_client_config(AcpClientTarget::OpenCode, &existing, bin).unwrap();
+        assert!(second.updated);
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(root["theme"], "sakura");
+        assert_eq!(root["mcp"]["unityMCP"], original["mcp"]["unityMCP"]);
+        assert!(root["mcp"]["meow-harness"].is_object());
+
+        assert!(remove_acp_client_config(AcpClientTarget::OpenCode, &existing).unwrap());
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert!(root["mcp"].get("meow-harness").is_none());
+        assert_eq!(root["mcp"]["unityMCP"], original["mcp"]["unityMCP"]);
+        assert!(!remove_acp_client_config(AcpClientTarget::OpenCode, &existing).unwrap());
+
+        // JSONC / invalid JSON is refused and left untouched.
+        let jsonc = dir.path().join("jsonc.json");
+        let raw = "{\n  // comment\n  \"mcp\": {}\n}\n";
+        std::fs::write(&jsonc, raw).unwrap();
+        assert!(install_acp_client_config(AcpClientTarget::OpenCode, &jsonc, bin).is_err());
+        assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), raw);
+    }
+
+    #[test]
     fn acp_client_config_install_update_and_remove_preserves_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let t3_settings = dir.path().join("t3-settings.json");
@@ -801,6 +861,7 @@ pub struct AcpHandshakeReport {
 pub struct AcpClientSnippets {
     pub t3_code: String,
     pub zed: String,
+    pub opencode: String,
     pub generic: String,
 }
 
@@ -809,15 +870,17 @@ pub struct AcpClientSnippets {
 pub enum AcpClientTarget {
     T3Code,
     Zed,
+    OpenCode,
 }
 
 impl AcpClientTarget {
-    pub const ALL: [Self; 2] = [Self::T3Code, Self::Zed];
+    pub const ALL: [Self; 3] = [Self::T3Code, Self::Zed, Self::OpenCode];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::T3Code => "t3-code",
             Self::Zed => "zed",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -825,6 +888,7 @@ impl AcpClientTarget {
         match self {
             Self::T3Code => "T3 Code",
             Self::Zed => "Zed",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -832,6 +896,7 @@ impl AcpClientTarget {
         match raw.trim().to_ascii_lowercase().as_str() {
             "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
             "zed" => Some(Self::Zed),
+            "opencode" | "open-code" | "oc" => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -861,6 +926,20 @@ impl AcpClientTarget {
                     );
                 }
                 home.map(|h| h.join(".config").join("zed").join("settings.json"))
+            }
+            Self::OpenCode => {
+                if let Some(config) = std::env::var_os("OPENCODE_CONFIG").filter(|v| !v.is_empty())
+                {
+                    return Some(std::path::PathBuf::from(config));
+                }
+                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                    return Some(
+                        std::path::PathBuf::from(xdg)
+                            .join("opencode")
+                            .join("opencode.json"),
+                    );
+                }
+                home.map(|h| h.join(".config").join("opencode").join("opencode.json"))
             }
         }
     }
@@ -947,6 +1026,7 @@ pub fn acp_client_snippets(binary: &std::path::Path) -> AcpClientSnippets {
             }
         }))
         .unwrap(),
+        opencode: serde_json::to_string_pretty(&serde_json::json!({"mcp":{"meow-harness":{"type":"local","command":[binary.to_string_lossy(),"mcp","serve"],"enabled":true}}})).unwrap(),
         generic: serde_json::to_string_pretty(&generic).unwrap(),
     }
 }
@@ -977,6 +1057,14 @@ pub fn inspect_acp_client_config(
             .get("agent_servers")
             .and_then(|v| v.get("Meow Harness"))
             .and_then(|entry| entry.get("command"))
+            .and_then(|s| s.as_str())
+            .map(ToOwned::to_owned),
+        AcpClientTarget::OpenCode => root
+            .get("mcp")
+            .and_then(|v| v.get("meow-harness"))
+            .and_then(|entry| entry.get("command"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
             .and_then(|s| s.as_str())
             .map(ToOwned::to_owned),
     });
@@ -1053,6 +1141,12 @@ pub fn install_acp_client_config(
     binary: &std::path::Path,
 ) -> anyhow::Result<AcpInstallOutcome> {
     let mut root = read_json_object_or_empty(settings_path)?;
+    if target == AcpClientTarget::OpenCode && !settings_path.exists() {
+        root.insert(
+            "$schema".into(),
+            serde_json::Value::String("https://opencode.ai/config.json".into()),
+        );
+    }
     let updated = match target {
         AcpClientTarget::T3Code => {
             let entry = root
@@ -1081,6 +1175,15 @@ pub fn install_acp_client_config(
             servers
                 .insert("Meow Harness".to_string(), zed_agent_server_value(binary))
                 .is_some()
+        }
+        AcpClientTarget::OpenCode => {
+            let entry = root
+                .entry("mcp")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let servers = entry.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!("{}: `mcp` is not a JSON object", settings_path.display())
+            })?;
+            servers.insert("meow-harness".into(), serde_json::json!({"type":"local","command":[binary.to_string_lossy(),"mcp","serve"],"enabled":true})).is_some()
         }
     };
     let backup_path = backup_and_write_json_atomic(settings_path, &root)?;
@@ -1113,6 +1216,11 @@ pub fn remove_acp_client_config(
             .get_mut("agent_servers")
             .and_then(|v| v.as_object_mut())
             .and_then(|servers| servers.remove("Meow Harness"))
+            .is_some(),
+        AcpClientTarget::OpenCode => root
+            .get_mut("mcp")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|servers| servers.remove("meow-harness"))
             .is_some(),
     };
     if !removed {
