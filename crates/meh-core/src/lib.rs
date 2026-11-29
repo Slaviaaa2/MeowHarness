@@ -20,7 +20,7 @@ pub use connect::{
     RemoteAccessMode, RemoteHostConfig, RemoteValidationError, MCP_CONNECTOR_CATALOG,
     WORKSPACE_ROOT_PLACEHOLDER,
 };
-pub use effort::ReasoningEffort;
+pub use effort::{CliToolMode, ReasoningEffort};
 pub use error::{MehError, Result};
 pub use goal::{GoalItem, GoalPhase, GoalState};
 pub use model_catalog::{

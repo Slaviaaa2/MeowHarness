@@ -393,10 +393,51 @@ impl meh_orchestrator::tool_loop::ExternalTools for McpTools {
     }
 }
 
+fn build_cli_mcp_config_json(
+    servers: &std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
+) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for (name, server) in servers {
+        let entry = match server {
+            meh_protocol::mcp::ServerConfig::Stdio { command, args, env } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("command".into(), serde_json::json!(command));
+                if !args.is_empty() {
+                    obj.insert("args".into(), serde_json::json!(args));
+                }
+                if !env.is_empty() {
+                    obj.insert("env".into(), serde_json::json!(env));
+                }
+                serde_json::Value::Object(obj)
+            }
+            meh_protocol::mcp::ServerConfig::Http { url } => serde_json::json!({
+                "type": "http",
+                "url": url,
+            }),
+            meh_protocol::mcp::ServerConfig::HttpWithHeaders { url, headers } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), serde_json::json!("http"));
+                obj.insert("url".into(), serde_json::json!(url));
+                if !headers.is_empty() {
+                    obj.insert("headers".into(), serde_json::json!(headers));
+                }
+                serde_json::Value::Object(obj)
+            }
+        };
+        map.insert(name.clone(), entry);
+    }
+    serde_json::to_string(&serde_json::json!({ "mcpServers": map })).ok()
+}
+
 /// Conversation history and tool permissions for a single client session.
 struct ConversationRunner {
     cwd: std::path::PathBuf,
     effort: meh_core::ReasoningEffort,
+    cli_tool_mode: meh_core::CliToolMode,
+    cli_mcp_json: Option<String>,
     history: HashMap<(String, String), Vec<meh_providers::ConversationMessage>>,
     engine: meh_orchestrator::tools::ToolEngine,
     system_prompt: Option<String>,
@@ -427,6 +468,7 @@ impl ConversationRunner {
             anyhow::bail!("Unknown permission mode: {raw_mode}");
         }
         let policy = config.effective_permissions();
+        let cli_mcp_json = servers.as_ref().and_then(build_cli_mcp_config_json);
         let mcp = match servers {
             Some(servers) if !servers.is_empty() => Some(McpTools(
                 meh_protocol::mcp_client::Clients::start_in_directory(
@@ -448,6 +490,8 @@ impl ConversationRunner {
         Ok(Self {
             cwd: cwd.to_path_buf(),
             effort: config.general.reasoning_effort,
+            cli_tool_mode: config.general.cli_tool_mode,
+            cli_mcp_json,
             history: HashMap::new(),
             engine,
             system_prompt: skill_prompt(&registry, additional_roots),
@@ -540,6 +584,8 @@ impl ConversationRunner {
                 cwd: Some(&self.cwd),
                 policy: self.engine.policy(),
                 effort: self.effort,
+                cli_tool_mode: self.cli_tool_mode,
+                mcp_config_json: self.cli_mcp_json.as_deref(),
                 cancel,
                 on_text: &mut on_text,
                 on_status: &mut on_status,
@@ -1079,14 +1125,18 @@ impl McpReconnect {
         if drop_first {
             let old = {
                 let mut guard = lock()?;
-                (MCP_INSTALLED.load(SeqCst) < generation)
-                    .then(|| guard.mcp.take())
-                    .flatten()
+                if MCP_INSTALLED.load(SeqCst) < generation {
+                    guard.cli_mcp_json = None;
+                    guard.mcp.take()
+                } else {
+                    None
+                }
             };
             drop(old);
         }
         let servers = merged_mcp_servers(&self.cwd, Default::default())?;
         let count = servers.len();
+        let cli_mcp_json = build_cli_mcp_config_json(&servers);
         // Started without the conversation lock: discovery can take a long time.
         let clients = if servers.is_empty() {
             None
@@ -1105,6 +1155,7 @@ impl McpReconnect {
             return Ok(None);
         }
         let old = std::mem::replace(&mut guard.mcp, clients);
+        guard.cli_mcp_json = cli_mcp_json;
         MCP_INSTALLED.store(generation, SeqCst);
         drop(guard);
         drop(old);
@@ -1768,6 +1819,8 @@ fn dashboard_run(
                 let policy = updated.effective_permissions();
                 if let Ok(mut guard) = conversation.try_lock() {
                     guard.engine.set_policy(policy.clone());
+                    guard.effort = updated.general.reasoning_effort;
+                    guard.cli_tool_mode = updated.general.cli_tool_mode;
                 }
                 acp_decision.store(
                     acp_approval::encode_decision(policy.acp_decision()),
@@ -1817,14 +1870,16 @@ fn dashboard_run(
                     let remotes = config.remotes.clone();
                     let turn_policy = permission_policy.clone();
                     let turn_effort = config.general.reasoning_effort;
+                    let turn_cli_tool_mode = config.general.cli_tool_mode;
                     thread::spawn(move || {
                         let kind = adapter.adapter().kind();
                         adapter.adapter().set_effort(turn_effort);
                         let outcome = match conv.lock() {
                             Ok(mut guard) => {
-                                // Always sync latest permission policy, effort, and remotes before each turn.
+                                // Always sync latest permission policy, effort, CLI tool mode, and remotes before each turn.
                                 guard.engine.set_policy(turn_policy);
                                 guard.effort = turn_effort;
+                                guard.cli_tool_mode = turn_cli_tool_mode;
                                 guard.engine.set_remotes(remotes);
                                 guard.complete_controlled(
                                     adapter.adapter(),

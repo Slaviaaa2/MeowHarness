@@ -58,6 +58,10 @@ struct Cli {
     #[arg(long, value_parser = ["auto", "low", "medium", "high", "max", "xhigh"])]
     effort: Option<String>,
 
+    /// Override CLI-backed provider tool mode (native, hybrid, meh_only)
+    #[arg(long, alias = "cli-tools", value_parser = ["native", "cli", "hybrid", "both", "meh_only", "meh-only", "meh", "mcp"])]
+    cli_tool_mode: Option<String>,
+
     /// Output format for print mode
     #[arg(long, value_enum, default_value = "text")]
     output_format: OutputFormat,
@@ -497,6 +501,17 @@ mod config_provider_args_tests {
         ));
         assert!(parse(&["update", "--nightly", "--version", "v0.1.0"]).is_err());
     }
+
+    #[test]
+    fn cli_tool_mode_flag_and_alias_parse() {
+        let m1 = parse(&["--cli-tool-mode", "hybrid"]).unwrap();
+        assert_eq!(m1.cli_tool_mode.as_deref(), Some("hybrid"));
+        let m2 = parse(&["--cli-tools", "meh_only"]).unwrap();
+        assert_eq!(m2.cli_tool_mode.as_deref(), Some("meh_only"));
+        let m3 = parse(&["--cli-tools", "native"]).unwrap();
+        assert_eq!(m3.cli_tool_mode.as_deref(), Some("native"));
+        assert!(parse(&["--cli-tool-mode", "invalid"]).is_err());
+    }
 }
 
 /// Prints a subcommand report followed by a newline.
@@ -559,6 +574,11 @@ fn main() -> Result<()> {
     if let Some(raw_effort) = cli.effort.as_deref() {
         if let Some(effort) = meh_core::ReasoningEffort::parse(raw_effort) {
             config.general.reasoning_effort = effort;
+        }
+    }
+    if let Some(raw_cli_tool_mode) = cli.cli_tool_mode.as_deref() {
+        if let Some(mode) = meh_core::CliToolMode::parse(raw_cli_tool_mode) {
+            config.general.cli_tool_mode = mode;
         }
     }
 

@@ -200,6 +200,12 @@ static SPECS: &[SettingSpec] = &[
         "Reasoning / thinking effort level"
     ),
     spec!(
+        "general.cli_tool_mode",
+        General,
+        Enum(&["native", "hybrid", "meh_only"]),
+        "Tool mode for CLI providers (native | hybrid | meh_only)"
+    ),
+    spec!(
         "general.startup_usage_check",
         General,
         Bool,
@@ -442,6 +448,10 @@ impl AppConfig {
                 } else if s.key == "general.reasoning_effort" {
                     meh_core::ReasoningEffort::parse(&lower)
                         .map(|e| e.canonical_name().to_string())
+                        .unwrap_or(lower)
+                } else if s.key == "general.cli_tool_mode" {
+                    meh_core::CliToolMode::parse(&lower)
+                        .map(|m| m.canonical_name().to_string())
                         .unwrap_or(lower)
                 } else {
                     lower
@@ -911,7 +921,7 @@ mod tests {
     use super::*;
     #[test]
     fn registry_validation_and_sparse_persistence() {
-        assert_eq!(setting_specs().len(), 29);
+        assert_eq!(setting_specs().len(), 30);
         assert_eq!(
             find_setting(" NEWLINE ").unwrap().key,
             "keybindings.newline"
@@ -1023,13 +1033,13 @@ mod tests {
     #[test]
     fn registry_has_18_unique_keys_in_category_order() {
         let specs = setting_specs();
-        assert_eq!(specs.len(), 29);
-        assert_eq!(AppConfig::setting_specs().len(), 29);
+        assert_eq!(specs.len(), 30);
+        assert_eq!(AppConfig::setting_specs().len(), 30);
 
         let mut keys: Vec<_> = specs.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 29, "keys must be unique");
+        assert_eq!(keys.len(), 30, "keys must be unique");
 
         let mut runs = Vec::new();
         for s in specs {
@@ -1043,7 +1053,7 @@ mod tests {
             .iter()
             .map(|c| specs.iter().filter(|s| s.category == *c).count())
             .collect();
-        assert_eq!(counts, [9, 2, 4, 2, 3, 9]);
+        assert_eq!(counts, [10, 2, 4, 2, 3, 9]);
 
         for s in specs {
             assert_eq!(s.key.split_once('.').unwrap().0, s.category.section());

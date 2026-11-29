@@ -98,6 +98,9 @@ pub struct GeneralConfig {
     /// Reasoning / thinking effort level (`auto`, `low`, `medium`, `high`, `max`).
     #[serde(default)]
     pub reasoning_effort: meh_core::ReasoningEffort,
+    /// Tool mode for CLI-backed providers (`native`, `hybrid`, `meh_only`).
+    #[serde(default)]
+    pub cli_tool_mode: meh_core::CliToolMode,
     #[serde(default = "default_true")]
     pub startup_usage_check: bool,
     #[serde(default = "default_poll_secs")]
@@ -120,6 +123,7 @@ impl Default for GeneralConfig {
             default_model: None,
             default_permission_mode: default_permission_mode(),
             reasoning_effort: meh_core::ReasoningEffort::default(),
+            cli_tool_mode: meh_core::CliToolMode::default(),
             startup_usage_check: true,
             live_recovery_polling_secs: default_poll_secs(),
             config_watch_interval_secs: default_config_watch_secs(),

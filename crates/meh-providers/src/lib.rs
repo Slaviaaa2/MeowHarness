@@ -81,6 +81,8 @@ pub struct NativeTurnContext<'a> {
     pub cwd: Option<&'a std::path::Path>,
     pub policy: &'a meh_core::PermissionPolicy,
     pub effort: meh_core::ReasoningEffort,
+    pub cli_tool_mode: meh_core::CliToolMode,
+    pub mcp_config_json: Option<&'a str>,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub on_text: &'a mut dyn FnMut(&str),
     pub on_status: &'a mut dyn FnMut(&str),

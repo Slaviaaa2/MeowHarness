@@ -13,8 +13,8 @@
 
 use crate::{CompletionRequest, CompletionResponse, NativeTurnContext, ProviderAdapter};
 use meh_core::{
-    MehError, ModelInfo, PermissionDecision, PermissionMode, PermissionPolicy, ProviderConfig,
-    ProviderStatus, ReasoningEffort, Result, TokenUsage, ToolPermissionOverride,
+    CliToolMode, MehError, ModelInfo, PermissionDecision, PermissionMode, PermissionPolicy,
+    ProviderConfig, ProviderStatus, ReasoningEffort, Result, TokenUsage, ToolPermissionOverride,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -350,12 +350,48 @@ fn is_plan_read_only(policy: &PermissionPolicy) -> bool {
         && policy.decision_for_key("shell") == PermissionDecision::Deny
 }
 
+/// Temporary `0o600` MCP JSON file passed to `claude --mcp-config <path>` so MCP
+/// environment variables or headers never appear in process argv (`/proc/<pid>/cmdline`).
+struct EphemeralMcpFile {
+    path: std::path::PathBuf,
+}
+
+impl EphemeralMcpFile {
+    fn create(json: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("meh-mcp-{}.json", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        Ok(Self { path })
+    }
+
+    fn as_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for EphemeralMcpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Build the CLI argument list for `ClaudeCliAdapter`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_claude_args(
     config: &ProviderConfig,
     request: &CompletionRequest,
     policy: &PermissionPolicy,
     effort: ReasoningEffort,
+    cli_tool_mode: CliToolMode,
+    mcp_config: Option<&str>,
     resume_session_id: Option<&str>,
     use_stdio_control: bool,
 ) -> Vec<String> {
@@ -368,6 +404,27 @@ pub fn build_claude_args(
         "--model".into(),
         request.model.clone(),
     ];
+    match cli_tool_mode {
+        CliToolMode::Native => {
+            args.extend(["--tools".into(), "default".into()]);
+        }
+        CliToolMode::Hybrid => {
+            args.extend(["--tools".into(), "default".into()]);
+            if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--mcp-config".into(), cfg.to_string()]);
+            }
+        }
+        CliToolMode::MehOnly => {
+            args.extend([
+                "--tools".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+            ]);
+            if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--mcp-config".into(), cfg.to_string()]);
+            }
+        }
+    }
     if use_stdio_control {
         args.extend([
             "--input-format".into(),
@@ -460,12 +517,52 @@ pub fn parse_claude_stream(provider: &str, stream: &str) -> Result<CompletionRes
     Ok(response)
 }
 
+fn is_safe_toml_key(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Append Codex `-c mcp_servers.<name>.*` overrides from a `{"mcpServers": {...}}` JSON blob.
+/// Never places env-var or HTTP header values on argv so secrets cannot leak via process lists.
+fn append_codex_mcp_overrides(args: &mut Vec<String>, mcp_config_json: &str) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(mcp_config_json) else {
+        return;
+    };
+    let Some(servers) = parsed.get("mcpServers").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (name, server) in servers {
+        if !is_safe_toml_key(name) {
+            continue;
+        }
+        if let Some(cmd) = server.get("command").and_then(|v| v.as_str()) {
+            if let Ok(quoted) = serde_json::to_string(cmd) {
+                args.extend(["-c".into(), format!("mcp_servers.{name}.command={quoted}")]);
+            }
+            if let Some(raw_args) = server.get("args").and_then(|v| v.as_array()) {
+                let strs: Vec<&str> = raw_args.iter().filter_map(|v| v.as_str()).collect();
+                if let Ok(encoded) = serde_json::to_string(&strs) {
+                    args.extend(["-c".into(), format!("mcp_servers.{name}.args={encoded}")]);
+                }
+            }
+        } else if let Some(url) = server.get("url").and_then(|v| v.as_str()) {
+            if let Ok(quoted) = serde_json::to_string(url) {
+                args.extend(["-c".into(), format!("mcp_servers.{name}.url={quoted}")]);
+            }
+        }
+    }
+}
+
 /// Build the CLI argument list for `CodexCliAdapter` (fresh or `resume <thread_id>`).
 pub fn build_codex_args(
     config: &ProviderConfig,
     model_id: &str,
     policy: &PermissionPolicy,
     effort: ReasoningEffort,
+    cli_tool_mode: CliToolMode,
+    mcp_config_json: Option<&str>,
     resume_thread_id: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec!["exec".into()];
@@ -481,7 +578,14 @@ pub fn build_codex_args(
     if let Some(level) = effort.codex_cli_value() {
         args.extend(["-c".into(), format!("model_reasoning_effort=\"{level}\"")]);
     }
-    if is_pure_full_access(policy) {
+    if cli_tool_mode == CliToolMode::MehOnly {
+        // Restrict Codex's built-in workspace/shell tools to read-only so meh MCP tools lead.
+        if resume_thread_id.is_some() {
+            args.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]);
+        } else {
+            args.extend(["--sandbox".into(), "read-only".into()]);
+        }
+    } else if is_pure_full_access(policy) {
         args.push("--dangerously-bypass-approvals-and-sandbox".into());
     } else if policy.mode == PermissionMode::AutoApprove
         && policy.decision_for_key("edit_file") == PermissionDecision::Allow
@@ -504,6 +608,11 @@ pub fn build_codex_args(
         args.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]);
     } else {
         args.extend(["--sandbox".into(), "read-only".into()]);
+    }
+    if matches!(cli_tool_mode, CliToolMode::Hybrid | CliToolMode::MehOnly) {
+        if let Some(json) = mcp_config_json.filter(|s| !s.trim().is_empty()) {
+            append_codex_mcp_overrides(&mut args, json);
+        }
     }
     args.extend(config.args.clone());
     if let Some(tid) = resume_thread_id {
@@ -622,11 +731,28 @@ impl ClaudeCliAdapter {
     ) -> Result<(CompletionResponse, Option<String>, bool)> {
         let use_stdio_control = !is_pure_full_access(ctx.policy);
         let effort = self.effective_effort(ctx.effort);
+        let mcp_file = if matches!(
+            ctx.cli_tool_mode,
+            CliToolMode::Hybrid | CliToolMode::MehOnly
+        ) {
+            ctx.mcp_config_json
+                .filter(|s| !s.trim().is_empty())
+                .map(|json| {
+                    EphemeralMcpFile::create(json)
+                        .map_err(|_| failure(&self.config, "failed to stage MCP config for Claude"))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mcp_path = mcp_file.as_ref().map(EphemeralMcpFile::as_str);
         let args = build_claude_args(
             &self.config,
             request,
             ctx.policy,
             effort,
+            ctx.cli_tool_mode,
+            mcp_path.as_deref(),
             resume_id,
             use_stdio_control,
         );
@@ -920,6 +1046,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
             cwd: None,
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |_| {},
             on_status: &mut |_| {},
@@ -941,6 +1069,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
             cwd: Some(directory),
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |_| {},
             on_status: &mut |_| {},
@@ -1051,7 +1181,15 @@ impl CodexCliAdapter {
         resume_id: Option<&str>,
     ) -> Result<(CompletionResponse, Option<String>)> {
         let effort = self.effective_effort(ctx.effort);
-        let args = build_codex_args(&self.config, &request.model, ctx.policy, effort, resume_id);
+        let args = build_codex_args(
+            &self.config,
+            &request.model,
+            ctx.policy,
+            effort,
+            ctx.cli_tool_mode,
+            ctx.mcp_config_json,
+            resume_id,
+        );
         let prompt = match (&request.system_prompt, resume_id.is_none()) {
             (Some(system), true) if !system.trim().is_empty() => {
                 format!("{system}\n\n{}", request.prompt)
@@ -1292,6 +1430,8 @@ impl ProviderAdapter for CodexCliAdapter {
             cwd: None,
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |_| {},
             on_status: &mut |_| {},
@@ -1313,6 +1453,8 @@ impl ProviderAdapter for CodexCliAdapter {
             cwd: Some(directory),
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |_| {},
             on_status: &mut |_| {},
@@ -1426,7 +1568,19 @@ mod tests {
             mode: PermissionMode::FullAccess,
             ..Default::default()
         };
-        let args_full = build_claude_args(&cfg, &req, &full, ReasoningEffort::High, None, false);
+        let args_full = build_claude_args(
+            &cfg,
+            &req,
+            &full,
+            ReasoningEffort::High,
+            CliToolMode::Native,
+            None,
+            None,
+            false,
+        );
+        assert!(args_full.contains(&"--tools".to_string()));
+        assert!(args_full.contains(&"default".to_string()));
+        assert!(!args_full.contains(&"--mcp-config".to_string()));
         assert!(args_full.contains(&"bypassPermissions".to_string()));
         assert!(args_full.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(args_full.contains(&"--effort".to_string()));
@@ -1440,6 +1594,8 @@ mod tests {
             &req,
             &ask,
             ReasoningEffort::Max,
+            CliToolMode::Native,
+            None,
             Some("sess-123"),
             true,
         );
@@ -1449,6 +1605,40 @@ mod tests {
         assert!(args_resume.contains(&"sess-123".to_string()));
         assert!(args_resume.contains(&"max".to_string()));
         assert!(!args_resume.contains(&"--append-system-prompt".to_string()));
+
+        // Hybrid passes both native tools and --mcp-config without --strict-mcp-config.
+        let args_hybrid = build_claude_args(
+            &cfg,
+            &req,
+            &full,
+            ReasoningEffort::Auto,
+            CliToolMode::Hybrid,
+            Some("/tmp/mcp.json"),
+            None,
+            false,
+        );
+        assert!(args_hybrid.windows(2).any(|w| w == ["--tools", "default"]));
+        assert!(args_hybrid
+            .windows(2)
+            .any(|w| w == ["--mcp-config", "/tmp/mcp.json"]));
+        assert!(!args_hybrid.contains(&"--strict-mcp-config".to_string()));
+
+        // MehOnly disables Claude built-in tools and enforces --strict-mcp-config.
+        let args_meh_only = build_claude_args(
+            &cfg,
+            &req,
+            &full,
+            ReasoningEffort::Auto,
+            CliToolMode::MehOnly,
+            Some("/tmp/mcp.json"),
+            None,
+            false,
+        );
+        assert!(args_meh_only.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(args_meh_only.contains(&"--strict-mcp-config".to_string()));
+        assert!(args_meh_only
+            .windows(2)
+            .any(|w| w == ["--mcp-config", "/tmp/mcp.json"]));
     }
 
     #[test]
@@ -1458,7 +1648,15 @@ mod tests {
             mode: PermissionMode::FullAccess,
             ..Default::default()
         };
-        let fresh = build_codex_args(&cfg, "gpt-6.2-sol", &full, ReasoningEffort::Max, None);
+        let fresh = build_codex_args(
+            &cfg,
+            "gpt-6.2-sol",
+            &full,
+            ReasoningEffort::Max,
+            CliToolMode::Native,
+            None,
+            None,
+        );
         assert!(fresh.contains(&"--json".to_string()));
         assert!(fresh.contains(&"--skip-git-repo-check".to_string()));
         assert!(fresh.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
@@ -1469,6 +1667,8 @@ mod tests {
             "gpt-6.2-sol",
             &PermissionPolicy::default(),
             ReasoningEffort::Low,
+            CliToolMode::Native,
+            None,
             Some("thread-99"),
         );
         assert_eq!(resumed[0], "exec");
@@ -1476,6 +1676,55 @@ mod tests {
         assert!(resumed.contains(&"thread-99".to_string()));
         assert!(resumed.contains(&"sandbox_mode=\"read-only\"".to_string()));
         assert!(resumed.contains(&"model_reasoning_effort=\"low\"".to_string()));
+
+        // Hybrid keeps FullAccess and injects MCP server command/args/url without leaking secrets.
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "blender": {
+                    "command": "uvx",
+                    "args": ["blender-mcp"],
+                    "env": { "SECRET_TOKEN": "super-secret" }
+                },
+                "remote_http": {
+                    "type": "http",
+                    "url": "http://127.0.0.1:8080/mcp",
+                    "headers": { "Authorization": "Bearer top-secret" }
+                },
+                "bad.name": { "command": "nope" }
+            }
+        })
+        .to_string();
+        let hybrid = build_codex_args(
+            &cfg,
+            "gpt-6.2-sol",
+            &full,
+            ReasoningEffort::Auto,
+            CliToolMode::Hybrid,
+            Some(&mcp_json),
+            None,
+        );
+        assert!(hybrid.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(hybrid.contains(&"mcp_servers.blender.command=\"uvx\"".to_string()));
+        assert!(hybrid.contains(&"mcp_servers.blender.args=[\"blender-mcp\"]".to_string()));
+        assert!(hybrid
+            .contains(&"mcp_servers.remote_http.url=\"http://127.0.0.1:8080/mcp\"".to_string()));
+        assert!(!hybrid.iter().any(|a| a.contains("super-secret")));
+        assert!(!hybrid.iter().any(|a| a.contains("top-secret")));
+        assert!(!hybrid.iter().any(|a| a.contains("bad.name")));
+
+        // MehOnly forces read-only sandbox even when policy is FullAccess.
+        let meh_only = build_codex_args(
+            &cfg,
+            "gpt-6.2-sol",
+            &full,
+            ReasoningEffort::Auto,
+            CliToolMode::MehOnly,
+            Some(&mcp_json),
+            None,
+        );
+        assert!(!meh_only.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(meh_only.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(meh_only.contains(&"mcp_servers.blender.command=\"uvx\"".to_string()));
     }
 
     #[cfg(unix)]
@@ -1528,6 +1777,8 @@ if "--input-format" in args:
             cwd: Some(&dir),
             policy: &policy,
             effort: ReasoningEffort::High,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |d| streamed.push_str(d),
             on_status: &mut |_| {},
@@ -1559,6 +1810,8 @@ if "--input-format" in args:
             cwd: Some(&dir),
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |d| streamed2.push_str(d),
             on_status: &mut |_| {},
@@ -1617,6 +1870,8 @@ else:
             cwd: Some(&dir),
             policy: &policy,
             effort: ReasoningEffort::Medium,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |d| streamed.push_str(d),
             on_status: &mut |_| {},
@@ -1644,6 +1899,8 @@ else:
             cwd: Some(&dir),
             policy: &policy,
             effort: ReasoningEffort::Auto,
+            cli_tool_mode: CliToolMode::Native,
+            mcp_config_json: None,
             cancel: None,
             on_text: &mut |_| {},
             on_status: &mut |_| {},

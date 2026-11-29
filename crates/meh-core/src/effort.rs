@@ -141,6 +141,71 @@ impl fmt::Display for ReasoningEffort {
     }
 }
 
+/// Controls how CLI-backed providers (`ClaudeCli`, `CodexCli`, `CustomCli`) expose tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliToolMode {
+    /// Use the CLI provider's own native built-in tools (Claude Bash/Read/Edit/WebSearch, Codex native tools).
+    #[default]
+    #[serde(alias = "cli")]
+    Native,
+    /// Use the CLI provider's native built-in tools plus Meow Harness's configured MCP servers.
+    #[serde(alias = "both")]
+    Hybrid,
+    /// Disable CLI built-in tools where supported and expose only Meow Harness's MCP servers.
+    #[serde(alias = "meh-only", alias = "meh", alias = "harness", alias = "mcp")]
+    MehOnly,
+}
+
+impl CliToolMode {
+    pub const ALL: [Self; 3] = [Self::Native, Self::Hybrid, Self::MehOnly];
+
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Hybrid => "hybrid",
+            Self::MehOnly => "meh_only",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Native => "Native CLI tools",
+            Self::Hybrid => "Hybrid (Native + meh MCP)",
+            Self::MehOnly => "meh MCP only",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Native => {
+                "Use the CLI provider's native built-in tools (Claude Bash/Read/Edit/WebSearch, Codex native tools)"
+            }
+            Self::Hybrid => {
+                "Use the CLI provider's native tools plus Meow Harness's configured MCP servers"
+            }
+            Self::MehOnly => {
+                "Disable CLI built-in tools (claude --tools \"\", Codex read-only) and use Meow Harness MCP servers"
+            }
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" | "cli" => Some(Self::Native),
+            "hybrid" | "both" => Some(Self::Hybrid),
+            "meh_only" | "meh-only" | "meh" | "harness" | "mcp" => Some(Self::MehOnly),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CliToolMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.canonical_name())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +235,20 @@ mod tests {
             ReasoningEffort::High.anthropic_budget_tokens(),
             Some(16_384)
         );
+    }
+
+    #[test]
+    fn cli_tool_mode_round_trips_and_accepts_aliases() {
+        for mode in CliToolMode::ALL {
+            assert_eq!(CliToolMode::parse(mode.canonical_name()), Some(mode));
+            assert_eq!(mode.to_string(), mode.canonical_name());
+        }
+        assert_eq!(CliToolMode::default(), CliToolMode::Native);
+        assert_eq!(CliToolMode::parse("cli"), Some(CliToolMode::Native));
+        assert_eq!(CliToolMode::parse("both"), Some(CliToolMode::Hybrid));
+        assert_eq!(CliToolMode::parse("meh-only"), Some(CliToolMode::MehOnly));
+        assert_eq!(CliToolMode::parse("meh"), Some(CliToolMode::MehOnly));
+        assert_eq!(CliToolMode::parse("mcp"), Some(CliToolMode::MehOnly));
+        assert_eq!(CliToolMode::parse("bogus"), None);
     }
 }

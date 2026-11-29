@@ -12,6 +12,8 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 | `--provider <ID>` | Override active provider ID |
 | `--model <SPEC>` | Override active model (`<model>` or `<provider>:<model>`) |
 | `--permission-mode <MODE>` | Override tool permission mode: `ask` (`ask-me`), `auto-approve` (`auto-edit`), `full-access` (`full-auto`), or legacy `plan` |
+| `--effort <LEVEL>` | Override reasoning / thinking effort level: `auto`, `low`, `medium`, `high`, `max` (`xhigh`) |
+| `--cli-tool-mode <MODE>` | Override CLI-backed provider tool mode (alias `--cli-tools`): `native` (CLI native tools), `hybrid` (CLI native tools + `meh` MCP servers), or `meh_only` (`meh` MCP servers only) |
 | `--output-format <FMT>` | Output format for `-p`: `text` (default) or `json` (`{"provider","model","model_ref","text","usage"}`) |
 | `--acp` | Run `meh` as an Agent Client Protocol (ACP) server over stdio |
 | `-h, --help` / `-V, --version` | Print help or version |
@@ -29,7 +31,7 @@ Run `meh --help` or `meh <subcommand> --help` for authoritative usage.
 
 ### Configuration
 All `meh config` keys accept either a dotted key (`keybindings.newline`) or a unique bare field name (`newline`). Secrets are never stored in or exposed via `config.toml` (use `/secrets`).
-- `meh config list [--json]` — List all 27 registered settings with their effective values and source layer (`project`, `global`, or `default`).
+- `meh config list [--json]` — List all 30 registered settings with their effective values and source layer (`project`, `global`, or `default`).
 - `meh config get <KEY>` — Print the effective value of a setting.
 - `meh config set <KEY> <VALUE> [--project]` — Validate and write a setting to `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`). Booleans accept `true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`; optional strings clear on `""`, `none`, or `unset`.
 - `meh config reset <KEY> [--project]` — Remove a setting override from `~/.meh/config.toml` (or `<cwd>/.meh/config.toml` with `--project`) so the default or other scope takes effect.
@@ -175,6 +177,8 @@ Every key below is editable via `meh config set <KEY> <VALUE>` or `/config` (uni
 | `general.default_provider` | OptionalString (`""` / `none` / `unset` clears) | unset | Default provider ID |
 | `general.default_model` | OptionalString (`<provider_id>:<model_id>`) | unset | Default model reference |
 | `general.default_permission_mode` | Enum: `ask`, `auto_approve`, `full_access`, `plan` | `ask` | Default tool permission mode |
+| `general.reasoning_effort` | Enum: `auto`, `low`, `medium`, `high`, `max` | `auto` | Default reasoning / thinking effort level |
+| `general.cli_tool_mode` | Enum: `native`, `hybrid`, `meh_only` | `native` | Tool mode for CLI-backed providers (`native` = CLI built-in tools, `hybrid` = CLI native + `meh` MCP, `meh_only` = restrict CLI built-ins & use `meh` MCP) |
 | `general.startup_usage_check` | Bool (`true` / `false`) | `true` | Check provider usage at startup |
 | `general.live_recovery_polling_secs` | Integer `1..=3600` | `30` | Live recovery polling interval (seconds) |
 | `general.config_watch_interval_secs` | Integer `0..=3600` | `15` | Config watch interval in seconds (`0` disables) |

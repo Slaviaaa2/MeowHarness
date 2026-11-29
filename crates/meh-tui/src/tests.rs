@@ -1563,8 +1563,8 @@ fn config_set_get_reset_persist_one_key_and_report_errors_without_changes() {
 
     run_command(&mut state, "/config list");
     let listing = last_system(&state);
-    assert_eq!(meh_config::setting_specs().len(), 29);
-    assert_eq!(listing.lines().count(), 29, "{listing}");
+    assert_eq!(meh_config::setting_specs().len(), 30);
+    assert_eq!(listing.lines().count(), 30, "{listing}");
     for spec in meh_config::setting_specs() {
         assert!(listing.contains(spec.key), "missing {}", spec.key);
     }
