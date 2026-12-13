@@ -228,63 +228,194 @@ pub fn last_fenced_code_block(markdown: &str) -> Option<String> {
     }
     last
 }
-/// Read the system clipboard as text with the platform's native tool
-/// (`wl-paste`, `xclip`, `xsel`, `pbpaste`, PowerShell). Used for Ctrl+V in terminals
-/// that deliver the chord as a key instead of a bracketed paste.
+/// One clipboard reader to try: program, arguments and extra environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardReader {
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub env: Vec<(&'static str, String)>,
+}
+
+/// Session facts that decide which clipboard readers can work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardEnv {
+    pub wayland_display: Option<String>,
+    pub x_display: Option<String>,
+    pub ssh: bool,
+}
+
+impl ClipboardEnv {
+    /// Read the environment. Outside SSH, a missing `WAYLAND_DISPLAY` / `DISPLAY` (stripped by
+    /// tmux, IDE terminals or service managers) is recovered from the sockets of the desktop
+    /// session; over SSH that desktop is the remote one, so nothing is guessed.
+    pub fn detect() -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let ssh = var("SSH_CONNECTION").is_some() || var("SSH_TTY").is_some();
+        let mut env = Self {
+            wayland_display: var("WAYLAND_DISPLAY"),
+            x_display: var("DISPLAY"),
+            ssh,
+        };
+        if !ssh {
+            if env.wayland_display.is_none() {
+                env.wayland_display = var("XDG_RUNTIME_DIR").and_then(|dir| {
+                    first_socket(std::path::Path::new(&dir), "wayland-", |rest| {
+                        rest.chars().all(|c| c.is_ascii_digit())
+                    })
+                });
+            }
+            if env.x_display.is_none() {
+                env.x_display = first_socket(std::path::Path::new("/tmp/.X11-unix"), "X", |rest| {
+                    rest.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(|name| format!(":{}", &name[1..]));
+            }
+        }
+        env
+    }
+}
+
+/// Lowest-sorted entry of `dir` named `<prefix><rest>` with `valid(rest)`.
+fn first_socket(
+    dir: &std::path::Path,
+    prefix: &str,
+    valid: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| {
+            n.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && valid(rest))
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+/// Readers to try in order on Linux/BSD, given the session and which programs exist.
+pub fn unix_clipboard_readers(
+    env: &ClipboardEnv,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<ClipboardReader> {
+    let mut readers = Vec::new();
+    if let Some(display) = &env.wayland_display {
+        if exists("wl-paste") {
+            readers.push(ClipboardReader {
+                program: "wl-paste",
+                args: &["--no-newline", "--type", "text"],
+                env: vec![("WAYLAND_DISPLAY", display.clone())],
+            });
+        }
+    }
+    if let Some(display) = &env.x_display {
+        let env = vec![("DISPLAY", display.clone())];
+        if exists("xclip") {
+            readers.push(ClipboardReader {
+                program: "xclip",
+                args: &["-selection", "clipboard", "-o"],
+                env: env.clone(),
+            });
+        }
+        if exists("xsel") {
+            readers.push(ClipboardReader {
+                program: "xsel",
+                args: &["--clipboard", "--output"],
+                env,
+            });
+        }
+    }
+    readers
+}
+
+const TERMINAL_PASTE_HINT: &str =
+    "Paste with your terminal instead (Ctrl+Shift+V, Shift+Insert or right-click → Paste).";
+
+/// Read the system clipboard as text for Ctrl+V, for terminals that send the chord instead
+/// of pasting (GNOME Terminal / Cinnamon, Konsole, kitty, …). The built-in X11 / Wayland /
+/// macOS / Windows client is tried first, then `wl-paste`, `xclip`, `xsel`, `pbpaste` or
+/// PowerShell; the error says why none worked.
 pub fn read_clipboard() -> Result<String, String> {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbpaste", &[])]
+    let mut errors = Vec::new();
+    match read_native() {
+        Ok(text) if !text.is_empty() => return Ok(text),
+        Ok(_) => errors.push("clipboard has no text".to_string()),
+        Err(error) => errors.push(error),
+    }
+    let env = ClipboardEnv::detect();
+    let readers = if cfg!(target_os = "macos") {
+        vec![ClipboardReader {
+            program: "pbpaste",
+            args: &[],
+            env: vec![],
+        }]
     } else if cfg!(windows) {
-        &[(
-            "powershell",
-            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
-        )]
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[
-            ("wl-paste", &["--no-newline"]),
-            ("xclip", &["-selection", "clipboard", "-o"]),
-        ]
+        vec![ClipboardReader {
+            program: "powershell",
+            args: &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            env: vec![],
+        }]
     } else {
-        &[
-            ("xclip", &["-selection", "clipboard", "-o"]),
-            ("xsel", &["--clipboard", "--output"]),
-        ]
+        unix_clipboard_readers(&env, command_on_path)
     };
-    let Some((name, args)) = candidates
-        .iter()
-        .find(|(name, _)| cfg!(windows) || command_on_path(name))
-    else {
-        return Err("No clipboard tool found (install wl-clipboard or xclip), or paste with your terminal's paste shortcut.".into());
-    };
+    for reader in &readers {
+        match run_reader(reader) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            Ok(_) => errors.push(format!("{}: clipboard has no text", reader.program)),
+            Err(error) => errors.push(error),
+        }
+    }
+    let unix = !cfg!(target_os = "macos") && !cfg!(windows);
+    Err(
+        if unix && env.ssh && env.wayland_display.is_none() && env.x_display.is_none() {
+            format!("Ctrl+V cannot reach your local clipboard over SSH. {TERMINAL_PASTE_HINT}")
+        } else {
+            errors.dedup();
+            format!("{}. {TERMINAL_PASTE_HINT}", errors.join("; "))
+        },
+    )
+}
+
+/// Built-in clipboard client (X11 / Wayland data-control / macOS / Windows), bounded so a
+/// stuck selection owner cannot freeze the UI.
+fn read_native() -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let text = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(text);
+    });
+    rx.recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| Err("clipboard request timed out".to_string()))
+}
+
+fn run_reader(reader: &ClipboardReader) -> Result<String, String> {
+    let name = reader.program;
     let mut child = Command::new(name)
-        .args(*args)
+        .args(reader.args)
+        .envs(reader.env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{name}: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = std::thread::spawn(move || {
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out = std::thread::spawn(move || {
         let mut buf = Vec::new();
         io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf)
     });
+    let err = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = io::Read::read_to_string(&mut stderr, &mut buf);
+        buf
+    });
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader
-                    .join()
-                    .map_err(|_| format!("{name} reader panicked"))?
-                    .map_err(|e| format!("{name}: {e}"))?;
-                if !status.success() {
-                    return Err(format!(
-                        "{name} could not read the clipboard (is it empty?)"
-                    ));
-                }
-                return String::from_utf8(bytes)
-                    .map_err(|_| "Clipboard does not contain text.".to_string());
-            }
-            Ok(None) if start.elapsed() > Duration::from_secs(2) => {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > Duration::from_secs(3) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("{name} timed out"));
@@ -292,7 +423,21 @@ pub fn read_clipboard() -> Result<String, String> {
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("{name}: {e}")),
         }
+    };
+    let bytes = out
+        .join()
+        .map_err(|_| format!("{name} reader panicked"))?
+        .map_err(|e| format!("{name}: {e}"))?;
+    let stderr = err.join().unwrap_or_default();
+    if !status.success() {
+        let detail = stderr.lines().next().unwrap_or("").trim();
+        return Err(if detail.is_empty() {
+            format!("{name} failed ({status})")
+        } else {
+            format!("{name}: {detail}")
+        });
     }
+    String::from_utf8(bytes).map_err(|_| format!("{name}: clipboard does not contain text"))
 }
 
 #[cfg(test)]
@@ -335,5 +480,45 @@ mod tests {
             o.summary(),
             "Copied 42 lines (1.2 KB) to clipboard via wl-copy + OSC 52"
         );
+    }
+
+    #[test]
+    fn readers_follow_the_session_and_installed_tools() {
+        let all = |_: &str| true;
+        let wayland = ClipboardEnv {
+            wayland_display: Some("wayland-1".into()),
+            x_display: Some(":0".into()),
+            ssh: false,
+        };
+        let names: Vec<_> = unix_clipboard_readers(&wayland, all)
+            .iter()
+            .map(|r| r.program)
+            .collect();
+        assert_eq!(names, ["wl-paste", "xclip", "xsel"]);
+        let wl = &unix_clipboard_readers(&wayland, all)[0];
+        assert_eq!(wl.env, [("WAYLAND_DISPLAY", "wayland-1".to_string())]);
+        // XWayland fallback when only xclip exists.
+        let only_xclip = unix_clipboard_readers(&wayland, |n| n == "xclip");
+        assert_eq!(only_xclip[0].env, [("DISPLAY", ":0".to_string())]);
+        // Plain SSH has no display, so nothing is tried.
+        let ssh = ClipboardEnv {
+            ssh: true,
+            ..ClipboardEnv::default()
+        };
+        assert!(unix_clipboard_readers(&ssh, all).is_empty());
+    }
+
+    #[test]
+    fn first_socket_picks_matching_lowest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["wayland-1", "wayland-1.lock", "wayland-0", "other"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let digits = |rest: &str| rest.chars().all(|c| c.is_ascii_digit());
+        assert_eq!(
+            first_socket(dir.path(), "wayland-", digits).as_deref(),
+            Some("wayland-0")
+        );
+        assert_eq!(first_socket(dir.path(), "X", digits), None);
     }
 }

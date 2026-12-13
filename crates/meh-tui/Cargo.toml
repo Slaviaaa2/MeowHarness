@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 crossterm.workspace = true
 meh-config.workspace = true
 meh-core.workspace = true
