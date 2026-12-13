@@ -2147,7 +2147,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "meh-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "meh-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "meh-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "meh-orchestrator"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glob",
  "interprocess",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "meh-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "meh-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "meh-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meh-core",
  "rusqlite",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "meh-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "meh-config",

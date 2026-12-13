@@ -35,7 +35,7 @@ enum OutputFormat {
 #[derive(Debug, Parser)]
 #[command(
     name = "meh",
-    version,
+    version = env!("MEH_VERSION"),
     about = "Meow Harness — Lightweight Rust AI agent harness with Sakura Pink TUI, multi-provider login, reset tracking, ACP & MCP"
 )]
 struct Cli {

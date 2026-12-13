@@ -18,6 +18,8 @@ use std::{
 
 pub const REPO: &str = "Slaviaaa2/MeowHarness";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `CURRENT_VERSION` plus the git commit, e.g. `0.2.0 (6f2a953)`.
+pub const CURRENT_BUILD: &str = env!("MEH_VERSION");
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
 /// CLI flags for `meh update` (visible alias: `meh upgrade`).
@@ -550,7 +552,7 @@ fn run_with(
     if !args.json {
         writeln!(
             out,
-            "Current:  v{CURRENT_VERSION}\nTarget:   {target_tag} ({})\nMethod:   {method}\nLocation: {}",
+            "Current:  v{CURRENT_BUILD}\nTarget:   {target_tag} ({})\nMethod:   {method}\nLocation: {}",
             channel.label(),
             install_path.display()
         )?;
@@ -593,7 +595,7 @@ fn run_with(
     };
 
     let report = UpdateApplyReport {
-        previous_version: format!("meh {CURRENT_VERSION}"),
+        previous_version: format!("meh {CURRENT_BUILD}"),
         installed_version,
         target_tag,
         method,
