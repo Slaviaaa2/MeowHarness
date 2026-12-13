@@ -228,6 +228,73 @@ pub fn last_fenced_code_block(markdown: &str) -> Option<String> {
     }
     last
 }
+/// Read the system clipboard as text with the platform's native tool
+/// (`wl-paste`, `xclip`, `xsel`, `pbpaste`, PowerShell). Used for Ctrl+V in terminals
+/// that deliver the chord as a key instead of a bracketed paste.
+pub fn read_clipboard() -> Result<String, String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else if cfg!(windows) {
+        &[(
+            "powershell",
+            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        )]
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+    let Some((name, args)) = candidates
+        .iter()
+        .find(|(name, _)| cfg!(windows) || command_on_path(name))
+    else {
+        return Err("No clipboard tool found (install wl-clipboard or xclip), or paste with your terminal's paste shortcut.".into());
+    };
+    let mut child = Command::new(name)
+        .args(*args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{name}: {e}"))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf)
+    });
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader
+                    .join()
+                    .map_err(|_| format!("{name} reader panicked"))?
+                    .map_err(|e| format!("{name}: {e}"))?;
+                if !status.success() {
+                    return Err(format!(
+                        "{name} could not read the clipboard (is it empty?)"
+                    ));
+                }
+                return String::from_utf8(bytes)
+                    .map_err(|_| "Clipboard does not contain text.".to_string());
+            }
+            Ok(None) if start.elapsed() > Duration::from_secs(2) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{name} timed out"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

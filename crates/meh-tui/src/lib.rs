@@ -12,6 +12,7 @@ pub mod dashboard;
 pub mod file_mention;
 pub mod git_info;
 mod shells_modal;
+mod text_input;
 pub mod theme;
 mod theme_modal;
 #[cfg(test)]
@@ -20,8 +21,8 @@ mod timeline;
 mod view;
 
 pub use connect_modal::{
-    ConnectAcpAgent, ConnectAcpBridge, ConnectAcpClientStatus, ConnectMcpServer, ConnectMcpTarget,
-    ConnectScope, ConnectSnapshot, ConnectTestResult,
+    ConnectAgent, ConnectApp, ConnectMcpServer, ConnectMcpTarget, ConnectScope, ConnectSnapshot,
+    ConnectTestResult,
 };
 pub use dashboard::ConnectSection;
 pub use timeline::TimelineEntry;
@@ -1658,6 +1659,9 @@ impl AppState {
                 }
                 prompt.error = None;
             }
+            KeyCode::Char('v' | 'V') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.paste_from_clipboard();
+            }
             KeyCode::Backspace => {
                 prompt.value.pop();
                 prompt.error = None;
@@ -1695,7 +1699,7 @@ impl AppState {
     fn handle_paste(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(prompt) = &mut self.pending_secret {
-            let clean = normalized.trim_end_matches('\n');
+            let clean = normalized.trim();
             if !clean.is_empty() {
                 prompt.use_stored = false;
                 prompt.value.push_str(clean);
@@ -1703,11 +1707,13 @@ impl AppState {
             }
             return;
         }
-        if self.modal == ActiveModal::Connect && self.pending_approval.is_none() {
-            connect_modal::handle_paste(self, &normalized);
+        if self.pending_approval.is_some() {
             return;
         }
-        if self.modal != ActiveModal::None || self.pending_approval.is_some() {
+        if self.modal != ActiveModal::None {
+            if let Some(field) = self.focused_modal_field() {
+                field.push_str(&text_input::single_line(&normalized));
+            }
             return;
         }
         let cursor = self.cursor();
@@ -1715,6 +1721,66 @@ impl AppState {
         self.input_cursor = cursor + normalized.len();
         self.history_index = None;
         self.refresh_completion();
+    }
+
+    /// The single-line text input that has focus inside the open modal, if any.
+    fn focused_modal_field(&mut self) -> Option<&mut String> {
+        match self.modal {
+            ActiveModal::None => None,
+            ActiveModal::Connect => connect_modal::text_field(self),
+            ActiveModal::Config => config_modal::text_field(self),
+            ActiveModal::ThemeSlider => theme_modal::text_field(self),
+            ActiveModal::Agents => self.agents_ui.form.as_mut(),
+            ActiveModal::Shells => {
+                let ui = &mut self.shells_ui;
+                match &mut ui.run_form {
+                    Some(command) => Some(command),
+                    None => ui.input_form.as_mut().map(|(_, input)| input),
+                }
+            }
+            ActiveModal::Providers
+            | ActiveModal::Models
+            | ActiveModal::Permissions
+            | ActiveModal::Secrets
+            | ActiveModal::Login
+            | ActiveModal::Usage
+            | ActiveModal::History
+            | ActiveModal::Sessions
+            | ActiveModal::Help => dashboard::text_field(self),
+        }
+    }
+
+    /// Ctrl/Super chords inside a modal edit the focused field and never type letters.
+    fn handle_modal_chord(&mut self, c: char) {
+        match c.to_ascii_lowercase() {
+            'v' => self.paste_from_clipboard(),
+            'u' => {
+                if let Some(field) = self.focused_modal_field() {
+                    field.zeroize();
+                }
+            }
+            'w' => {
+                if let Some(field) = self.focused_modal_field() {
+                    text_input::delete_word(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ctrl+V fallback for terminals that send the chord instead of a bracketed paste.
+    fn paste_from_clipboard(&mut self) {
+        match clipboard::read_clipboard() {
+            Ok(text) if !text.is_empty() => self.handle_paste(&text),
+            Ok(_) => self.notify(ToastNotification {
+                title: "Clipboard empty".into(),
+                body: "Nothing to paste.".into(),
+            }),
+            Err(error) => self.notify(ToastNotification {
+                title: "Paste failed".into(),
+                body: error,
+            }),
+        }
     }
 
     fn matches_chord(spec: &str, code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -1915,14 +1981,18 @@ impl AppState {
             return;
         }
 
+        // Chords such as Ctrl+V must never type a letter into a form or trigger a modal action.
+        if self.modal != ActiveModal::None
+            && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        {
+            if let KeyCode::Char(c) = code {
+                self.handle_modal_chord(c);
+                return;
+            }
+        }
         match self.modal {
             ActiveModal::Connect => {
-                // Chords such as Ctrl+D must never type into forms or trigger an action.
-                if !matches!(code, KeyCode::Char(_))
-                    || !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-                {
-                    connect_modal::handle_key(self, code);
-                }
+                connect_modal::handle_key(self, code);
                 return;
             }
             ActiveModal::Config => {
@@ -2093,6 +2163,10 @@ impl AppState {
                     self.input.drain(start..cursor);
                     self.input_cursor = start;
                     self.refresh_completion();
+                    return;
+                }
+                KeyCode::Char('v' | 'V') => {
+                    self.paste_from_clipboard();
                     return;
                 }
                 KeyCode::Char('l' | 'L') => {

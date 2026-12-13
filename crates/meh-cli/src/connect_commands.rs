@@ -1,17 +1,18 @@
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
-use meh_core::{RemoteAccessMode, RemoteHostConfig, MCP_CONNECTOR_CATALOG};
-use meh_protocol::{mcp, mcp_presets};
+use meh_core::{App, AppLink, RemoteAccessMode, RemoteHostConfig, MCP_CONNECTOR_CATALOG};
+use meh_protocol::{integrations, mcp, mcp_presets};
 use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-/// `meh connect` — unified connector hub (MCP tools, ACP / T3 Code, SSH remotes).
+/// `meh connect` — connector hub: MCP tools, apps that use meh, ACP agents meh drives,
+/// and SSH remotes.
 #[derive(Debug, Subcommand)]
 pub enum ConnectCommand {
-    /// Summarize MCP servers, presets, runtimes, the ACP bridge, ACP agents, and remotes
+    /// Summarize MCP servers, app integrations, ACP agents, and remotes
     List {
         #[arg(long)]
         json: bool,
@@ -21,10 +22,15 @@ pub enum ConnectCommand {
         #[command(subcommand)]
         command: McpCommand,
     },
-    /// `meh --acp` bridge snippets (T3 Code / Zed / OpenCode) and live handshake test
-    Acp {
+    /// Use Meow Harness from other apps (T3 Code, Zed, JetBrains, OpenCode, Orca, …)
+    App {
         #[command(subcommand)]
-        command: AcpCommand,
+        command: AppCommand,
+    },
+    /// External ACP agents that Meow Harness drives as providers
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
     },
     /// SSH/VPS remotes reachable by the permission-gated `remote_exec` tool
     Remote {
@@ -72,38 +78,75 @@ pub enum McpCommand {
         yes: bool,
     },
 }
+fn parse_app(raw: &str) -> std::result::Result<App, String> {
+    App::parse(raw).ok_or_else(|| {
+        let known: Vec<_> = App::ALL.iter().map(|a| a.id()).collect();
+        format!("unknown app (expected one of: {})", known.join(", "))
+    })
+}
+
 #[derive(Debug, Subcommand)]
-pub enum AcpCommand {
-    /// Print ready-to-paste T3 Code / Zed / generic ACP client config for `meh --acp`
-    T3Code {
+pub enum AppCommand {
+    /// Show which apps are set up to use Meow Harness
+    List {
         #[arg(long)]
         json: bool,
-        #[arg(long)]
-        test: bool,
     },
-    /// Automatically configure T3 Code, Zed, or OpenCode to use Meow Harness (creates a .bak backup)
-    Install {
-        /// Target ACP client (`t3-code`, `zed`, or `opencode`)
-        #[arg(value_parser = ["t3-code", "zed"])]
-        client: String,
-        /// Override the target settings.json file path
+    /// Print an app's settings entry, or the values to enter for apps set up by hand
+    Show {
+        #[arg(value_parser = parse_app)]
+        app: App,
+    },
+    /// Register Meow Harness in an app's settings (keeps other settings, writes a .bak)
+    Setup {
+        #[arg(value_parser = parse_app)]
+        app: App,
+        /// Settings file to edit instead of the app's default
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Remove the Meow Harness ACP entry instead of installing it
-        #[arg(long)]
-        remove: bool,
-        /// Skip the interactive confirmation prompt
+        /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Skip the live ACP handshake test after installing
+        /// Skip the `meh --acp` handshake test after setting up an ACP app
         #[arg(long)]
         no_test: bool,
     },
-    /// Run a real ACP v1 `initialize` handshake against `meh --acp`
+    /// Remove the Meow Harness entry from an app's settings
+    Remove {
+        #[arg(value_parser = parse_app)]
+        app: App,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run an ACP `initialize` handshake against `meh --acp`
     Test {
         /// Test the in-process ACP server instead of spawning `meh --acp`
         #[arg(long)]
         in_process: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// List ACP agents registered as providers
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register an ACP agent, e.g. `meh connect agent add opencode opencode acp`
+    Add {
+        id: String,
+        command: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Remove an ACP agent (requires --yes)
+    Remove {
+        id: String,
+        #[arg(long, required = true)]
+        yes: bool,
     },
 }
 #[derive(Debug, Subcommand)]
@@ -216,6 +259,192 @@ fn mark(found: bool) -> &'static str {
     } else {
         "✗"
     }
+}
+
+/// `y` on stdin; non-interactive callers must pass `--yes` instead.
+fn confirm(out: &mut dyn Write, interactive: bool, question: &str) -> Result<()> {
+    if !interactive {
+        bail!("pass --yes when running non-interactively");
+    }
+    write!(out, "{question} [y/N] ")?;
+    out.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") {
+        bail!("cancelled");
+    }
+    Ok(())
+}
+
+fn apps_json() -> serde_json::Value {
+    App::ALL
+        .iter()
+        .map(|&app| {
+            let status = integrations::inspect(app, None);
+            serde_json::json!({
+                "id": app.id(),
+                "name": app.display_name(),
+                "link": app.link(),
+                "settings_path": status.settings_path,
+                "configured_command": status.configured_command,
+            })
+        })
+        .collect()
+}
+
+fn write_apps(out: &mut dyn Write) -> Result<()> {
+    for &app in &App::ALL {
+        let status = integrations::inspect(app, None);
+        let state = match (&status.settings_path, &status.configured_command) {
+            (None, _) => "manual setup (`meh connect app show <app>`)".to_string(),
+            (Some(path), Some(_)) => format!("✓ set up ({})", path.display()),
+            (Some(path), None) => format!("not set up ({})", path.display()),
+        };
+        writeln!(
+            out,
+            "  {:<11} {:<17} {:<15} {state}",
+            app.id(),
+            app.display_name(),
+            app.link().label()
+        )?;
+    }
+    Ok(())
+}
+
+fn write_agents(out: &mut dyn Write, agents: &[&meh_core::ProviderConfig]) -> Result<()> {
+    if agents.is_empty() {
+        writeln!(
+            out,
+            "  (none; e.g. `meh connect agent add opencode opencode acp`)"
+        )?;
+    }
+    for p in agents {
+        writeln!(
+            out,
+            "  {:<12} {}{}",
+            p.id,
+            display_command(
+                std::iter::once(p.command.as_deref().unwrap_or_default())
+                    .chain(p.args.iter().map(String::as_str))
+            ),
+            if p.enabled { "" } else { " (disabled)" }
+        )?;
+    }
+    Ok(())
+}
+
+fn write_app_setup(out: &mut dyn Write, app: App, binary: &Path) -> Result<()> {
+    writeln!(
+        out,
+        "{} — runs meh as its {}\n{}",
+        app.display_name(),
+        app.link().label(),
+        app.summary()
+    )?;
+    if let Some(steps) = app.manual_steps() {
+        writeln!(out, "\n{steps}")?;
+    } else if let Some(path) = app.settings_path() {
+        writeln!(out, "\nSettings file: {}", path.display())?;
+    }
+    writeln!(out, "\n{}", integrations::snippet(app, binary))?;
+    Ok(())
+}
+
+fn run_app(
+    command: &AppCommand,
+    global: &Path,
+    cwd: &Path,
+    out: &mut dyn Write,
+    interactive: bool,
+) -> Result<()> {
+    let binary = integrations::preferred_meh_binary();
+    match command {
+        AppCommand::List { json } => {
+            if *json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&apps_json())?)?;
+            } else {
+                writeln!(out, "Apps (binary {})", binary.display())?;
+                write_apps(out)?;
+            }
+        }
+        AppCommand::Show { app } => write_app_setup(out, *app, &binary)?,
+        AppCommand::Setup {
+            app,
+            path,
+            yes,
+            no_test,
+        } => {
+            let Some(settings) = path.clone().or_else(|| app.settings_path()) else {
+                if app.manual_steps().is_some() {
+                    // Nothing to write: the app keeps this in its own UI.
+                    return write_app_setup(out, *app, &binary);
+                }
+                bail!(
+                    "cannot locate the {} settings file; pass --path",
+                    app.display_name()
+                );
+            };
+            let launch = display_command(
+                std::iter::once(binary.to_string_lossy().as_ref())
+                    .chain(app.link().args().iter().copied()),
+            );
+            writeln!(
+                out,
+                "App:      {}\nSettings: {}\nLaunch:   {launch}",
+                app.display_name(),
+                settings.display()
+            )?;
+            if !*yes {
+                confirm(
+                    out,
+                    interactive,
+                    "Write the entry (other settings are kept, a .bak is written)?",
+                )?;
+            }
+            let outcome = integrations::install(*app, Some(&settings), &binary)?;
+            let verb = if outcome.updated { "Updated" } else { "Set up" };
+            writeln!(
+                out,
+                "✓ {verb} {} in {}",
+                app.display_name(),
+                outcome.settings_path.display()
+            )?;
+            if let Some(backup) = &outcome.backup_path {
+                writeln!(out, "  backup: {}", backup.display())?;
+            }
+            if app.link() == AppLink::Acp && !*no_test {
+                report(out, &handshake(false, global, cwd)?)?;
+            }
+            writeln!(out, "Restart {} to use Meow Harness.", app.display_name())?;
+        }
+        AppCommand::Remove { app, path, yes } => {
+            let settings = path.clone().or_else(|| app.settings_path());
+            if !*yes {
+                let target = settings
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default();
+                confirm(
+                    out,
+                    interactive,
+                    &format!("Remove Meow Harness from {}{target}?", app.display_name()),
+                )?;
+            }
+            let removed = integrations::remove(*app, settings.as_deref())?;
+            writeln!(
+                out,
+                "{} {}.",
+                if removed {
+                    "Removed Meow Harness from"
+                } else {
+                    "Meow Harness was not set up in"
+                },
+                app.display_name()
+            )?;
+        }
+        AppCommand::Test { in_process } => report(out, &handshake(*in_process, global, cwd)?)?,
+    }
+    Ok(())
 }
 
 /// Run `meh connect`; interactive prompts are only offered when stdin is a terminal.
@@ -383,146 +612,40 @@ fn run_with(
                 writeln!(out, "Removed MCP server '{name}' from {}", target.display())?;
             }
         },
-        ConnectCommand::Acp { command } => match command {
-            AcpCommand::T3Code { json, test } => {
-                let exe = meh_protocol::acp::preferred_meh_binary();
-                let s = meh_protocol::acp::acp_client_snippets(&exe);
+        ConnectCommand::App { command } => run_app(command, global, cwd, out, interactive)?,
+        ConnectCommand::Agent { command } => match command {
+            AgentCommand::List { json } => {
+                let config = config(global, cwd)?;
+                let agents: Vec<_> = config
+                    .providers
+                    .iter()
+                    .filter(|p| p.kind == meh_core::ProviderKind::AcpAgent)
+                    .collect();
                 if *json {
-                    let mut v = serde_json::json!({"binary":exe,"t3_code":serde_json::from_str::<serde_json::Value>(&s.t3_code)?,"zed":serde_json::from_str::<serde_json::Value>(&s.zed)?,"generic":serde_json::from_str::<serde_json::Value>(&s.generic)?});
-                    if *test {
-                        v["handshake"] = serde_json::to_value(handshake(false, global, cwd)?)?;
-                    }
-                    writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
-                    return Ok(());
+                    writeln!(out, "{}", serde_json::to_string_pretty(&agents)?)?;
                 } else {
-                    writeln!(
-                        out,
-                        "Binary: {}\nTip: run `meh connect acp install t3-code` (or `zed`, `opencode`) to configure automatically. Add OpenCode as an ACP agent via /connect → ACP → add agent (command `opencode acp`) or /login → OpenCode CLI.\n\nT3 Code:\n{}\n\nZed:\n{}\n\nOpenCode:\n{}\n\nGeneric:\n{}",
-                        exe.display(),
-                        s.t3_code,
-                        s.zed,
-                        s.opencode,
-                        s.generic
-                    )?;
-                }
-                if *test {
-                    let result = handshake(false, global, cwd)?;
-                    if *json {
-                        writeln!(
-                            out,
-                            "{}",
-                            serde_json::to_string_pretty(
-                                &serde_json::json!({"handshake": result})
-                            )?
-                        )?;
-                    } else {
-                        report(out, &result)?;
-                    }
+                    write_agents(out, &agents)?;
                 }
             }
-            AcpCommand::Install {
-                client,
-                path,
-                remove,
-                yes,
-                no_test,
-            } => {
-                let target = meh_protocol::acp::AcpClientTarget::parse(client)
-                    .context("unknown ACP client (expected `t3-code`, `zed`, or `opencode`)")?;
-                let settings_path = match path {
-                    Some(custom) => custom.clone(),
-                    None => target.default_settings_path().context(
-                        "could not determine home directory for client settings; pass --path",
-                    )?,
-                };
-                let binary = meh_protocol::acp::preferred_meh_binary();
-                if *remove {
-                    if !*yes {
-                        if !interactive {
-                            bail!("--remove requires --yes when stdin is not a terminal");
-                        }
-                        write!(
-                            out,
-                            "Remove Meow Harness from {} ({})? [y/N] ",
-                            target.display_name(),
-                            settings_path.display()
-                        )?;
-                        out.flush()?;
-                        let mut line = String::new();
-                        std::io::stdin().read_line(&mut line)?;
-                        if !line.trim().eq_ignore_ascii_case("y") {
-                            bail!("removal cancelled");
-                        }
-                    }
-                    if meh_protocol::acp::remove_acp_client_config(target, &settings_path)? {
-                        writeln!(
-                            out,
-                            "Removed Meow Harness from {} ({}).",
-                            target.display_name(),
-                            settings_path.display()
-                        )?;
-                    } else {
-                        writeln!(
-                            out,
-                            "Meow Harness was not configured in {} ({}).",
-                            target.display_name(),
-                            settings_path.display()
-                        )?;
-                    }
-                } else {
-                    writeln!(
-                        out,
-                        "Client:   {}\nSettings: {}\nCommand:  {} --acp",
-                        target.display_name(),
-                        settings_path.display(),
-                        binary.display()
-                    )?;
-                    if !*yes {
-                        if !interactive {
-                            bail!("pass --yes when running non-interactively");
-                        }
-                        write!(
-                            out,
-                            "Write ACP configuration (creates .bak backup if file exists)? [y/N] "
-                        )?;
-                        out.flush()?;
-                        let mut line = String::new();
-                        std::io::stdin().read_line(&mut line)?;
-                        if !line.trim().eq_ignore_ascii_case("y") {
-                            bail!("ACP installation cancelled");
-                        }
-                    }
-                    let outcome = meh_protocol::acp::install_acp_client_config(
-                        target,
-                        &settings_path,
-                        &binary,
-                    )?;
-                    let verb = if outcome.updated {
-                        "Updated"
-                    } else {
-                        "Configured"
-                    };
-                    writeln!(
-                        out,
-                        "✓ {verb} {} in {}",
-                        target.display_name(),
-                        outcome.settings_path.display()
-                    )?;
-                    if let Some(backup) = &outcome.backup_path {
-                        writeln!(out, "  backup: {}", backup.display())?;
-                    }
-                    if !*no_test {
-                        let result = handshake(false, global, cwd)?;
-                        report(out, &result)?;
-                    }
-                    writeln!(
-                        out,
-                        "Restart {} (or reload its providers) to use Meow Harness and all configured models.",
-                        target.display_name()
-                    )?;
-                }
+            AgentCommand::Add { id, command, args } => {
+                let message = crate::connect_actions::add_acp_agent(
+                    &global.join("config.toml"),
+                    id,
+                    command,
+                    args,
+                )?;
+                writeln!(out, "{message}\nSelect its models with /model.")?;
             }
-            AcpCommand::Test { in_process } => report(out, &handshake(*in_process, global, cwd)?)?,
+            AgentCommand::Remove { id, yes } => {
+                anyhow::ensure!(*yes, "--yes required");
+                let message = crate::connect_actions::remove_acp_agent(
+                    &global.join("config.toml"),
+                    cwd,
+                    id,
+                    &config(global, cwd)?,
+                )?;
+                writeln!(out, "{message}")?;
+            }
         },
         ConnectCommand::Remote { command } => match command {
             RemoteCommand::List { json } => {
@@ -616,7 +739,13 @@ fn run_with(
             }
             let c = config(global, cwd)?;
             let presets: Vec<_>=MCP_CONNECTOR_CATALOG.iter().map(|p|serde_json::json!({"id":p.id,"configured":servers.iter().any(|s|s["name"]==p.id),"runtimes":p.required_runtimes.iter().chain(p.optional_apps.iter()).map(|r|serde_json::json!({"name":r,"found":meh_config::connect::detect_runtime(r).is_some()})).collect::<Vec<_>>() })).collect();
-            let v = serde_json::json!({"servers":servers,"presets":presets,"binary":std::env::current_exe()?.canonicalize()?,"providers":c.providers.iter().filter(|p|p.kind == meh_core::ProviderKind::AcpAgent).collect::<Vec<_>>(),"remotes":c.remotes});
+            let binary = integrations::preferred_meh_binary();
+            let agents: Vec<_> = c
+                .providers
+                .iter()
+                .filter(|p| p.kind == meh_core::ProviderKind::AcpAgent)
+                .collect();
+            let v = serde_json::json!({"servers":servers,"presets":presets,"binary":binary,"apps":apps_json(),"agents":agents,"remotes":c.remotes});
             if *json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             } else {
@@ -660,26 +789,10 @@ fn run_with(
                         .collect::<Vec<_>>()
                         .join(", ")
                 )?;
-                writeln!(out, "\nACP (T3 Code)")?;
-                writeln!(
-                    out,
-                    "  bridge: {} --acp (see `meh connect acp t3-code`)",
-                    v["binary"].as_str().unwrap_or_default()
-                )?;
-                for p in c
-                    .providers
-                    .iter()
-                    .filter(|p| p.kind == meh_core::ProviderKind::AcpAgent)
-                {
-                    writeln!(
-                        out,
-                        "  agent {:<12} {} {}{}",
-                        p.id,
-                        p.command.as_deref().unwrap_or_default(),
-                        display_command(p.args.iter().map(String::as_str)),
-                        if p.enabled { "" } else { " (disabled)" }
-                    )?;
-                }
+                writeln!(out, "\nApps (binary {})", binary.display())?;
+                write_apps(out)?;
+                writeln!(out, "\nAgents (ACP)")?;
+                write_agents(out, &agents)?;
                 writeln!(out, "\nRemotes (VPS)")?;
                 if c.remotes.is_empty() {
                     writeln!(out, "  (no remotes registered)")?;
@@ -712,12 +825,25 @@ mod tests {
             vec!["meh", "connect", "mcp", "add", "playwright"],
             vec!["meh", "connect", "mcp", "add-custom", "x", "--command", "x"],
             vec!["meh", "connect", "mcp", "remove", "x", "--yes"],
-            vec!["meh", "connect", "acp", "test", "--in-process"],
-            vec!["meh", "connect", "acp", "t3-code", "--test"],
-            vec!["meh", "connect", "acp", "install", "t3-code", "--yes"],
+            vec!["meh", "connect", "app", "list", "--json"],
+            vec!["meh", "connect", "app", "test", "--in-process"],
+            vec!["meh", "connect", "app", "show", "orca"],
+            vec!["meh", "connect", "app", "setup", "t3", "--yes"],
             vec![
-                "meh", "connect", "acp", "install", "zed", "--remove", "--yes",
+                "meh",
+                "connect",
+                "app",
+                "setup",
+                "jetbrains",
+                "--path",
+                "/tmp/a.json",
             ],
+            vec!["meh", "connect", "app", "remove", "zed", "--yes"],
+            vec!["meh", "connect", "agent", "list"],
+            vec![
+                "meh", "connect", "agent", "add", "oc", "opencode", "acp", "--flag",
+            ],
+            vec!["meh", "connect", "agent", "remove", "oc", "--yes"],
             vec!["meh", "connect", "remote", "list"],
             vec![
                 "meh",
@@ -748,6 +874,9 @@ mod tests {
                 "https://host",
             ],
             vec!["meh", "connect", "mcp", "remove", "x"],
+            vec!["meh", "connect", "app", "setup", "vscode"],
+            vec!["meh", "connect", "agent", "remove", "oc"],
+            vec!["meh", "connect", "acp", "test"],
             vec!["meh", "connect", "remote", "remove", "x"],
             vec![
                 "meh", "connect", "remote", "add", "x", "u@host", "--mode", "bad",
@@ -896,11 +1025,8 @@ mod tests {
         )
         .is_err());
         run_with(
-            &ConnectCommand::Acp {
-                command: AcpCommand::T3Code {
-                    json: false,
-                    test: false,
-                },
+            &ConnectCommand::App {
+                command: AppCommand::Show { app: App::T3Code },
             },
             &g,
             cwd,
@@ -908,18 +1034,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(String::from_utf8_lossy(&out).contains("agent_servers"));
         assert!(String::from_utf8_lossy(&out).contains("acpRegistry"));
-        let fake_t3 = t.path().join("t3-settings.json");
-        std::fs::write(&fake_t3, r#"{"existing":true}"#).unwrap();
         out.clear();
         run_with(
-            &ConnectCommand::Acp {
-                command: AcpCommand::Install {
-                    client: "t3-code".into(),
-                    path: Some(fake_t3.clone()),
-                    remove: false,
-                    yes: true,
+            &ConnectCommand::App {
+                command: AppCommand::Setup {
+                    app: App::Orca,
+                    path: None,
+                    yes: false,
                     no_test: true,
                 },
             },
@@ -929,6 +1051,50 @@ mod tests {
             false,
         )
         .unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            text.contains("Add custom agent") && text.contains("Command:"),
+            "{text}"
+        );
+        let fake_t3 = t.path().join("t3-settings.json");
+        std::fs::write(&fake_t3, r#"{"existing":true}"#).unwrap();
+        let setup = |remove: bool| ConnectCommand::App {
+            command: if remove {
+                AppCommand::Remove {
+                    app: App::T3Code,
+                    path: Some(fake_t3.clone()),
+                    yes: true,
+                }
+            } else {
+                AppCommand::Setup {
+                    app: App::T3Code,
+                    path: Some(fake_t3.clone()),
+                    yes: true,
+                    no_test: true,
+                }
+            },
+        };
+        // Without --yes a non-interactive run writes nothing.
+        assert!(run_with(
+            &ConnectCommand::App {
+                command: AppCommand::Setup {
+                    app: App::T3Code,
+                    path: Some(fake_t3.clone()),
+                    yes: false,
+                    no_test: true,
+                },
+            },
+            &g,
+            cwd,
+            &mut out,
+            false,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&fake_t3).unwrap(),
+            r#"{"existing":true}"#
+        );
+        run_with(&setup(false), &g, cwd, &mut out, false).unwrap();
         let installed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&fake_t3).unwrap()).unwrap();
         assert_eq!(installed["existing"], true);
@@ -936,14 +1102,17 @@ mod tests {
             installed["providerInstances"]["meh"]["driver"],
             "acpRegistry"
         );
+        run_with(&setup(true), &g, cwd, &mut out, false).unwrap();
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fake_t3).unwrap()).unwrap();
+        assert!(cleaned["providerInstances"].get("meh").is_none());
+        out.clear();
         run_with(
-            &ConnectCommand::Acp {
-                command: AcpCommand::Install {
-                    client: "t3-code".into(),
-                    path: Some(fake_t3.clone()),
-                    remove: true,
-                    yes: true,
-                    no_test: true,
+            &ConnectCommand::Agent {
+                command: AgentCommand::Add {
+                    id: "oc".into(),
+                    command: "opencode".into(),
+                    args: vec!["acp".into()],
                 },
             },
             &g,
@@ -952,9 +1121,31 @@ mod tests {
             false,
         )
         .unwrap();
-        let cleaned: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&fake_t3).unwrap()).unwrap();
-        assert!(cleaned["providerInstances"].get("meh").is_none());
+        out.clear();
+        run_with(
+            &ConnectCommand::Agent {
+                command: AgentCommand::List { json: false },
+            },
+            &g,
+            cwd,
+            &mut out,
+            false,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("opencode acp"));
+        run_with(
+            &ConnectCommand::Agent {
+                command: AgentCommand::Remove {
+                    id: "oc".into(),
+                    yes: true,
+                },
+            },
+            &g,
+            cwd,
+            &mut out,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             crate::runtime::acp_self_test_in_process(meh_config::AppConfig::default())
                 .unwrap()
@@ -998,7 +1189,9 @@ mod tests {
         .unwrap();
         let text = String::from_utf8_lossy(&out).to_string();
         assert!(
-            text.contains("Tools (MCP)") && text.contains("Remotes (VPS)"),
+            ["Tools (MCP)", "Apps", "Agents (ACP)", "Remotes (VPS)"]
+                .iter()
+                .all(|section| text.contains(section)),
             "{text}"
         );
         assert!(

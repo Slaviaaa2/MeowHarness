@@ -18,7 +18,8 @@ use zeroize::Zeroize;
 pub enum ConnectSection {
     All,
     Mcp,
-    Acp,
+    Apps,
+    Agents,
     Remotes,
 }
 
@@ -92,9 +93,11 @@ pub enum DashboardAction {
         scope: ConnectScope,
     },
     ConnectReconnectMcp,
+    /// Run an ACP `initialize` handshake against `meh --acp`.
     TestAcpBridge,
-    ConnectInstallAcpClient {
-        client: String,
+    /// Write (or remove) the Meow Harness entry in another app's settings.
+    ConnectSetupApp {
+        app: meh_core::App,
         remove: bool,
     },
     ConnectAddAcpAgent {
@@ -440,6 +443,42 @@ pub fn template_provider_kind(template: usize) -> ProviderKind {
     }
 }
 
+/// Whether a `/login` template has an API key field (OpenAI/Anthropic-compatible, Grok, Gemini).
+pub fn login_has_api_key(template: usize) -> bool {
+    matches!(template, 0 | 1 | 5 | 6)
+}
+
+/// A `/login` form prefilled with an unused provider ID and the template's suggested model.
+pub fn new_login_form(template: usize, config: &AppConfig) -> LoginSubmission {
+    let base = match template {
+        0 => "openai",
+        1 => "anthropic",
+        2 => "claude",
+        4 => "codex",
+        5 => "grok",
+        6 => "gemini",
+        7 => "acp",
+        9 => "opencode",
+        _ => "cli",
+    };
+    let taken = |id: &str| config.providers.iter().any(|p| p.id == id);
+    let id = (1..)
+        .map(|n| {
+            if n == 1 {
+                base.to_string()
+            } else {
+                format!("{base}-{n}")
+            }
+        })
+        .find(|id| !taken(id))
+        .expect("unbounded candidates");
+    let mut form = LoginSubmission::default();
+    form.template = template;
+    form.id = id;
+    form.model = login_model_suggestion(template, "").unwrap_or_default();
+    form
+}
+
 /// Suggest the best matching model ID for `/login`'s Default model field.
 pub fn login_model_suggestion(template: usize, input: &str) -> Option<String> {
     let models = default_models_for_kind(template_provider_kind(template));
@@ -596,6 +635,50 @@ pub fn init_permissions_modal(app: &mut AppState) {
     app.dashboard.permissions_editing_tool = None;
     app.dashboard.permissions_draft = policy;
     app.dashboard.permissions_error = None;
+}
+
+/// The text input that has focus in a dashboard modal, if any. Focusing it for an edit
+/// (paste, Ctrl+U, Ctrl+W) clears the form's stale error.
+pub(crate) fn text_field(app: &mut AppState) -> Option<&mut String> {
+    let d = &mut app.dashboard;
+    match app.modal {
+        ActiveModal::Login if !d.login_pending => {
+            let form = d.login_form.as_mut()?;
+            d.login_error = None;
+            Some(match d.login_field {
+                0 => &mut form.id,
+                1 => &mut form.endpoint,
+                2 => &mut form.model,
+                _ => &mut form.secret,
+            })
+        }
+        ActiveModal::Secrets => {
+            let form = d.secret_form.as_mut()?;
+            d.secret_error = None;
+            match d.secret_field {
+                0 => Some(&mut form.name),
+                1 => Some(&mut form.value),
+                4 => Some(&mut form.prompt),
+                _ => None,
+            }
+        }
+        ActiveModal::Providers => {
+            let form = d.provider_edit_form.as_mut()?;
+            d.providers_error = None;
+            Some(match form.field {
+                0 => &mut form.display_name,
+                1 => &mut form.base_url,
+                _ => &mut form.default_model,
+            })
+        }
+        ActiveModal::Models => {
+            d.model_picker_index = 0;
+            d.model_picker_error = None;
+            Some(&mut d.model_filter)
+        }
+        ActiveModal::Sessions => d.session_message.as_mut(),
+        _ => None,
+    }
 }
 
 pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
@@ -776,16 +859,16 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 return;
             }
             let form = d.login_form.as_mut().expect("form exists");
+            let fields = if login_has_api_key(form.template) {
+                4
+            } else {
+                3
+            };
             match key {
-                KeyCode::Up => d.login_field = d.login_field.saturating_sub(1),
-                KeyCode::Down | KeyCode::Tab => {
-                    d.login_field =
-                        (d.login_field + 1).min(if matches!(form.template, 0 | 1 | 5 | 6) {
-                            3
-                        } else {
-                            2
-                        })
+                KeyCode::Up | KeyCode::BackTab => {
+                    d.login_field = (d.login_field + fields - 1) % fields
                 }
+                KeyCode::Down | KeyCode::Tab => d.login_field = (d.login_field + 1) % fields,
                 KeyCode::Right if d.login_field == 2 => {
                     if let Some(suggestion) = login_model_suggestion(form.template, &form.model) {
                         form.model = suggestion;
@@ -832,9 +915,10 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                     } else {
                         d.login_error = None;
                         d.login_pending = true;
+                        // The key stays in the form so a failed probe can be retried without
+                        // re-pasting; the form is zeroized on drop once it closes.
                         d.actions
                             .push_back(DashboardAction::RegisterProvider(form.clone()));
-                        form.secret.zeroize();
                     }
                 }
                 _ => {}
@@ -851,10 +935,14 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
                 }
                 KeyCode::Enter => {
                     if matches!(d.login_template, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9) {
-                        d.login_field = 0;
+                        let form = new_login_form(d.login_template, &app.config);
+                        // API templates open on the key field: paste + Enter is the common path.
+                        d.login_field = if login_has_api_key(form.template) {
+                            3
+                        } else {
+                            0
+                        };
                         d.login_error = None;
-                        let mut form = LoginSubmission::default();
-                        form.template = d.login_template;
                         d.login_form = Some(form);
                     } else {
                         d.actions
@@ -1322,7 +1410,7 @@ fn handle_secrets_key(app: &mut AppState, key: KeyCode) {
     let d = &mut app.dashboard;
     if let Some(form) = &mut d.secret_form {
         match key {
-            KeyCode::Up => d.secret_field = d.secret_field.saturating_sub(1),
+            KeyCode::Up | KeyCode::BackTab => d.secret_field = (d.secret_field + 4) % 5,
             KeyCode::Down | KeyCode::Tab => d.secret_field = (d.secret_field + 1) % 5,
             KeyCode::Left if d.secret_field == 2 => form.scope = form.scope.cycle_prev(),
             KeyCode::Right | KeyCode::Char(' ') if d.secret_field == 2 => {

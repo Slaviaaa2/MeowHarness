@@ -101,6 +101,7 @@ The main screen uses a compact borderless header, a frameless conversation timel
   - **Compact Collapsible Tool Cards**: `⏺ <Tool>(<summary>)` displays 1–2 summary lines and `… +N lines (ctrl+o to expand)` by default; `Ctrl+O` toggles compact vs. full expanded view live across all cards.
 - **Queued Prompt Strip**: When busy with queued prompts, `↳ Queued (N): <first prompt> · Esc edits` appears above the composer. Pressing `Esc` with an empty composer pulls all queued prompts back into the composer for editing.
 - **Docked Tool Approval Card**: Docks directly above the composer so the timeline remains visible above. Supports `↑`/`↓` (`←`/`→`, `j`/`k`, `Tab`) + `Enter`, `1`/`2`/`3`, `y`/`a`/`n`, `Esc` deny, and `PgUp`/`PgDn` preview scroll. Option 2 grants a session-only `Allow` override without writing to `config.toml`.
+- **Modal Text Fields** (`/login`, `/secrets`, `/providers` edit, `/model` filter, `/connect`, `/config`, `/theme` hex, `/shells`, `/agents`, `/sessions`): bracketed paste goes into the focused field (line breaks flattened, surrounding whitespace such as a copied trailing newline trimmed). `Ctrl+V` reads the system clipboard (`wl-paste`, `xclip`, `xsel`, `pbpaste`, PowerShell) for terminals that send the chord instead of pasting, `Ctrl+U` clears the field and `Ctrl+W` deletes the previous word. Other `Ctrl`/`Super` chords never type their letter into a field. `Tab` / `Shift+Tab` cycle form fields. `Ctrl+V` in the composer and the secret prompt pastes from the clipboard too.
 - **Composer & Status Bar**: Composer respects `prompt_symbol` and `border_style` (`rounded`, `plain`, `double`, `thick`, `minimal`). The 1-row status bar shows `provider:model · <badge>`, scroll position (`Latest` / `↑ N rows`), optional token bar (`show_token_bar`), and optional footer hints (`show_footer_hints`).
 
 ---
@@ -154,6 +155,8 @@ Step-by-step interactive modal:
 1. Select Provider Template (`OpenAI-Compatible`, `Anthropic-Compatible`, `Claude -p / SDK`, `Sign in with ChatGPT`, `Codex CLI`, `Grok / xAI`, `Gemini`, `ACP Agent`, `Custom Non-Interactive CLI`).
 2. Fill connection/auth fields (e.g. Base URL + API Key, OR trigger browser OAuth PKCE / Device Code for Sign in with ChatGPT, OR test CLI binary).
 3. Live probe (`health_check` + `list_models`) with immediate feedback and save.
+
+The form opens with an unused Provider ID (`openai`, `anthropic`, `openai-2`, …) and the template's suggested model prefilled; API templates focus the API key field, so pasting a key and pressing `Enter` is enough. A failed probe keeps the key in the form for a retry (it is zeroized when the form closes). Hidden values render as `•••  (N chars)` so a paste is visibly confirmed.
 
 ### 3.6 `/shells` — Background Shells (2-Pane Modal)
 Aliases: `/sh`, `/bg`, `/tasks`.
@@ -222,41 +225,45 @@ Alias: `/subagents`.
 | `d` | Remove a finished run entry (2-step confirm) |
 | `Esc` | Discard active form/confirm, or close the modal |
 
-### 3.8 `/connect` — Connector Hub (3-Tab Modal)
+### 3.8 `/connect` — Connector Hub
 Aliases: `/conn`, `/integrations`.
 
 ```text
 ╭─────────────────────── Connector Hub (/connect) ─────────────────────────────╮
-│ [Tools (MCP)]  |  ACP (T3 Code)  |  Remotes (VPS)                            │
-│                                                                              │
-│ ❯ blender      [✓ Configured] (uvx)   │ Blender (3D / DCC)                   │
-│   unity        [Available]    (uvx)   │ Transport: stdio · Scope: Global     │
-│   godot        [Available]    (npx)   │ Command: uvx blender-mcp             │
-│   playwright   [Available]    (npx)   │ Notes: Install blender-mcp addon...  │
-├───────────────────────────────────────┴──────────────────────────────────────┤
-│ ←/→/Tab tab · ↑/↓ select · Enter add · s scope · n custom · d rm · t test    │
+│  Tools (MCP)   [Apps]   Agents (ACP)   Remotes (VPS)                         │
+│ ╭ Use Meow Harness from… ────────────────╮╭ Detail ─────────────────────────╮│
+│ │› T3 Code        ACP agent      ✓ set up ││ T3 Code                         ││
+│ │  Zed            ACP agent      not set up│ Runs meh as: ACP agent          ││
+│ │  JetBrains IDEs ACP agent      not set up│ Launch: ~/.local/bin/meh --acp  ││
+│ │  OpenCode       MCP server     not set up│ Settings: ~/.t3/userdata/…      ││
+│ │  Orca           terminal agent manual   ││ ✓ Set up · d removes it         ││
+│ │  Other ACP client ACP agent    manual   ││ meh --acp test: ✓ ACP v1 …      ││
+│ ╰─────────────────────────────────────────╯╰─────────────────────────────────╯│
+│ ←/→ tabs · ↑/↓ select · Enter set up · d remove · c show config · t test …   │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-- **3 Tabs & Layout**: `Tools (MCP)` | `ACP (T3 Code)` | `Remotes (VPS)`. Uses a 2-pane list + detail layout, renders all borders, badges, and states exclusively from `UiPalette` (`ThemePalette`, zero hardcoded `Color::*`), and enforces **2-step confirmation** before writing `mcp.json`, running optional installers, switching a remote to `Allow`, or removing entries.
-- **Badges**: MCP entries show `✓ Configured` / `Available`, detected runtime (`uvx`/`npx`), and target scope (`Global` / `Project`); Remotes show `Ask` / `ReadOnly` / `Allow` mode badges, `enabled` status, and last SSH test result.
+- **Tabs by direction**: `Tools (MCP)` (MCP servers meh calls) | `Apps` (apps that run meh) | `Agents (ACP)` (agents meh drives) | `Remotes (VPS)`. Each app row states how that app runs meh — `ACP agent` (`meh --acp`), `MCP server` (`meh mcp serve`), or `terminal agent` (`meh`) — instead of lumping every external tool under "ACP". 2-pane list + detail layout; all colors come from `UiPalette` (zero hardcoded `Color::*`); every write needs a **2-step confirmation**.
+- **Badges**: MCP entries show `✓ Configured` / `Available`, detected runtime (`uvx`/`npx`), and target scope (`Global` / `Project`); apps show `✓ set up` / `not set up` / `manual` (and warn when the registered command is a different `meh` binary); Remotes show `Ask` / `ReadOnly` / `Allow` mode badges, `enabled` status, and last SSH test result.
 
 | Scope / Tab | Key | Action |
 | --- | --- | --- |
 | Global (modal) | `←` / `→` / `Tab` / `BackTab` | Switch tabs when no inline form or confirmation is open |
 | Global (modal) | `↑` / `↓` | Select entry in the list |
-| Global (modal) | `Enter` | Open 2-step confirmation / preview (or confirm active form/prompt) |
 | Global (modal) | `Esc` | Cancel active inline form or confirmation first; otherwise close modal |
+| `Tools (MCP)` | `Enter` | Open the add confirmation for the selected preset |
 | `Tools (MCP)` | `s` | Toggle target scope (`Global ~/.meh/mcp.json` ↔ `Project .meh/mcp.json`) |
 | `Tools (MCP)` | `n` | Open inline Custom MCP form (`name`, `command`/`url`) |
 | `Tools (MCP)` | `d` | Remove configured MCP server (2-step confirm) |
 | `Tools (MCP)` | `t` | Test / reconnect MCP servers live |
 | `Tools (MCP)` | `i` | Toggle optional prerequisite install inside the add confirmation |
 | `Tools (MCP)` | `u` | Edit custom HTTP bridge URL for `unity` |
-| `ACP (T3 Code)` | `t` | Run live ACP v1 `initialize` handshake test against `meh --acp` |
-| `ACP (T3 Code)` | `c` / `Enter` | Post ready-to-copy T3 Code / Zed ACP config snippet to timeline |
-| `ACP (T3 Code)` | `n` | Open inline Add Outbound ACP Agent form |
-| `ACP (T3 Code)` | `d` | Remove outbound ACP provider (2-step confirm) |
+| `Apps` | `Enter` | Write `meh` into the app's settings (2-step confirm, `.bak` backup); for Orca / other ACP clients, post the manual steps to the timeline |
+| `Apps` | `d` | Remove the `meh` entry from the app's settings (2-step confirm) |
+| `Apps` | `c` | Post the app's settings entry / manual values to the timeline |
+| `Apps` | `t` | Run a live ACP v1 `initialize` handshake against `meh --acp` (ACP apps only) |
+| `Agents (ACP)` | `n` | Open inline Add ACP Agent form (`id`, `command args`) |
+| `Agents (ACP)` | `d` | Remove the ACP agent provider (2-step confirm) |
 | `Remotes (VPS)` | `n` | Open inline Add Remote form (`id`, `user@host`, `port`, `identity_file`, `mode`) |
 | `Remotes (VPS)` | `m` | Cycle `access_mode` (`Ask` → `ReadOnly` → `Allow`, with warning confirm when entering `Allow`) |
 | `Remotes (VPS)` | `t` | Run live SSH `BatchMode` connectivity test |
@@ -265,7 +272,7 @@ Aliases: `/conn`, `/integrations`.
 | Detail pane | `PgUp` / `PgDn` | Scroll the right-hand detail panel |
 
 - **Forms**: `Tab` / `↑` / `↓` move between fields, paste is supported, `Enter` validates and saves, `Esc` discards. Invalid input (e.g. a remote target such as `-oProxyCommand=x@host`, port `0`, a bad MCP name) is shown inline and nothing is sent. Duplicate custom MCP names (same scope), ACP agent ids, and remote ids are rejected instead of silently overwritten. Custom stdio commands are split on whitespace (quoted arguments are not supported; use `meh connect mcp add-custom --arg` for those).
-- **Slash shortcuts**: `/connect mcp add <preset>` and `/connect mcp|remote remove <name>` open the modal with the matching confirmation pre-opened; `/connect acp test` and `/connect remote test <id>` run immediately and report via the modal/timeline.
+- **Slash shortcuts**: `/connect mcp add <preset>`, `/connect app setup|remove <app>`, `/connect agent remove <id>` and `/connect remote remove <id>` open the modal with the matching confirmation pre-opened (`/connect agent add` opens the form); `/connect app test` and `/connect remote test <id>` run immediately and report via the modal/timeline.
 
 ---
 

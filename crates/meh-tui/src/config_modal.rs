@@ -24,6 +24,17 @@ fn rows(tab: usize) -> Vec<&'static SettingSpec> {
         .collect()
 }
 
+/// The value being edited, when the selected setting takes free text.
+pub(crate) fn text_field(state: &mut AppState) -> Option<&mut String> {
+    let modal = &mut state.config_modal;
+    let spec = rows(modal.tab).get(modal.row).copied()?;
+    let text = matches!(
+        spec.kind,
+        SettingKind::OptionalString | SettingKind::Text | SettingKind::StringList
+    ) && spec.choices().is_empty();
+    modal.edit.as_mut().filter(|_| text)
+}
+
 pub(crate) fn handle_key(state: &mut AppState, key: KeyCode) {
     let modal = &mut state.config_modal;
     let entries = rows(modal.tab);

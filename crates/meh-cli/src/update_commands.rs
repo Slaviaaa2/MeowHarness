@@ -238,7 +238,7 @@ pub fn resolve_install_path(prefix: Option<&Path>) -> PathBuf {
     if let Some(dir) = prefix {
         return dir.join(exe_name);
     }
-    let preferred = meh_protocol::acp::preferred_meh_binary();
+    let preferred = meh_protocol::integrations::preferred_meh_binary();
     let preferred_str = preferred.to_string_lossy();
     let is_build_dir = preferred_str.contains("/target/debug/")
         || preferred_str.contains("/target/release/")

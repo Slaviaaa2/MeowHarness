@@ -435,7 +435,7 @@ fn draw_welcome(
             Span::styled(value, Style::default().fg(palette.text_primary)),
         ])
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::styled(
             "✻ Welcome to Meow Harness",
             Style::default()
@@ -450,6 +450,15 @@ fn draw_welcome(
             muted,
         ),
     ];
+    if state.config.providers.is_empty() {
+        lines.insert(
+            1,
+            Line::styled(
+                "→ No provider yet: run /login to paste an API key or use a local Claude/Codex/OpenCode CLI.",
+                Style::default().fg(palette.warning),
+            ),
+        );
+    }
     let block = border_block(&state.config.theme).border_style(Style::default().fg(palette.border));
     let inner = block.inner(area);
     let chrome = area.height.saturating_sub(inner.height);
@@ -1093,7 +1102,7 @@ fn draw_secret_prompt(
     let masked = if prompt.use_stored && prompt.value.is_empty() && prompt.has_stored_persistent {
         "[using stored persistent secret — type to overwrite]".to_string()
     } else {
-        "•".repeat(prompt.value.chars().count().min(48))
+        crate::text_input::masked(&prompt.value)
     };
 
     let mut lines = vec![
@@ -1762,7 +1771,7 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
             ("Name (e.g. sudo_password)", terminal_text(&form.name)),
             (
                 "Secret value (hidden)",
-                "•".repeat(form.value.chars().count().min(48)),
+                crate::text_input::masked(&form.value),
             ),
             ("Scope (←/→)", form.scope.label().to_string()),
             (
@@ -1797,7 +1806,7 @@ fn draw_secrets_modal(frame: &mut Frame, state: &AppState, palette: &UiPalette) 
             .collect();
         lines.push(Line::raw(""));
         lines.push(Line::styled(
-            "↑/↓ or Tab field · ←/→ toggle Scope/Delivery · Enter save · Esc back",
+            "↑/↓ Tab field · ←/→ Scope/Delivery · Ctrl+V paste · Ctrl+U clear · Enter save · Esc back",
             Style::default().fg(palette.text_muted),
         ));
         if let Some(err) = &d.secret_error {
@@ -2247,7 +2256,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 if matches!(form.template, 0 | 1 | 5 | 6) {
                     fields.push((
                         "API key (optional)",
-                        "•".repeat(form.secret.chars().count().min(48)),
+                        crate::text_input::masked(&form.secret),
                     ));
                 }
                 let mut lines: Vec<Line> = fields
@@ -2271,7 +2280,7 @@ fn draw_dashboard(frame: &mut Frame, state: &AppState, palette: &UiPalette) {
                 lines.push(Line::raw(if d.login_pending {
                     "Saving and probing…"
                 } else {
-                    "↑/↓ or Tab field · → complete model · Enter save · Esc back"
+                    "↑/↓ Tab field · → complete model · Ctrl+V paste · Ctrl+U clear · Enter save · Esc back"
                 }));
                 if let Some(error) = &d.login_error {
                     lines.push(Line::styled(

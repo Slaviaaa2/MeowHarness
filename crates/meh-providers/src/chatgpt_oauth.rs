@@ -688,7 +688,11 @@ impl ChatGptOAuthAdapter {
                 }],
             },
             &[],
-            &mut callback,
+            &mut |delta| {
+                if let crate::StreamDelta::Text(text) = delta {
+                    callback(text);
+                }
+            },
         )
     }
 
@@ -696,7 +700,7 @@ impl ChatGptOAuthAdapter {
         &self,
         request: crate::ConversationRequest,
         tools: &[crate::ToolDefinition],
-        callback: &mut dyn FnMut(&str),
+        on_delta: &mut dyn FnMut(crate::StreamDelta<'_>),
     ) -> Result<crate::CompletionResponse> {
         use std::io::BufRead;
         let mut input = Vec::new();
@@ -705,19 +709,29 @@ impl ChatGptOAuthAdapter {
                 crate::ConversationMessage::User { text } => {
                     input.push(serde_json::json!({"role":"user", "content":text}))
                 }
-                crate::ConversationMessage::Assistant { text, tool_calls }
-                    if tool_calls.is_empty() =>
-                {
-                    input.push(serde_json::json!({"role":"assistant", "content":text}))
-                }
-                crate::ConversationMessage::ProviderItems { items } => {
-                    if items
-                        .iter()
-                        .any(|item| !item.is_object() || !item["type"].is_string())
-                    {
-                        return Err(MehError::Config("invalid Responses history item".into()));
+                crate::ConversationMessage::Assistant {
+                    text,
+                    tool_calls,
+                    provider_items,
+                } => {
+                    // Replay this API's own output items verbatim (they carry encrypted
+                    // reasoning); turns produced by other models use the portable form.
+                    if provider_items.iter().any(is_responses_item) {
+                        if provider_items
+                            .iter()
+                            .any(|item| !item.is_object() || !item["type"].is_string())
+                        {
+                            return Err(MehError::Config("invalid Responses history item".into()));
+                        }
+                        input.extend(provider_items);
+                        continue;
                     }
-                    input.extend(items);
+                    if !text.is_empty() {
+                        input.push(serde_json::json!({"role":"assistant", "content":text}));
+                    }
+                    for call in tool_calls {
+                        input.push(serde_json::json!({"type":"function_call", "call_id":call.id, "namespace":"meh", "name":call.name, "arguments":call.arguments}));
+                    }
                 }
                 crate::ConversationMessage::ToolResult {
                     tool_call_id,
@@ -733,11 +747,6 @@ impl ChatGptOAuthAdapter {
                         content
                     };
                     input.push(serde_json::json!({"type":"function_call_output", "call_id":tool_call_id, "output":output}));
-                }
-                _ => {
-                    return Err(MehError::Config(
-                        "ChatGPT requires Responses items for tool-call history".into(),
-                    ))
                 }
             }
         }
@@ -801,7 +810,12 @@ impl ChatGptOAuthAdapter {
                 Some("response.output_text.delta") => {
                     if let Some(text) = event["delta"].as_str() {
                         out.text.push_str(text);
-                        callback(text);
+                        on_delta(crate::StreamDelta::Text(text));
+                    }
+                }
+                Some("response.reasoning_summary_text.delta") => {
+                    if let Some(text) = event["delta"].as_str() {
+                        on_delta(crate::StreamDelta::Reasoning(text));
                     }
                 }
                 Some("response.output_item.done") => {
@@ -996,9 +1010,9 @@ impl crate::ProviderAdapter for ChatGptOAuthAdapter {
         &self,
         request: crate::ConversationRequest,
         tools: &[crate::ToolDefinition],
-        callback: &mut dyn FnMut(&str),
+        on_delta: &mut dyn FnMut(crate::StreamDelta<'_>),
     ) -> Result<crate::CompletionResponse> {
-        self.stream_conversation(request, tools, callback)
+        self.stream_conversation(request, tools, on_delta)
     }
     fn complete_streamed(
         &self,
@@ -1062,6 +1076,14 @@ impl crate::UsageTracker for ChatGptOAuthAdapter {
             self.fetch_usage(),
         ))
     }
+}
+
+/// Output item types produced by the Responses API (as opposed to Anthropic thinking blocks).
+fn is_responses_item(item: &serde_json::Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("message" | "reasoning" | "function_call")
+    )
 }
 
 #[cfg(test)]
@@ -1259,6 +1281,7 @@ mod tests {
                         crate::ConversationMessage::Assistant {
                             text: "answer".into(),
                             tool_calls: vec![],
+                            provider_items: vec![],
                         },
                         crate::ConversationMessage::User {
                             text: "second".into(),
@@ -1337,8 +1360,10 @@ mod tests {
             serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(encoded["tools"][0]["type"], "namespace");
         assert_eq!(encoded["tools"][0]["tools"][0]["name"], "read_file");
-        request.messages.push(ConversationMessage::ProviderItems {
-            items: first.provider_items,
+        request.messages.push(ConversationMessage::Assistant {
+            text: first.text,
+            tool_calls: first.tool_calls,
+            provider_items: first.provider_items,
         });
         request.messages.push(ConversationMessage::ToolResult {
             tool_call_id: "call_1".into(),

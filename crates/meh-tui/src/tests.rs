@@ -363,12 +363,16 @@ fn login_selection_and_provider_selection() {
     state.modal = ActiveModal::Login;
     key(&mut state, KeyCode::Down);
     key(&mut state, KeyCode::Enter);
-    assert!(state.dashboard.login_form.is_some());
-    type_text(&mut state, "demo");
-    key(&mut state, KeyCode::Tab);
-    key(&mut state, KeyCode::Tab);
-    key(&mut state, KeyCode::Tab);
+    // Anthropic-compatible opens on the API key with ID and model prefilled.
+    let form = state.dashboard.login_form.as_ref().unwrap();
+    assert_eq!(form.id, "anthropic");
+    assert!(!form.model.is_empty());
+    assert_eq!(state.dashboard.login_field, 3);
     type_text(&mut state, "hidden-key");
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(state.dashboard.login_field, 0);
+    key(&mut state, KeyCode::BackTab);
+    assert_eq!(state.dashboard.login_field, 3);
     assert!(!text(draw(&mut terminal(), &state)).contains("hidden-key"));
     key(&mut state, KeyCode::Enter);
     let action = state.dashboard.actions.pop_front().unwrap();
@@ -394,6 +398,46 @@ fn login_selection_and_provider_selection() {
     key(&mut state, KeyCode::Enter);
     assert_eq!(state.config.general.default_provider.as_deref(), Some("p"));
     assert_eq!(state.modal, ActiveModal::None);
+}
+
+#[test]
+fn modal_text_fields_accept_paste_and_editing_chords() {
+    let mut state = app(AppConfig::default());
+    state.modal = ActiveModal::Login;
+    key(&mut state, KeyCode::Enter);
+    // Bracketed paste lands in the focused API key field, trimmed of the copied newline.
+    state.handle_paste("  sk-pasted-key-123\r\n");
+    let form = state.dashboard.login_form.as_ref().unwrap();
+    assert_eq!(form.secret, "sk-pasted-key-123");
+    let screen = text(draw(&mut terminal(), &state));
+    assert!(
+        screen.contains("17 chars") && !screen.contains("sk-pasted"),
+        "{screen}"
+    );
+    // Ctrl chords edit the field and never type their letter.
+    state.handle_key(KeyCode::Char('x'), KeyModifiers::CONTROL, VIEWPORT);
+    state.handle_key(KeyCode::Char('w'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(
+        state.dashboard.login_form.as_ref().unwrap().secret,
+        "sk-pasted-key-"
+    );
+    state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, VIEWPORT);
+    assert_eq!(state.dashboard.login_form.as_ref().unwrap().secret, "");
+    assert!(state.dashboard.actions.is_empty());
+
+    // Other modal inputs take pastes too.
+    state.modal = ActiveModal::Secrets;
+    state.dashboard.secret_form = Some(dashboard::SecretSubmission::default());
+    state.dashboard.secret_field = 1;
+    state.handle_paste("token\n");
+    assert_eq!(state.dashboard.secret_form.as_ref().unwrap().value, "token");
+    state.modal = ActiveModal::Models;
+    state.handle_paste("gpt");
+    assert_eq!(state.dashboard.model_filter, "gpt");
+    state.modal = ActiveModal::Shells;
+    state.shells_ui.run_form = Some(String::new());
+    state.handle_paste("echo a\necho b");
+    assert_eq!(state.shells_ui.run_form.as_deref(), Some("echo a echo b"));
 }
 
 #[test]
@@ -980,7 +1024,9 @@ fn login_templates_six_and_seven_open_forms_and_acp_requires_a_command() {
         state.dashboard.login_form.as_ref().map(|f| f.template),
         Some(7)
     );
-    type_text(&mut state, "acp-agent");
+    // The ID is prefilled with an unused default.
+    assert_eq!(state.dashboard.login_form.as_ref().unwrap().id, "acp");
+    type_text(&mut state, "-agent");
     key(&mut state, KeyCode::Enter);
     assert_eq!(
         state.dashboard.login_error.as_deref(),
@@ -2218,4 +2264,24 @@ fn status_command_and_aliases_queue_show_status_without_a_modal() {
     submit(&mut state, "/status now");
     assert!(last_system(&state).starts_with("Usage: /status"));
     assert!(queued(&mut state).is_empty());
+}
+
+#[test]
+fn welcome_points_to_login_until_a_provider_exists() {
+    let mut state = app(AppConfig::default());
+    let screen = text(draw(&mut terminal(), &state));
+    assert!(screen.contains("No provider yet: run /login"), "{screen}");
+    state.config.providers.push(ProviderConfig {
+        id: "p".into(),
+        display_name: "Provider".into(),
+        kind: ProviderKind::OpenAiCompat,
+        enabled: true,
+        base_url: None,
+        default_model: None,
+        command: None,
+        args: vec![],
+        auth_method: AuthMethod::ApiKey,
+        reset_ticket_supported: false,
+    });
+    assert!(!text(draw(&mut terminal(), &state)).contains("No provider yet"));
 }

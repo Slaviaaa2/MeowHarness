@@ -443,7 +443,8 @@ fn connect_candidates(
         [] => fixed(&[
             ("list", "Summarize all connectors", false),
             ("mcp", "MCP tool connectors", true),
-            ("acp", "ACP / T3 Code", true),
+            ("app", "Use meh from T3 Code, Zed, OpenCode, Orca…", true),
+            ("agent", "External ACP agents meh drives", true),
             ("remote", "SSH/VPS remotes", true),
         ]),
         ["mcp"] => fixed(&[
@@ -464,21 +465,36 @@ fn connect_candidates(
             }
             names
         }
-        ["acp"] => fixed(&[
-            ("install", "Auto-configure T3 Code or Zed", true),
-            ("remove", "Remove Meow Harness from T3 Code or Zed", true),
-            ("t3-code", "Show client configuration", false),
-            ("test", "Run the ACP handshake test", false),
+        ["app"] => fixed(&[
+            ("list", "Show app integration status", false),
+            ("setup", "Set up an app to use meh", true),
+            ("remove", "Remove meh from an app", true),
+            ("test", "Test the meh --acp handshake", false),
         ]),
-        ["acp", "install" | "remove"] => fixed(&[
-            ("t3-code", "T3 Code (~/.t3/userdata/settings.json)", false),
-            ("zed", "Zed (~/.config/zed/settings.json)", false),
-            (
-                "opencode",
-                "OpenCode (~/.config/opencode/opencode.json)",
-                false,
-            ),
+        ["app", "setup" | "remove"] => {
+            let removing = words[1] == "remove";
+            meh_core::App::ALL
+                .iter()
+                .filter(|app| !removing || app.settings_path().is_some())
+                .map(|app| {
+                    (
+                        app.id().to_string(),
+                        format!("{} ({})", app.display_name(), app.link().label()),
+                        false,
+                    )
+                })
+                .collect()
+        }
+        ["agent"] => fixed(&[
+            ("list", "List ACP agents", false),
+            ("add", "Add an ACP agent", false),
+            ("remove", "Remove an ACP agent", true),
         ]),
+        ["agent", "remove"] => connect
+            .agents
+            .iter()
+            .map(|a| (a.id.clone(), a.command.clone(), false))
+            .collect(),
         ["remote"] => fixed(&[
             ("list", "List remotes", false),
             ("test", "Test SSH connectivity", true),

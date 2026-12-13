@@ -35,30 +35,23 @@ fn snapshot() -> ConnectSnapshot {
         ],
         runtimes: vec![("npx".into(), true), ("uvx".into(), false)],
         project_available: true,
-        acp_bridge: ConnectAcpBridge {
-            binary_path: "/opt/meh".into(),
-            t3_code_snippet: "{\n  \"t3\": true\n}".into(),
-            zed_snippet: "{\"zed\": true}".into(),
-            opencode_snippet: "{\"mcp\":{}}".into(),
-            generic_snippet: "{\"generic\": true}".into(),
-            clients: vec![
-                ConnectAcpClientStatus {
-                    id: "t3-code".into(),
-                    display_name: "T3 Code".into(),
-                    settings_path: "/tmp/t3/settings.json".into(),
-                    configured: false,
-                    configured_command: None,
-                },
-                ConnectAcpClientStatus {
-                    id: "zed".into(),
-                    display_name: "Zed".into(),
-                    settings_path: "/tmp/zed/settings.json".into(),
-                    configured: true,
-                    configured_command: Some("/opt/meh".into()),
-                },
-            ],
-        },
-        acp_agents: vec![ConnectAcpAgent {
+        binary_path: "/opt/meh".into(),
+        apps: meh_core::App::ALL
+            .iter()
+            .map(|&app| {
+                let settings_path = match app {
+                    meh_core::App::Orca | meh_core::App::OtherAcp => None,
+                    _ => Some(format!("/tmp/{}/settings.json", app.id())),
+                };
+                ConnectApp {
+                    app,
+                    settings_path,
+                    configured_command: (app == meh_core::App::Zed).then(|| "/opt/meh".into()),
+                    snippet: format!("{{\"{}\": true}}", app.id()),
+                }
+            })
+            .collect(),
+        agents: vec![ConnectAgent {
             id: "gemini".into(),
             display_name: "Gemini ACP".into(),
             command: "gemini".into(),
@@ -158,15 +151,17 @@ fn tabs_switch_and_are_blocked_by_form_and_confirm() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = hub(dir.path());
     key(&mut state, KeyCode::Right);
-    assert_eq!(state.connect_ui.tab, ConnectTab::Acp);
+    assert_eq!(state.connect_ui.tab, ConnectTab::Apps);
     key(&mut state, KeyCode::Tab);
+    assert_eq!(state.connect_ui.tab, ConnectTab::Agents);
+    key(&mut state, KeyCode::Right);
     assert_eq!(state.connect_ui.tab, ConnectTab::Remotes);
     key(&mut state, KeyCode::Right);
     assert_eq!(state.connect_ui.tab, ConnectTab::Mcp);
     key(&mut state, KeyCode::Left);
     assert_eq!(state.connect_ui.tab, ConnectTab::Remotes);
     key(&mut state, KeyCode::BackTab);
-    assert_eq!(state.connect_ui.tab, ConnectTab::Acp);
+    assert_eq!(state.connect_ui.tab, ConnectTab::Agents);
 
     go_to(&mut state, ConnectTab::Mcp, 0);
     key(&mut state, KeyCode::Char('n'));
@@ -433,104 +428,101 @@ fn control_chords_never_act() {
     assert!(actions(&mut state).is_empty());
 }
 
+fn app_row(app: meh_core::App) -> usize {
+    meh_core::App::ALL.iter().position(|a| *a == app).unwrap()
+}
+
 #[test]
-fn acp_copy_test_and_remove() {
+fn apps_set_up_through_confirmation_and_each_uses_its_own_link() {
+    use meh_core::App;
     let dir = tempfile::tempdir().unwrap();
     let mut state = hub(dir.path());
-    go_to(&mut state, ConnectTab::Acp, 0);
-    for code in [KeyCode::Char('c'), KeyCode::Enter] {
-        state.timeline.clear();
-        key(&mut state, code);
-        assert_eq!(state.timeline.len(), 1);
-        let TimelineEntry::System(text) = &state.timeline[0] else {
-            panic!("expected a system entry");
-        };
-        for part in ["\"t3\": true", "\"zed\": true", "\"generic\": true"] {
-            assert!(text.contains(part), "{text}");
-        }
-        assert!(state.connect_ui.notice.is_some());
+    go_to(&mut state, ConnectTab::Apps, app_row(App::T3Code));
+    let screen = render(&state, 140, 40);
+    for text in [
+        "T3 Code",
+        "ACP agent",
+        "OpenCode",
+        "MCP server",
+        "Orca",
+        "terminal agent",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
     }
 
+    // Enter on an app with a settings file asks first, then emits the setup action.
+    key(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        state.connect_ui.confirm,
+        Some(ConnectConfirm::SetupApp {
+            app: App::T3Code,
+            remove: false,
+            ..
+        })
+    ));
+    assert!(actions(&mut state).is_empty());
+    let screen = render(&state, 140, 40);
+    assert!(screen.contains("/opt/meh --acp"), "{screen}");
+    key(&mut state, KeyCode::Char('y'));
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectSetupApp {
+            app: App::T3Code,
+            remove: false
+        }]
+    );
+
+    // Removing needs an existing entry.
+    key(&mut state, KeyCode::Char('d'));
+    assert!(state.connect_ui.confirm.is_none());
+    assert!(state.connect_ui.notice.as_ref().is_some_and(|(ok, _)| !ok));
+    go_to(&mut state, ConnectTab::Apps, app_row(App::Zed));
+    key(&mut state, KeyCode::Char('d'));
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectSetupApp {
+            app: App::Zed,
+            remove: true
+        }]
+    );
+
+    // OpenCode is an MCP client: set up through its file, but no ACP handshake.
+    go_to(&mut state, ConnectTab::Apps, app_row(App::OpenCode));
+    assert!(render(&state, 140, 40).contains("mcp serve"));
+    key(&mut state, KeyCode::Char('t'));
+    assert!(actions(&mut state).is_empty());
+    assert!(!state.connect_ui.acp_testing);
+
+    // Orca keeps agents in its own UI: Enter posts the steps instead of writing anything.
+    go_to(&mut state, ConnectTab::Apps, app_row(App::Orca));
+    state.timeline.clear();
+    key(&mut state, KeyCode::Enter);
+    assert!(state.connect_ui.confirm.is_none());
+    assert!(actions(&mut state).is_empty());
+    let TimelineEntry::System(text) = last_entry(&state) else {
+        panic!("expected setup steps");
+    };
+    assert!(
+        text.contains("Add custom agent") && text.contains("\"orca\": true"),
+        "{text}"
+    );
+    key(&mut state, KeyCode::Char('d'));
+    assert!(state.connect_ui.confirm.is_none());
+
+    // `t` tests meh --acp from any ACP app, once at a time.
+    go_to(&mut state, ConnectTab::Apps, app_row(App::Zed));
     key(&mut state, KeyCode::Char('t'));
     key(&mut state, KeyCode::Char('t'));
     assert_eq!(actions(&mut state), [DashboardAction::TestAcpBridge]);
-    assert!(state.connect_ui.acp_testing);
-    assert!(render(&state, 140, 40).contains("testing…"));
-
-    key(&mut state, KeyCode::Char('d'));
-    assert!(state.connect_ui.confirm.is_none());
-    key(&mut state, KeyCode::Down);
-    state.timeline.clear();
-    key(&mut state, KeyCode::Enter);
-    assert!(state.timeline.is_empty());
-    key(&mut state, KeyCode::Char('c'));
-    assert_eq!(state.timeline.len(), 1);
-    key(&mut state, KeyCode::Char('d'));
-    assert!(actions(&mut state).is_empty());
-    key(&mut state, KeyCode::Char('y'));
-    assert_eq!(
-        actions(&mut state),
-        [DashboardAction::ConnectRemoveAcpAgent {
-            id: "gemini".into()
-        }]
-    );
+    assert!(render(&state, 140, 40).contains("running…"));
 }
 
 #[test]
-fn acp_auto_install_confirms_and_emits_action() {
+fn agents_tab_adds_validates_and_removes() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = hub(dir.path());
-    go_to(&mut state, ConnectTab::Acp, 0);
-
-    // Pressing `i` opens two-step confirmation for T3 Code auto-configuration.
-    key(&mut state, KeyCode::Char('i'));
-    assert!(matches!(
-        state.connect_ui.confirm,
-        Some(ConnectConfirm::InstallAcpClient {
-            ref client,
-            remove: false,
-            ..
-        }) if client == "t3-code"
-    ));
-    assert!(actions(&mut state).is_empty());
-    let rendered = render(&state, 140, 40);
-    assert!(rendered.contains("Auto-configure T3 Code"), "{rendered}");
-    key(&mut state, KeyCode::Char('y'));
-    assert_eq!(
-        actions(&mut state),
-        [DashboardAction::ConnectInstallAcpClient {
-            client: "t3-code".into(),
-            remove: false,
-        }]
-    );
-
-    // Slash shortcut `/connect acp install zed` also requires confirmation.
-    key(&mut state, KeyCode::Esc);
-    run_command(&mut state, "/connect acp install zed");
-    actions(&mut state);
-    assert!(matches!(
-        state.connect_ui.confirm,
-        Some(ConnectConfirm::InstallAcpClient {
-            ref client,
-            remove: false,
-            ..
-        }) if client == "zed"
-    ));
-    key(&mut state, KeyCode::Enter);
-    assert_eq!(
-        actions(&mut state),
-        [DashboardAction::ConnectInstallAcpClient {
-            client: "zed".into(),
-            remove: false,
-        }]
-    );
-}
-
-#[test]
-fn acp_agent_form_validates_and_emits() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = hub(dir.path());
-    go_to(&mut state, ConnectTab::Acp, 0);
+    go_to(&mut state, ConnectTab::Agents, 0);
     for (id, command) in [
         ("-x", "agent"),
         ("a.b", "agent"),
@@ -562,6 +554,70 @@ fn acp_agent_form_validates_and_emits() {
             args: vec!["acp".into(), "--stdio".into()],
         }]
     );
+    key(&mut state, KeyCode::Char('d'));
+    assert!(actions(&mut state).is_empty());
+    key(&mut state, KeyCode::Char('y'));
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectRemoveAcpAgent {
+            id: "gemini".into()
+        }]
+    );
+}
+
+#[test]
+fn slash_app_and_agent_commands_open_confirmations() {
+    use meh_core::App;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = hub(dir.path());
+    key(&mut state, KeyCode::Esc);
+    run_command(&mut state, "/connect app setup zed");
+    actions(&mut state);
+    assert_eq!(state.connect_ui.tab, ConnectTab::Apps);
+    assert_eq!(state.connect_ui.selected, app_row(App::Zed));
+    assert!(matches!(
+        state.connect_ui.confirm,
+        Some(ConnectConfirm::SetupApp {
+            app: App::Zed,
+            remove: false,
+            ..
+        })
+    ));
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(
+        actions(&mut state),
+        [DashboardAction::ConnectSetupApp {
+            app: App::Zed,
+            remove: false
+        }]
+    );
+    key(&mut state, KeyCode::Esc);
+
+    run_command(&mut state, "/connect agent remove gemini");
+    actions(&mut state);
+    assert!(matches!(
+        state.connect_ui.confirm,
+        Some(ConnectConfirm::RemoveAgent { ref id }) if id == "gemini"
+    ));
+    key(&mut state, KeyCode::Esc);
+    key(&mut state, KeyCode::Esc);
+
+    run_command(&mut state, "/connect app setup nope");
+    assert!(matches!(last_entry(&state), TimelineEntry::Error(t) if t.contains("Unknown app")));
+
+    // Before the first snapshot the request waits for the data instead of failing.
+    let mut fresh = isolated_app(dir.path());
+    run_command(&mut fresh, "/connect app remove zed");
+    assert!(fresh.connect_ui.confirm.is_none());
+    fresh.handle_event(TuiEvent::ConnectUpdated(Box::new(snapshot())));
+    assert!(matches!(
+        fresh.connect_ui.confirm,
+        Some(ConnectConfirm::SetupApp {
+            app: App::Zed,
+            remove: true,
+            ..
+        })
+    ));
 }
 
 /// Fill the remote form; `port` and `mode` replace the prefilled defaults when given.
@@ -732,9 +788,11 @@ fn slash_shortcuts_that_dispatch_directly() {
         ("/connect list", show(ConnectSection::All)),
         ("/connect mcp", show(ConnectSection::Mcp)),
         ("/connect mcp list", show(ConnectSection::Mcp)),
-        ("/connect acp", show(ConnectSection::Acp)),
-        ("/connect acp t3-code", show(ConnectSection::Acp)),
-        ("/connect acp test", DashboardAction::TestAcpBridge),
+        ("/connect app", show(ConnectSection::Apps)),
+        ("/connect app list", show(ConnectSection::Apps)),
+        ("/connect app test", DashboardAction::TestAcpBridge),
+        ("/connect agent", show(ConnectSection::Agents)),
+        ("/connect agents list", show(ConnectSection::Agents)),
         ("/connect remote", show(ConnectSection::Remotes)),
         ("/connect remote list", show(ConnectSection::Remotes)),
         (
@@ -877,7 +935,7 @@ fn completion_covers_every_level() {
         .push(RemoteHostConfig::new("cfg", "u", "h"));
     assert_eq!(
         completions(&mut state, "/connect "),
-        ["list", "mcp", "acp", "remote"]
+        ["list", "mcp", "app", "agent", "remote"]
     );
     assert_eq!(
         completions(&mut state, "/conn mcp "),
@@ -890,12 +948,19 @@ fn completion_covers_every_level() {
     assert_eq!(completions(&mut state, "/connect mcp add "), ids);
     assert!(completions(&mut state, "/connect mcp remove ").is_empty());
     assert_eq!(
-        completions(&mut state, "/connect acp "),
-        ["install", "remove", "t3-code", "test"]
+        completions(&mut state, "/connect app "),
+        ["list", "setup", "remove", "test"]
+    );
+    let all_apps: Vec<_> = meh_core::App::ALL.iter().map(|a| a.id()).collect();
+    assert_eq!(completions(&mut state, "/connect app setup "), all_apps);
+    // Apps set up in their own UI have nothing meh could remove.
+    assert_eq!(
+        completions(&mut state, "/connect app remove "),
+        ["t3-code", "zed", "jetbrains", "opencode"]
     );
     assert_eq!(
-        completions(&mut state, "/connect acp install "),
-        ["t3-code", "zed", "opencode"]
+        completions(&mut state, "/connect agent "),
+        ["list", "add", "remove"]
     );
     assert_eq!(
         completions(&mut state, "/connect remote "),
@@ -921,7 +986,7 @@ fn events_update_data_results_and_notices() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = hub(dir.path());
     assert_eq!(state.connect, snapshot());
-    go_to(&mut state, ConnectTab::Acp, 0);
+    go_to(&mut state, ConnectTab::Apps, 0);
     key(&mut state, KeyCode::Char('t'));
     state.timeline.clear();
     let ok = ConnectTestResult {
@@ -987,15 +1052,21 @@ fn renders_every_tab_form_and_confirm_at_both_sizes() {
     };
     let mut empty = isolated_app(dir.path());
     run_command(&mut empty, "/connect");
-    for _ in 0..3 {
+    for _ in 0..ConnectTab::ALL.len() {
         check(&empty);
         key(&mut empty, KeyCode::Right);
     }
 
     let mut state = hub(dir.path());
+    go_to(&mut state, ConnectTab::Apps, 0);
+    check(&state);
+    key(&mut state, KeyCode::Enter);
+    check(&state);
+    assert!(render(&state, 60, 20).contains("Confirm"));
+    key(&mut state, KeyCode::Esc);
     for (tab, title) in [
         (ConnectTab::Mcp, "Playwright"),
-        (ConnectTab::Acp, "meh --acp"),
+        (ConnectTab::Agents, "gemini"),
         (ConnectTab::Remotes, "[Ask]"),
     ] {
         go_to(&mut state, tab, 0);

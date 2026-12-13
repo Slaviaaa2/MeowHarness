@@ -11,14 +11,14 @@ use meh_core::{
     mcp_connector, ProviderKind, RemoteAccessMode, RemoteHostConfig, MCP_CONNECTOR_CATALOG,
 };
 use meh_protocol::{
+    integrations,
     mcp::{self, ServerConfig},
     mcp_client::Tool,
     mcp_presets,
 };
 use meh_tui::{
-    dashboard::DashboardAction, ConnectAcpAgent, ConnectAcpBridge, ConnectAcpClientStatus,
-    ConnectMcpServer, ConnectMcpTarget, ConnectScope, ConnectSection, ConnectSnapshot,
-    ConnectTestResult,
+    dashboard::DashboardAction, ConnectAgent, ConnectApp, ConnectMcpServer, ConnectMcpTarget,
+    ConnectScope, ConnectSection, ConnectSnapshot, ConnectTestResult,
 };
 use std::{
     io::Read,
@@ -202,20 +202,19 @@ pub(crate) fn build_snapshot(
         .collect();
     runtimes.sort_unstable();
     runtimes.dedup();
-    let binary = meh_protocol::acp::preferred_meh_binary();
-    let snippets = meh_protocol::acp::acp_client_snippets(&binary);
-    let clients = meh_protocol::acp::AcpClientTarget::ALL
+    let binary = integrations::preferred_meh_binary();
+    let apps = meh_core::App::ALL
         .iter()
-        .filter_map(|&target| {
-            let path = target.default_settings_path()?;
-            let status = meh_protocol::acp::inspect_acp_client_config(target, &path);
-            Some(ConnectAcpClientStatus {
-                id: target.id().to_string(),
-                display_name: target.display_name().to_string(),
-                settings_path: clean(&status.settings_path.display().to_string()),
-                configured: status.configured,
+        .map(|&app| {
+            let status = integrations::inspect(app, None);
+            ConnectApp {
+                app,
+                settings_path: status
+                    .settings_path
+                    .map(|path| clean(&path.display().to_string())),
                 configured_command: status.configured_command.map(|c| clean(&c)),
-            })
+                snippet: integrations::snippet(app, &binary),
+            }
         })
         .collect();
     ConnectSnapshot {
@@ -230,19 +229,13 @@ pub(crate) fn build_snapshot(
             })
             .collect(),
         project_available: cwd.is_dir(),
-        acp_bridge: ConnectAcpBridge {
-            binary_path: binary.display().to_string(),
-            t3_code_snippet: snippets.t3_code,
-            zed_snippet: snippets.zed,
-            opencode_snippet: snippets.opencode,
-            generic_snippet: snippets.generic,
-            clients,
-        },
-        acp_agents: config
+        binary_path: clean(&binary.display().to_string()),
+        apps,
+        agents: config
             .providers
             .iter()
             .filter(|p| p.kind == ProviderKind::AcpAgent)
-            .map(|p| ConnectAcpAgent {
+            .map(|p| ConnectAgent {
                 id: clean(&p.id),
                 display_name: clean(&p.display_name),
                 command: clean(p.command.as_deref().unwrap_or_default()),
@@ -336,48 +329,32 @@ pub(crate) fn remove_mcp(
     ))
 }
 
-pub(crate) fn install_acp_client(client: &str, remove: bool) -> Result<String> {
-    let target = meh_protocol::acp::AcpClientTarget::parse(client)
-        .context("unknown ACP client (expected `t3-code`, `zed`, or `opencode`)")?;
-    let settings_path = target
-        .default_settings_path()
-        .context("could not determine default settings.json path for this client")?;
+/// Write (or remove) the Meow Harness entry in `app`'s settings file.
+pub(crate) fn setup_app(app: meh_core::App, remove: bool) -> Result<String> {
+    let name = app.display_name();
     if remove {
-        if meh_protocol::acp::remove_acp_client_config(target, &settings_path)? {
-            Ok(format!(
-                "Removed Meow Harness from {} ({}). Restart {} to apply.",
-                target.display_name(),
-                settings_path.display(),
-                target.display_name()
-            ))
-        } else {
-            bail!(
-                "Meow Harness was not configured in {} ({}).",
-                target.display_name(),
-                settings_path.display()
-            );
+        let path = app.settings_path();
+        if !integrations::remove(app, None)? {
+            bail!("Meow Harness is not set up in {name}.");
         }
-    } else {
-        let binary = meh_protocol::acp::preferred_meh_binary();
-        let outcome =
-            meh_protocol::acp::install_acp_client_config(target, &settings_path, &binary)?;
-        let verb = if outcome.updated {
-            "Updated"
-        } else {
-            "Configured"
-        };
-        let backup = outcome
-            .backup_path
-            .as_ref()
-            .map(|p| format!(" (backup: {})", p.display()))
+        let path = path
+            .map(|p| format!(" ({})", p.display()))
             .unwrap_or_default();
-        Ok(format!(
-            "{verb} {} in {}{backup}. Restart {} to use Meow Harness.",
-            target.display_name(),
-            outcome.settings_path.display(),
-            target.display_name()
-        ))
+        return Ok(format!(
+            "Removed Meow Harness from {name}{path}. Restart {name} to apply."
+        ));
     }
+    let binary = integrations::preferred_meh_binary();
+    let outcome = integrations::install(app, None, &binary)?;
+    let verb = if outcome.updated { "Updated" } else { "Set up" };
+    let backup = outcome
+        .backup_path
+        .map(|p| format!(" (backup: {})", p.display()))
+        .unwrap_or_default();
+    Ok(format!(
+        "{verb} {name} in {}{backup}. Restart {name} to use Meow Harness.",
+        outcome.settings_path.display()
+    ))
 }
 
 pub(crate) fn add_acp_agent(
@@ -703,38 +680,36 @@ pub(crate) fn summary_text(snapshot: &ConnectSnapshot, section: ConnectSection) 
         lines.push(format!("  runtimes: {}", runtimes.join(", ")));
         blocks.push(lines.join("\n"));
     }
-    if wants(ConnectSection::Acp) {
-        let bridge = &snapshot.acp_bridge;
-        let mut lines = vec![
-            "ACP (T3 Code)".to_string(),
-            format!("  bridge: {} --acp", clean(&bridge.binary_path)),
-        ];
-        for client in &bridge.clients {
+    if wants(ConnectSection::Apps) {
+        let mut lines = vec![format!(
+            "Apps (use Meow Harness from other apps; binary {})",
+            clean(&snapshot.binary_path)
+        )];
+        for entry in &snapshot.apps {
+            let app = entry.app;
+            let state = match (&entry.settings_path, &entry.configured_command) {
+                (None, _) => "manual setup (/connect app setup <app> shows the steps)".to_string(),
+                (Some(path), Some(_)) => format!("✓ set up ({})", clean(path)),
+                (Some(path), None) => format!("not set up ({})", clean(path)),
+            };
             lines.push(format!(
-                "  client {} — {} ({})",
-                client.display_name,
-                if client.configured {
-                    "✓ configured"
-                } else {
-                    "not configured"
-                },
-                clean(&client.settings_path)
+                "  {:<11} {:<17} {:<15} {state}",
+                app.id(),
+                app.display_name(),
+                app.link().label()
             ));
         }
-        lines.push("  auto-configure: /connect acp install t3-code (or zed, opencode)".into());
-        lines.push(format!("T3 Code:\n{}", bridge.t3_code_snippet));
-        lines.push(format!("Zed:\n{}", bridge.zed_snippet));
-        lines.push(format!("OpenCode:\n{}", bridge.opencode_snippet));
-        lines.push(
-            "  Add OpenCode as an ACP agent: /connect → ACP → add agent (id `opencode`, command `opencode acp`)"
-                .into(),
-        );
-        if snapshot.acp_agents.is_empty() {
-            lines.push("  (no outbound ACP agents)".into());
+        lines.push("  set up: /connect app setup <app> · remove: /connect app remove <app>".into());
+        blocks.push(lines.join("\n"));
+    }
+    if wants(ConnectSection::Agents) {
+        let mut lines = vec!["Agents (ACP agents meh drives as providers)".to_string()];
+        if snapshot.agents.is_empty() {
+            lines.push("  (none; add one with /connect agent add, e.g. `opencode acp`)".into());
         }
-        for agent in &snapshot.acp_agents {
+        for agent in &snapshot.agents {
             lines.push(format!(
-                "  agent {} — {}{}",
+                "  {} — {}{}",
                 agent.id,
                 command_preview(&agent.command, &agent.args),
                 if agent.enabled { "" } else { " (disabled)" }
@@ -854,10 +829,11 @@ mod tests {
         ] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
-        for heading in ["Tools (MCP)", "ACP (T3 Code)", "Remotes (VPS)"] {
+        for heading in ["Tools (MCP)", "Apps", "Agents", "Remotes (VPS)"] {
             assert!(text.contains(heading), "{text}");
         }
         assert!(text.contains("agent_servers"), "{text}");
+        assert_eq!(snapshot.apps.len(), meh_core::App::ALL.len());
         let unknown = build_snapshot(&d.global, &d.cwd, &load(&d), None);
         assert!(unknown.mcp_servers.iter().all(|s| s.connected.is_none()));
         let remotes_only = summary_text(&unknown, ConnectSection::Remotes);
@@ -980,8 +956,8 @@ mod tests {
         add_acp_agent(&path, "helper", "helper-bin", &["--acp".into()]).unwrap();
         let config = load(&d);
         let snapshot = build_snapshot(&d.global, &d.cwd, &config, None);
-        assert_eq!(snapshot.acp_agents.len(), 1);
-        assert_eq!(snapshot.acp_agents[0].command, "helper-bin");
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].command, "helper-bin");
 
         let before = std::fs::read(&path).unwrap();
         assert!(remove_acp_agent(&path, &d.cwd, "api", &config).is_err());

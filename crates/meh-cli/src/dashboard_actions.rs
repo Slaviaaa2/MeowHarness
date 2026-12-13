@@ -22,7 +22,7 @@ pub(super) fn context(
     mode: &str,
 ) -> String {
     let bytes = runner.system_prompt.as_ref().map_or(0, String::len);
-    format!("Instruction files: {}\nSkills ({}): {}\nSystem prompt: {bytes} bytes (~{} tokens)\nConversation threads: {}; messages: {}\nConnected MCP tools: {}\nPermission mode: {mode}", reg.instruction_docs.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>().join(", "), reg.skills.len(), reg.skills.keys().cloned().collect::<Vec<_>>().join(", "), bytes / 4, runner.history.len(), runner.history.values().map(Vec::len).sum::<usize>(), runner.mcp.as_ref().map_or(0, |m| m.0.tools().len()))
+    format!("Instruction files: {}\nSkills ({}): {}\nSystem prompt: {bytes} bytes (~{} tokens)\nConversation messages: {}\nConnected MCP tools: {}\nPermission mode: {mode}", reg.instruction_docs.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>().join(", "), reg.skills.len(), reg.skills.keys().cloned().collect::<Vec<_>>().join(", "), bytes / 4, runner.history.len(), runner.mcp.as_ref().map_or(0, |m| m.0.tools().len()))
 }
 pub(super) fn compact_messages(
     messages: Vec<ConversationMessage>,
@@ -359,6 +359,7 @@ mod tests {
             ConversationMessage::Assistant {
                 text: "calling".into(),
                 tool_calls: vec![],
+                provider_items: vec![],
             },
             ConversationMessage::ToolResult {
                 tool_call_id: "a".into(),
@@ -454,19 +455,16 @@ mod tests {
             ConversationRunner::new_with_resolved_mcp(&AppConfig::default(), dir.path(), &[], None)
                 .unwrap();
         runner.system_prompt = Some("x".repeat(400));
-        runner.history.insert(
-            ("p".into(), "m".into()),
-            vec![
-                ConversationMessage::User { text: "a".into() },
-                ConversationMessage::User { text: "b".into() },
-            ],
-        );
+        runner.history = vec![
+            ConversationMessage::User { text: "a".into() },
+            ConversationMessage::User { text: "b".into() },
+        ];
         let text = context(&Default::default(), &runner, "plan");
         assert!(
             text.contains("System prompt: 400 bytes (~100 tokens)"),
             "{text}"
         );
-        assert!(text.contains("Conversation threads: 1; messages: 2"));
+        assert!(text.contains("Conversation messages: 2"));
         assert!(text.contains("Connected MCP tools: 0"));
         assert!(text.contains("Permission mode: plan"));
     }

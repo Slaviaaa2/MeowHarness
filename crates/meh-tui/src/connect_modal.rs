@@ -8,14 +8,15 @@ use crate::dashboard::{ConnectSection, DashboardAction};
 use crate::{ActiveModal, AppState, TimelineEntry};
 use crossterm::event::KeyCode;
 use meh_core::{
-    mcp_connector, parse_remote_target, McpConnectorCatalogEntry, RemoteAccessMode,
+    mcp_connector, parse_remote_target, App, AppLink, McpConnectorCatalogEntry, RemoteAccessMode,
     RemoteHostConfig, MCP_CONNECTOR_CATALOG,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "/connect [list | mcp [list|add <preset>|remove <name>] | \
-acp [t3-code|test|install <t3-code|zed>|remove <t3-code|zed>] | remote [list|test <id>|remove <id>]]";
+app [list|setup <app>|remove <app>|test] | agent [list|add|remove <id>] | \
+remote [list|test <id>|remove <id>]]";
 
 /// Target `mcp.json` for a connector change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,35 +55,32 @@ pub struct ConnectMcpServer {
     pub preset_id: Option<String>,
 }
 
-/// An outbound ACP agent registered as a provider.
+/// An app that can use Meow Harness (Apps tab).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectAcpAgent {
+pub struct ConnectApp {
+    pub app: App,
+    /// Settings file Meow Harness writes; `None` for apps set up in their own UI.
+    pub settings_path: Option<String>,
+    /// `meh` command currently registered in that file.
+    pub configured_command: Option<String>,
+    /// Settings fragment, or the values to type into the app.
+    pub snippet: String,
+}
+
+impl ConnectApp {
+    pub fn configured(&self) -> bool {
+        self.configured_command.is_some()
+    }
+}
+
+/// An external ACP agent registered as a provider (Agents tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectAgent {
     pub id: String,
     pub display_name: String,
     pub command: String,
     pub args: Vec<String>,
     pub enabled: bool,
-}
-
-/// Status of an external ACP client's settings file (e.g. T3 Code or Zed).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ConnectAcpClientStatus {
-    pub id: String,
-    pub display_name: String,
-    pub settings_path: String,
-    pub configured: bool,
-    pub configured_command: Option<String>,
-}
-
-/// Ready-to-paste client configuration and auto-install status for `meh --acp`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ConnectAcpBridge {
-    pub binary_path: String,
-    pub t3_code_snippet: String,
-    pub zed_snippet: String,
-    pub opencode_snippet: String,
-    pub generic_snippet: String,
-    pub clients: Vec<ConnectAcpClientStatus>,
 }
 
 /// Everything the connector hub displays, pushed by the runtime.
@@ -91,8 +89,10 @@ pub struct ConnectSnapshot {
     pub mcp_servers: Vec<ConnectMcpServer>,
     pub runtimes: Vec<(String, bool)>,
     pub project_available: bool,
-    pub acp_bridge: ConnectAcpBridge,
-    pub acp_agents: Vec<ConnectAcpAgent>,
+    /// The `meh` binary other apps are pointed at.
+    pub binary_path: String,
+    pub apps: Vec<ConnectApp>,
+    pub agents: Vec<ConnectAgent>,
     pub remotes: Vec<RemoteHostConfig>,
 }
 
@@ -103,27 +103,30 @@ pub enum ConnectMcpTarget {
     Http { url: String },
 }
 
+/// Hub tabs: tools meh uses (MCP), apps that use meh, agents meh drives (ACP), and remotes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ConnectTab {
     #[default]
     Mcp,
-    Acp,
+    Apps,
+    Agents,
     Remotes,
 }
 
 impl ConnectTab {
-    pub const ALL: [Self; 3] = [Self::Mcp, Self::Acp, Self::Remotes];
+    pub const ALL: [Self; 4] = [Self::Mcp, Self::Apps, Self::Agents, Self::Remotes];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Mcp => "Tools (MCP)",
-            Self::Acp => "ACP (T3 Code)",
+            Self::Apps => "Apps",
+            Self::Agents => "Agents (ACP)",
             Self::Remotes => "Remotes (VPS)",
         }
     }
 
     fn step(self, forward: bool) -> Self {
-        let index = self as usize + if forward { 1 } else { 2 };
+        let index = self as usize + if forward { 1 } else { Self::ALL.len() - 1 };
         Self::ALL[index % Self::ALL.len()]
     }
 }
@@ -131,7 +134,7 @@ impl ConnectTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormKind {
     McpCustom,
-    AcpAgent,
+    Agent,
     Remote,
 }
 
@@ -139,7 +142,7 @@ impl FormKind {
     pub fn labels(self) -> &'static [&'static str] {
         match self {
             Self::McpCustom => &["name", "command or URL"],
-            Self::AcpAgent => &["id", "command args"],
+            Self::Agent => &["id", "command args"],
             Self::Remote => &["id", "user@host", "port", "identity_file", "mode"],
         }
     }
@@ -185,12 +188,12 @@ pub(crate) enum ConnectConfirm {
         name: String,
         scope: ConnectScope,
     },
-    RemoveAcp {
+    RemoveAgent {
         id: String,
     },
-    InstallAcpClient {
-        client: String,
-        display_name: String,
+    /// Write (or with `remove`, delete) the Meow Harness entry in an app's settings file.
+    SetupApp {
+        app: App,
         settings_path: String,
         binary_path: String,
         remove: bool,
@@ -228,6 +231,8 @@ pub(crate) struct ConnectModalState {
     pub loaded: bool,
     /// `/connect mcp remove <name>` issued before the first snapshot arrived.
     pub awaiting_remove: Option<String>,
+    /// `/connect app setup|remove <app>` issued before the first snapshot arrived.
+    pub awaiting_app: Option<(App, bool)>,
 }
 
 /// One row of the Tools (MCP) list.
@@ -281,7 +286,8 @@ pub(crate) fn mcp_rows(snapshot: &ConnectSnapshot, scope: ConnectScope) -> Vec<M
 pub(crate) fn row_count(app: &AppState) -> usize {
     match app.connect_ui.tab {
         ConnectTab::Mcp => mcp_rows(&app.connect, app.connect_ui.scope).len(),
-        ConnectTab::Acp => app.connect.acp_agents.len() + 1,
+        ConnectTab::Apps => app.connect.apps.len(),
+        ConnectTab::Agents => app.connect.agents.len(),
         ConnectTab::Remotes => app.connect.remotes.len(),
     }
 }
@@ -327,6 +333,7 @@ pub(crate) fn open(app: &mut AppState, tab: ConnectTab) {
     ui.confirm = None;
     ui.notice = None;
     ui.awaiting_remove = None;
+    ui.awaiting_app = None;
     app.modal = ActiveModal::Connect;
     app.dashboard
         .actions
@@ -363,9 +370,8 @@ pub(crate) fn handle_key(app: &mut AppState, key: KeyCode) {
     }
 }
 
-/// Pasted text goes into the focused input, if any.
-pub(crate) fn handle_paste(app: &mut AppState, text: &str) {
-    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+/// The focused text input, if any; focusing it for an edit clears its stale error.
+pub(crate) fn text_field(app: &mut AppState) -> Option<&mut String> {
     match (&mut app.connect_ui.confirm, &mut app.connect_ui.form) {
         (
             Some(ConnectConfirm::AddPreset {
@@ -375,14 +381,14 @@ pub(crate) fn handle_paste(app: &mut AppState, text: &str) {
             }),
             _,
         ) => {
-            url.push_str(&clean);
             *error = None;
+            Some(url)
         }
         (None, Some(form)) => {
-            form.fields[form.active].push_str(&clean);
             form.error = None;
+            Some(&mut form.fields[form.active])
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -415,7 +421,8 @@ fn handle_browse_key(app: &mut AppState, key: KeyCode) {
         }
         _ => match tab {
             ConnectTab::Mcp => handle_mcp_key(app, key),
-            ConnectTab::Acp => handle_acp_key(app, key),
+            ConnectTab::Apps => handle_app_key(app, key),
+            ConnectTab::Agents => handle_agent_key(app, key),
             ConnectTab::Remotes => handle_remote_key(app, key),
         },
     }
@@ -499,64 +506,79 @@ fn start_remote_test(app: &mut AppState, id: &str) -> bool {
     true
 }
 
-/// Post the client snippets to the timeline so they can be copied from the terminal.
-fn post_snippets(app: &mut AppState) {
-    let bridge = &app.connect.acp_bridge;
-    if bridge.t3_code_snippet.is_empty()
-        && bridge.zed_snippet.is_empty()
-        && bridge.opencode_snippet.is_empty()
-    {
-        note(app, false, "ACP configuration is not loaded yet.");
-        return;
+fn binary_path(app: &AppState) -> String {
+    if app.connect.binary_path.is_empty() {
+        "meh".into()
+    } else {
+        app.connect.binary_path.clone()
     }
-    let text = format!(
-        "ACP client configuration for meh --acp\n\nT3 Code:\n{}\n\nZed:\n{}\n\nOpenCode:\n{}\n\nGeneric ACP client:\n{}",
-        bridge.t3_code_snippet, bridge.zed_snippet, bridge.opencode_snippet, bridge.generic_snippet
+}
+
+/// Post an app's setup values to the timeline so they can be copied from the terminal.
+fn post_app_setup(app: &mut AppState, target: App) {
+    let Some(entry) = app.connect.apps.iter().find(|a| a.app == target) else {
+        note(app, false, "App status is not loaded yet.");
+        return;
+    };
+    let mut text = format!(
+        "{} — {}\n{}",
+        target.display_name(),
+        target.link().label(),
+        target.summary()
     );
+    if let Some(steps) = target.manual_steps() {
+        text.push_str(&format!("\n\n{steps}"));
+    } else if let Some(path) = &entry.settings_path {
+        text.push_str(&format!("\n\nSettings file: {path}"));
+    }
+    text.push_str(&format!("\n\n{}", entry.snippet));
     app.timeline.push(TimelineEntry::System(text));
     app.scroll_offset = 0;
     note(
         app,
         true,
-        "Config snippets posted to the timeline (Esc to view).",
+        format!(
+            "{} setup posted to the timeline (Esc to view).",
+            target.display_name()
+        ),
     );
 }
 
-fn ask_acp_client_change(app: &mut AppState, client_id: &str, remove: bool) {
-    let existing = app
-        .connect
-        .acp_bridge
-        .clients
-        .iter()
-        .find(|c| c.id == client_id);
-    if remove && existing.is_some_and(|c| !c.configured) {
-        let name = existing
-            .map(|c| c.display_name.as_str())
-            .unwrap_or(client_id);
-        note(app, false, format!("{name} is not configured yet."));
+/// Enter on an app: write its settings when Meow Harness can, otherwise show the steps.
+fn set_up_app(app: &mut AppState, target: App, remove: bool) {
+    let Some(entry) = app.connect.apps.iter().find(|a| a.app == target) else {
+        note(app, false, "App status is not loaded yet.");
+        return;
+    };
+    let configured = entry.configured();
+    let Some(settings_path) = entry.settings_path.clone() else {
+        if remove {
+            note(
+                app,
+                false,
+                format!(
+                    "{} is configured in its own settings; remove Meow Harness there.",
+                    target.display_name()
+                ),
+            );
+        } else {
+            post_app_setup(app, target);
+        }
+        return;
+    };
+    if remove && !configured {
+        note(
+            app,
+            false,
+            format!("{} is not set up yet.", target.display_name()),
+        );
         return;
     }
-    let (display_name, settings_path) = match existing {
-        Some(c) => (c.display_name.clone(), c.settings_path.clone()),
-        None => match client_id {
-            "t3-code" => (
-                "T3 Code".to_string(),
-                "~/.t3/userdata/settings.json".to_string(),
-            ),
-            "zed" => ("Zed".to_string(), "~/.config/zed/settings.json".to_string()),
-            other => (other.to_string(), "settings.json".to_string()),
-        },
-    };
-    let binary_path = if app.connect.acp_bridge.binary_path.is_empty() {
-        "meh".to_string()
-    } else {
-        app.connect.acp_bridge.binary_path.clone()
-    };
+    let binary_path = binary_path(app);
     ask(
         app,
-        ConnectConfirm::InstallAcpClient {
-            client: client_id.to_string(),
-            display_name,
+        ConnectConfirm::SetupApp {
+            app: target,
             settings_path,
             binary_path,
             remove,
@@ -564,36 +586,48 @@ fn ask_acp_client_change(app: &mut AppState, client_id: &str, remove: bool) {
     );
 }
 
-fn handle_acp_key(app: &mut AppState, key: KeyCode) {
-    let selected = app.connect_ui.selected;
+fn selected_app(app: &AppState) -> Option<App> {
+    app.connect
+        .apps
+        .get(app.connect_ui.selected)
+        .map(|entry| entry.app)
+}
+
+fn handle_app_key(app: &mut AppState, key: KeyCode) {
+    let Some(target) = selected_app(app) else {
+        return;
+    };
     match key {
-        KeyCode::Char('i') => ask_acp_client_change(app, "t3-code", false),
-        KeyCode::Char('z') => ask_acp_client_change(app, "zed", false),
-        KeyCode::Char('u') => ask_acp_client_change(app, "t3-code", true),
-        KeyCode::Char('t') => {
+        KeyCode::Enter => set_up_app(app, target, false),
+        KeyCode::Char('d') => set_up_app(app, target, true),
+        KeyCode::Char('c') => post_app_setup(app, target),
+        KeyCode::Char('t') if target.link() == AppLink::Acp => {
             if !start_acp_test(app) {
-                note(app, false, "ACP handshake test is already running.");
+                note(app, false, "The meh --acp test is already running.");
             }
         }
-        KeyCode::Char('c') => post_snippets(app),
-        KeyCode::Enter if selected == 0 => post_snippets(app),
-        KeyCode::Char('n') => open_form(app, FormKind::AcpAgent),
-        KeyCode::Char('d') => {
-            let agent = selected
-                .checked_sub(1)
-                .and_then(|index| app.connect.acp_agents.get(index));
-            match agent {
-                Some(agent) => {
-                    let id = agent.id.clone();
-                    ask(app, ConnectConfirm::RemoveAcp { id });
-                }
-                None => note(
-                    app,
-                    false,
-                    "The built-in meh --acp server cannot be removed.",
-                ),
+        KeyCode::Char('t') => note(
+            app,
+            false,
+            format!(
+                "{} does not use ACP; there is no handshake to test.",
+                target.display_name()
+            ),
+        ),
+        _ => {}
+    }
+}
+
+fn handle_agent_key(app: &mut AppState, key: KeyCode) {
+    match key {
+        KeyCode::Char('n') => open_form(app, FormKind::Agent),
+        KeyCode::Char('d') => match app.connect.agents.get(app.connect_ui.selected) {
+            Some(agent) => {
+                let id = agent.id.clone();
+                ask(app, ConnectConfirm::RemoveAgent { id });
             }
-        }
+            None => note(app, false, "No agent selected."),
+        },
         _ => {}
     }
 }
@@ -760,24 +794,27 @@ fn accept_confirm(app: &mut AppState) {
                 pending,
             );
         }
-        ConnectConfirm::RemoveAcp { id } => {
+        ConnectConfirm::RemoveAgent { id } => {
             let pending = format!("Removing ACP agent {id}…");
             dispatch(app, DashboardAction::ConnectRemoveAcpAgent { id }, pending);
         }
-        ConnectConfirm::InstallAcpClient {
-            client,
-            display_name,
+        ConnectConfirm::SetupApp {
+            app: target,
             remove,
             ..
         } => {
+            let name = target.display_name();
             let pending = if remove {
-                format!("Removing Meow Harness from {display_name}…")
+                format!("Removing Meow Harness from {name}…")
             } else {
-                format!("Configuring {display_name} for meh --acp…")
+                format!("Setting up {name}…")
             };
             dispatch(
                 app,
-                DashboardAction::ConnectInstallAcpClient { client, remove },
+                DashboardAction::ConnectSetupApp {
+                    app: target,
+                    remove,
+                },
                 pending,
             );
         }
@@ -832,7 +869,7 @@ fn submit_form(app: &mut AppState) {
     };
     let result = match form.kind {
         FormKind::McpCustom => custom_mcp_action(app, &form.fields),
-        FormKind::AcpAgent => acp_agent_action(app, &form.fields),
+        FormKind::Agent => agent_action(app, &form.fields),
         FormKind::Remote => match remote_from_fields(app, &form.fields) {
             Ok(remote) if remote.access_mode == RemoteAccessMode::Allow => {
                 ask(app, ConnectConfirm::AddAllowRemote(Box::new(remote)));
@@ -906,7 +943,7 @@ fn custom_mcp_action(app: &AppState, fields: &[String]) -> FormResult {
     ))
 }
 
-fn acp_agent_action(app: &AppState, fields: &[String]) -> FormResult {
+fn agent_action(app: &AppState, fields: &[String]) -> FormResult {
     let id = fields[0].trim();
     let id_ok = !id.is_empty()
         && id.len() <= 64
@@ -917,7 +954,7 @@ fn acp_agent_action(app: &AppState, fields: &[String]) -> FormResult {
     if !id_ok {
         return Err("Id: 1-64 of A-Z a-z 0-9 _ - and not starting with -".into());
     }
-    if app.connect.acp_agents.iter().any(|agent| agent.id == id) {
+    if app.connect.agents.iter().any(|agent| agent.id == id) {
         return Err(format!("Agent '{id}' already exists; remove it first."));
     }
     let mut words = fields[1].split_whitespace().map(String::from);
@@ -1027,23 +1064,52 @@ pub(crate) fn run_slash(app: &mut AppState, raw: &str, args: &str) {
                 }
             }
         }
-        ["acp"] | ["acp", "t3-code"] => show(app, ConnectSection::Acp),
-        ["acp", "install", client] if matches!(*client, "t3-code" | "t3code" | "t3" | "zed") => {
-            let canonical = if *client == "zed" { "zed" } else { "t3-code" };
-            open(app, ConnectTab::Acp);
-            ask_acp_client_change(app, canonical, false);
+        ["app" | "apps"] | ["app" | "apps", "list"] => show(app, ConnectSection::Apps),
+        ["app" | "apps", verb @ ("setup" | "remove"), name] => {
+            let Some(target) = App::parse(name) else {
+                let known: Vec<_> = App::ALL.iter().map(|a| a.id()).collect();
+                app.timeline.push(TimelineEntry::Error(format!(
+                    "Unknown app '{name}'. Available: {}",
+                    known.join(", ")
+                )));
+                return;
+            };
+            open(app, ConnectTab::Apps);
+            app.connect_ui.selected = App::ALL.iter().position(|a| *a == target).unwrap_or(0);
+            if app.connect_ui.loaded {
+                set_up_app(app, target, *verb == "remove");
+            } else {
+                app.connect_ui.awaiting_app = Some((target, *verb == "remove"));
+                note(app, false, "Loading app status…");
+            }
         }
-        ["acp", "remove", client] if matches!(*client, "t3-code" | "t3code" | "t3" | "zed") => {
-            let canonical = if *client == "zed" { "zed" } else { "t3-code" };
-            open(app, ConnectTab::Acp);
-            ask_acp_client_change(app, canonical, true);
+        ["agent" | "agents"] | ["agent" | "agents", "list"] => show(app, ConnectSection::Agents),
+        ["agent" | "agents", "add"] => {
+            open(app, ConnectTab::Agents);
+            open_form(app, FormKind::Agent);
         }
-        ["acp", "test"] => {
+        ["agent" | "agents", "remove", id] => {
+            open(app, ConnectTab::Agents);
+            let row = app.connect.agents.iter().position(|a| a.id == *id);
+            let known = row.is_some()
+                || app
+                    .config
+                    .providers
+                    .iter()
+                    .any(|p| p.id == *id && p.kind == meh_core::ProviderKind::AcpAgent);
+            if known {
+                app.connect_ui.selected = row.unwrap_or(0);
+                ask(app, ConnectConfirm::RemoveAgent { id: (*id).into() });
+            } else {
+                note(app, false, format!("No ACP agent '{id}'."));
+            }
+        }
+        ["app" | "apps", "test"] => {
             app.timeline.push(TimelineEntry::User(raw.to_string()));
             let message = if start_acp_test(app) {
                 "Testing the meh --acp handshake…"
             } else {
-                "ACP handshake test is already running."
+                "The meh --acp test is already running."
             };
             app.timeline.push(TimelineEntry::System(message.into()));
         }
@@ -1088,6 +1154,16 @@ pub(crate) fn on_snapshot(app: &mut AppState, snapshot: ConnectSnapshot) {
         .connect_ui
         .selected
         .min(row_count(app).saturating_sub(1));
+    if let Some((target, remove)) = app.connect_ui.awaiting_app.take() {
+        let idle = app.modal == ActiveModal::Connect
+            && app.connect_ui.tab == ConnectTab::Apps
+            && app.connect_ui.form.is_none()
+            && app.connect_ui.confirm.is_none();
+        if idle {
+            app.connect_ui.notice = None;
+            set_up_app(app, target, remove);
+        }
+    }
     if let Some(name) = app.connect_ui.awaiting_remove.take() {
         let idle = app.modal == ActiveModal::Connect
             && app.connect_ui.tab == ConnectTab::Mcp

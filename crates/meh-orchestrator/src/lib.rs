@@ -3,6 +3,7 @@
 pub mod goal_driver;
 pub mod goal_store;
 pub mod ipc;
+pub mod prompt;
 pub mod remote;
 pub use remote::{
     build_ssh_args, check_read_only_command, execute_remote_command, remote_approval_preview,

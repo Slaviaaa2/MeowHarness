@@ -120,6 +120,16 @@ fn hex_label(field: &str) -> &'static str {
     }
 }
 
+/// The hex / text buffer while a free-text row is being edited.
+pub(crate) fn text_field(app: &mut AppState) -> Option<&mut String> {
+    let (tab, row) = (app.theme_slider.tab, app.theme_slider.selected_slider);
+    if !is_editing(app) || !is_text_row(tab, row) {
+        return None;
+    }
+    app.theme_error = None;
+    Some(&mut app.theme_slider.buffer)
+}
+
 fn is_editing(app: &AppState) -> bool {
     app.theme_slider.edit_original.is_some()
 }

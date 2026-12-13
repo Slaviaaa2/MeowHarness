@@ -1,5 +1,7 @@
 #[path = "acp_approval.rs"]
 mod acp_approval;
+#[path = "acp_host.rs"]
+mod acp_host;
 #[path = "cli_commands.rs"]
 mod cli_commands;
 #[path = "mcp_actions.rs"]
@@ -439,15 +441,35 @@ fn build_cli_mcp_config_json(
     serde_json::to_string(&serde_json::json!({ "mcpServers": map })).ok()
 }
 
+/// Structured progress of one turn for front-ends that render more than plain text (ACP).
+enum TurnEvent<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+    ToolStarted {
+        id: &'a str,
+        name: &'a str,
+        arguments: &'a str,
+    },
+    ToolFinished {
+        id: &'a str,
+        output: &'a str,
+        is_error: bool,
+    },
+}
+
 /// Conversation history and tool permissions for a single client session.
 struct ConversationRunner {
     cwd: std::path::PathBuf,
     effort: meh_core::ReasoningEffort,
     cli_tool_mode: meh_core::CliToolMode,
     cli_mcp_json: Option<String>,
-    history: HashMap<(String, String), Vec<meh_providers::ConversationMessage>>,
+    /// One thread for the whole session: switching provider or model keeps the context.
+    history: Vec<meh_providers::ConversationMessage>,
     engine: meh_orchestrator::tools::ToolEngine,
+    /// Project instructions and skills; sent to every provider.
     system_prompt: Option<String>,
+    /// Harness identity, environment and tool guidance; only for meh's own tool loop.
+    base_prompt: String,
     mcp: Option<McpTools>,
 }
 impl ConversationRunner {
@@ -499,9 +521,12 @@ impl ConversationRunner {
             effort: config.general.reasoning_effort,
             cli_tool_mode: config.general.cli_tool_mode,
             cli_mcp_json,
-            history: HashMap::new(),
+            history: Vec::new(),
             engine,
             system_prompt: skill_prompt(&registry, additional_roots),
+            base_prompt: meh_orchestrator::prompt::base_system_prompt(
+                &meh_orchestrator::prompt::PromptEnv::detect(cwd),
+            ),
             mcp,
         })
     }
@@ -522,12 +547,54 @@ impl ConversationRunner {
         approval_tx: Option<&Sender<TuiEvent>>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> meh_core::Result<meh_providers::CompletionResponse> {
+        self.complete_observed(adapter, model, prompt, approval_tx, cancel, &mut |_| {})
+    }
+    /// Run one turn. TUI events (activity, streamed text, approvals, secrets) go to
+    /// `approval_tx`; `observer` additionally receives structured progress.
+    fn complete_observed(
+        &mut self,
+        adapter: &dyn ProviderAdapter,
+        model: &str,
+        prompt: &str,
+        approval_tx: Option<&Sender<TuiEvent>>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        observer: &mut dyn FnMut(TurnEvent<'_>),
+    ) -> meh_core::Result<meh_providers::CompletionResponse> {
         use meh_providers::{ConversationMessage, ConversationRequest};
         let is_cancelled =
             || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
+        let observer = std::cell::RefCell::new(observer);
+        let emit = |event: TurnEvent<'_>| {
+            if !is_cancelled() {
+                (observer.borrow_mut())(event);
+            }
+        };
+        let tui = |event: TuiEvent| {
+            if !is_cancelled() {
+                if let Some(tx) = approval_tx {
+                    let _ = tx.send(event);
+                }
+            }
+        };
+        let ask = |name: &str, arguments: String| -> bool {
+            if is_cancelled() {
+                return false;
+            }
+            let Some(tx) = approval_tx else {
+                return false;
+            };
+            let (reply, rx) = mpsc::channel();
+            tx.send(TuiEvent::ToolApproval {
+                name: name.to_string(),
+                arguments,
+                reply,
+            })
+            .is_ok()
+                && rx.recv().unwrap_or(false)
+        };
         if !matches!(
             adapter.kind(),
             ProviderKind::OpenAiCompat
@@ -536,56 +603,29 @@ impl ConversationRunner {
                 | ProviderKind::Gemini
                 | ProviderKind::ChatGptOAuth
         ) {
-            if let Some(tx) = approval_tx {
-                let _ = tx.send(TuiEvent::Activity(format!(
-                    "Working ({}:{model})…",
-                    adapter.id()
-                )));
-            }
+            tui(TuiEvent::Activity(format!(
+                "Working ({}:{model})…",
+                adapter.id()
+            )));
+            // Native agents report tool use but not completion.
             let mut on_text = |delta: &str| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
-                    }
-                }
+                tui(TuiEvent::AssistantDelta(delta.to_owned()));
+                emit(TurnEvent::Text(delta));
             };
-            let mut on_status = |status: &str| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let _ = tx.send(TuiEvent::Activity(status.to_string()));
-                    }
-                }
-            };
+            let mut on_status = |status: &str| tui(TuiEvent::Activity(status.to_string()));
             let mut on_tool = |tool_name: &str, raw_args: &str| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let detail = compact_tool_detail(tool_name, raw_args);
-                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
-                            name: tool_name.to_string(),
-                            detail,
-                        }));
-                    }
-                }
+                tui(TuiEvent::Entry(TimelineEntry::ToolCall {
+                    name: tool_name.to_string(),
+                    detail: compact_tool_detail(tool_name, raw_args),
+                }));
+                emit(TurnEvent::ToolStarted {
+                    id: &format!("native-{}", uuid::Uuid::new_v4()),
+                    name: tool_name,
+                    arguments: raw_args,
+                });
             };
             let mut approve = |tool_name: &str, arguments: &str| -> bool {
-                if is_cancelled() {
-                    return false;
-                }
-                let Some(tx) = approval_tx else {
-                    return false;
-                };
-                let (reply, rx) = mpsc::channel();
-                if tx
-                    .send(TuiEvent::ToolApproval {
-                        name: tool_name.to_string(),
-                        arguments: arguments.to_string(),
-                        reply,
-                    })
-                    .is_err()
-                {
-                    return false;
-                }
-                rx.recv().unwrap_or(false)
+                ask(tool_name, arguments.to_string())
             };
             let mut ctx = meh_providers::NativeTurnContext {
                 cwd: Some(&self.cwd),
@@ -612,54 +652,25 @@ impl ConversationRunner {
             }
             return Ok(response);
         }
-        let key = (adapter.id().to_string(), model.to_string());
-        let mut messages = self.history.get(&key).cloned().unwrap_or_default();
+        let mut messages = self.history.clone();
         messages.push(ConversationMessage::User {
             text: prompt.into(),
         });
         let mut request = ConversationRequest {
             model: model.into(),
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: Some(meh_orchestrator::prompt::compose_system_prompt(
+                &self.base_prompt,
+                self.system_prompt.as_deref(),
+            )),
             messages,
         };
-        let result = meh_orchestrator::tool_loop::run_with_external_streamed_and_secrets_controlled(
-            adapter,
-            &mut request,
-            &mut self.engine,
-            16,
-            |call, args| {
-                if is_cancelled() {
-                    return false;
-                }
-                let Some(tx) = approval_tx else {
-                    return false;
-                };
-                let (reply, rx) = mpsc::channel();
+        let hooks = meh_orchestrator::tool_loop::LoopHooks {
+            approve: Box::new(|call, args| {
                 let arguments = serde_json::to_string_pretty(args)
                     .unwrap_or_else(|_| "<invalid arguments>".into());
-                if tx
-                    .send(TuiEvent::ToolApproval {
-                        name: call.name.clone(),
-                        arguments,
-                        reply,
-                    })
-                    .is_err()
-                {
-                    return false;
-                }
-                rx.recv().unwrap_or(false)
-            },
-            self.mcp
-                .as_ref()
-                .map(|m| m as &dyn meh_orchestrator::tool_loop::ExternalTools),
-            &mut |delta| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let _ = tx.send(TuiEvent::AssistantDelta(delta.to_owned()));
-                    }
-                }
-            },
-            &mut |req| {
+                ask(&call.name, arguments)
+            }),
+            on_secret: Box::new(|req| {
                 use meh_orchestrator::secrets::SecretGrant;
                 use meh_tui::SecretPromptResponse;
                 if is_cancelled() {
@@ -697,29 +708,45 @@ impl ConversationRunner {
                     }
                     SecretPromptResponse::Declined => SecretGrant::Declined,
                 }
-            },
+            }),
+            on_text: Box::new(|delta| {
+                tui(TuiEvent::AssistantDelta(delta.to_owned()));
+                emit(TurnEvent::Text(delta));
+            }),
+            on_reasoning: Box::new(|delta| emit(TurnEvent::Reasoning(delta))),
+            on_status: Box::new(|status| tui(TuiEvent::Activity(status.to_string()))),
+            on_tool_start: Box::new(|call| {
+                tui(TuiEvent::Entry(TimelineEntry::ToolCall {
+                    name: call.name.clone(),
+                    detail: compact_tool_detail(&call.name, &call.arguments),
+                }));
+                emit(TurnEvent::ToolStarted {
+                    id: &call.id,
+                    name: &call.name,
+                    arguments: &call.arguments,
+                });
+            }),
+            on_tool_end: Box::new(|call, output, is_error| {
+                emit(TurnEvent::ToolFinished {
+                    id: &call.id,
+                    output,
+                    is_error,
+                })
+            }),
             cancel,
-            &mut |status| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let _ = tx.send(TuiEvent::Activity(status.to_string()));
-                    }
-                }
-            },
-            &mut |tool_name, raw_args| {
-                if !is_cancelled() {
-                    if let Some(tx) = approval_tx {
-                        let detail = compact_tool_detail(tool_name, raw_args);
-                        let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
-                            name: tool_name.to_string(),
-                            detail,
-                        }));
-                    }
-                }
-            },
+        };
+        let result = meh_orchestrator::tool_loop::run_hooked(
+            adapter,
+            &mut request,
+            &mut self.engine,
+            meh_orchestrator::tool_loop::DEFAULT_MAX_ROUNDS,
+            self.mcp
+                .as_ref()
+                .map(|m| m as &dyn meh_orchestrator::tool_loop::ExternalTools),
+            hooks,
         );
         // Tool effects may have happened before a later provider error. Keep their results.
-        self.history.insert(key, request.messages);
+        self.history = request.messages;
         let result = result?;
         Ok(meh_providers::CompletionResponse {
             text: result.text,
@@ -2179,12 +2206,11 @@ fn dashboard_run(
             }
             Ok(DashboardAction::CompactConversation) => {
                 if let Ok(mut guard) = conversation.try_lock() {
-                    let before: usize = guard.history.values().map(Vec::len).sum();
-                    for messages in guard.history.values_mut() {
-                        *messages =
-                            dashboard_actions::compact_messages(std::mem::take(messages), 8).0;
-                    }
-                    let after: usize = guard.history.values().map(Vec::len).sum();
+                    let before = guard.history.len();
+                    guard.history =
+                        dashboard_actions::compact_messages(std::mem::take(&mut guard.history), 8)
+                            .0;
+                    let after = guard.history.len();
                     if before == after {
                         report(tx, "Nothing to compact.");
                     } else {
@@ -2505,8 +2531,8 @@ fn dashboard_run(
                     let _ = tx.send(TuiEvent::ConnectAcpTestResult(acp_bridge_test(config)));
                 });
             }
-            Ok(DashboardAction::ConnectInstallAcpClient { client, remove }) => {
-                match crate::connect_actions::install_acp_client(&client, remove) {
+            Ok(DashboardAction::ConnectSetupApp { app, remove }) => {
+                match crate::connect_actions::setup_app(app, remove) {
                     Ok(message) => connect_notice(tx, true, message),
                     Err(error) => connect_notice(
                         tx,
@@ -2635,38 +2661,69 @@ pub fn record_external_ticket(
     Ok(())
 }
 
+/// How long `meh --acp` waits for providers to list their models before falling back to
+/// the built-in catalog for the slow ones.
+const ACP_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+
 struct AcpSession {
     cwd: std::path::PathBuf,
     additional_roots: Vec<std::path::PathBuf>,
     client_servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
     approval: Arc<acp_approval::SessionPermissionHandler>,
-    provider_id: String,
-    adapter: Adapter,
+    provider: ProviderConfig,
     model: String,
+    effort: meh_core::ReasoningEffort,
+    /// Built on the first prompt for `provider` and dropped when the selection moves to
+    /// another provider, so clients can browse models without starting anything.
+    adapter: Option<Adapter>,
     conversation: ConversationRunner,
+    /// Whether `conversation` hands MCP servers to a nested ACP agent instead of running them.
+    nested: bool,
 }
 
-#[derive(Clone)]
-struct AcpModelEntry {
-    provider_id: String,
-    provider_name: String,
-    info: meh_core::ModelInfo,
+impl AcpSession {
+    fn ensure_adapter(&mut self, config: &AppConfig) -> anyhow::Result<&Adapter> {
+        if self.adapter.is_none() {
+            let nested = self.provider.kind == ProviderKind::AcpAgent;
+            let servers = if nested || nested != self.nested {
+                Some(merged_mcp_servers(&self.cwd, self.client_servers.clone())?)
+            } else {
+                None
+            };
+            if nested != self.nested {
+                let history = std::mem::take(&mut self.conversation.history);
+                self.conversation = ConversationRunner::new_with_resolved_mcp(
+                    config,
+                    &self.cwd,
+                    &self.additional_roots,
+                    if nested { None } else { servers.clone() },
+                )?;
+                self.conversation.history = history;
+                self.nested = nested;
+            }
+            let adapter = Adapter::new_with_permissions_at(
+                self.provider.clone(),
+                self.approval.clone(),
+                &self.cwd,
+                servers.filter(|_| nested).map(to_acp_mcp_servers),
+                &self.additional_roots,
+            )?;
+            adapter.adapter().set_effort(self.effort);
+            self.adapter = Some(adapter);
+        }
+        Ok(self.adapter.as_ref().expect("adapter was just built"))
+    }
 }
 
 struct ProtocolHost {
     config: AppConfig,
     sessions: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<AcpSession>>>>,
-    cached_models: std::sync::Mutex<Option<Vec<AcpModelEntry>>>,
+    cached_models: std::sync::Mutex<Option<Vec<acp_host::ModelEntry>>>,
     mcp_policy: mcp_actions::Policy,
 }
 impl ProtocolHost {
     fn new(config: AppConfig) -> Self {
-        Self {
-            config,
-            sessions: Default::default(),
-            cached_models: Default::default(),
-            mcp_policy: mcp_actions::Policy::default(),
-        }
+        Self::with_mcp_policy(config, mcp_actions::Policy::default())
     }
     fn with_mcp_policy(config: AppConfig, policy: mcp_actions::Policy) -> Self {
         Self {
@@ -2675,6 +2732,15 @@ impl ProtocolHost {
             cached_models: Default::default(),
             mcp_policy: policy,
         }
+    }
+
+    fn session(&self, id: &str) -> anyhow::Result<Arc<std::sync::Mutex<AcpSession>>> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown session"))
     }
 
     fn resolve_initial_model(&self) -> anyhow::Result<(meh_core::ProviderConfig, String)> {
@@ -2715,53 +2781,67 @@ impl ProtocolHost {
         Ok((cfg.clone(), model))
     }
 
-    fn discover_models(&self) -> Vec<AcpModelEntry> {
+    /// Models of every enabled provider, listed in parallel. A provider that does not answer
+    /// within [`ACP_MODEL_DISCOVERY_TIMEOUT`] (or fails) contributes its built-in catalog.
+    fn discover_models(&self) -> Vec<acp_host::ModelEntry> {
         if let Ok(guard) = self.cached_models.lock() {
             if let Some(cached) = guard.as_ref() {
                 return cached.clone();
             }
         }
-        let config = self.config.clone();
-        // Blocking HTTP model discovery must run outside the async ACP runtime.
-        let discovered = std::thread::spawn(move || {
-            let mut entries = Vec::new();
-            for provider in config.providers.iter().filter(|p| p.enabled) {
-                let mut models = Adapter::new(provider.clone())
+        let providers: Vec<ProviderConfig> = self
+            .config
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        for (index, provider) in providers.iter().cloned().enumerate() {
+            let tx = tx.clone();
+            // Detached: a hung endpoint must not hold up session creation.
+            thread::spawn(move || {
+                let listed = Adapter::new(provider)
                     .ok()
                     .and_then(|adapter| adapter.adapter().list_models().ok())
-                    .filter(|list| !list.is_empty())
-                    .map(|list| {
-                        list.into_iter()
-                            .map(meh_core::enrich_model_info)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_else(|| meh_core::default_models_for_kind(provider.kind));
-                if let Some(default_id) = provider
-                    .default_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                {
-                    if !models.iter().any(|m| m.id == default_id) {
-                        models.insert(0, meh_core::model_info(default_id));
-                    }
-                }
-                for info in models {
-                    entries.push(AcpModelEntry {
-                        provider_id: provider.id.clone(),
-                        provider_name: provider.display_name.clone(),
-                        info,
-                    });
+                    .filter(|list| !list.is_empty());
+                let _ = tx.send((index, listed));
+            });
+        }
+        drop(tx);
+        let mut listed: Vec<Option<Vec<meh_core::ModelInfo>>> = vec![None; providers.len()];
+        let deadline = std::time::Instant::now() + ACP_MODEL_DISCOVERY_TIMEOUT;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok((index, models)) => listed[index] = models,
+                Err(_) => break,
+            }
+        }
+        let mut entries = Vec::new();
+        for (provider, listed) in providers.iter().zip(listed) {
+            let mut models: Vec<meh_core::ModelInfo> = match listed {
+                Some(list) => list.into_iter().map(meh_core::enrich_model_info).collect(),
+                None => meh_core::default_models_for_kind(provider.kind),
+            };
+            if let Some(default_id) = provider
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                if !models.iter().any(|m| m.id == default_id) {
+                    models.insert(0, meh_core::model_info(default_id));
                 }
             }
-            entries
-        })
-        .join()
-        .unwrap_or_default();
-        if let Ok(mut guard) = self.cached_models.lock() {
-            *guard = Some(discovered.clone());
+            entries.extend(models.into_iter().map(|info| acp_host::ModelEntry {
+                provider_id: provider.id.clone(),
+                info,
+            }));
         }
-        discovered
+        if let Ok(mut guard) = self.cached_models.lock() {
+            *guard = Some(entries.clone());
+        }
+        entries
     }
 
     fn build_config_options(
@@ -2773,52 +2853,32 @@ impl ProtocolHost {
         use agent_client_protocol::v1::schema::{
             SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
         };
-        let current_ref = meh_core::format_model_ref(current_provider_id, current_model_id);
-        let mut seen = std::collections::HashSet::new();
-        let mut options = Vec::new();
-
-        let format_option = |provider_id: &str, provider_name: &str, info: &meh_core::ModelInfo| {
-            let value = meh_core::format_model_ref(provider_id, &info.id);
-            let label = match info.display_name.as_deref() {
-                Some(name) => format!("{name} ({provider_name})"),
-                None => format!("{} ({provider_name})", info.id),
-            };
-            let mut details = vec![value.clone()];
-            if let Some(ctx) = info.context_window {
-                details.push(format!("{} ctx", meh_core::format_context_window(ctx)));
-            }
-            if let Some(pricing) = info.pricing {
-                details.push(pricing.compact_label());
-            }
-            if let Some(summary) = info.summary.as_deref() {
-                details.push(summary.to_string());
-            }
-            SessionConfigSelectOption::new(value, label).description(details.join(" · "))
-        };
-
-        for entry in self.discover_models() {
-            let value = meh_core::format_model_ref(&entry.provider_id, &entry.info.id);
-            if seen.insert(value) {
-                options.push(format_option(
-                    &entry.provider_id,
-                    &entry.provider_name,
-                    &entry.info,
-                ));
-            }
+        let mut entries = self.discover_models();
+        let providers: Vec<(String, String, Option<String>)> = self
+            .config
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.display_name.clone(),
+                    p.default_model.clone(),
+                )
+            })
+            .collect();
+        let listed = entries
+            .iter()
+            .any(|e| e.provider_id == current_provider_id && e.info.id == current_model_id);
+        if !listed && providers.iter().any(|(id, ..)| id == current_provider_id) {
+            entries.push(acp_host::ModelEntry {
+                provider_id: current_provider_id.to_string(),
+                info: meh_core::model_info(current_model_id),
+            });
         }
-        if !seen.contains(&current_ref) {
-            let provider_name = self
-                .config
-                .providers
-                .iter()
-                .find(|p| p.id == current_provider_id)
-                .map(|p| p.display_name.as_str())
-                .unwrap_or(current_provider_id);
-            let info = meh_core::model_info(current_model_id);
-            options.insert(0, format_option(current_provider_id, provider_name, &info));
-        }
-
-        if options.is_empty() {
+        let groups =
+            acp_host::model_groups(&entries, &providers, current_provider_id, current_model_id);
+        if groups.is_empty() {
             return Vec::new();
         }
         let effort_options: Vec<SessionConfigSelectOption> = meh_core::ReasoningEffort::ALL
@@ -2828,14 +2888,23 @@ impl ProtocolHost {
                     .description(e.description())
             })
             .collect();
-        let current_effort = current_effort.canonical_name();
         vec![
-            SessionConfigOption::select("model", "Model", current_ref, options)
-                .category(SessionConfigOptionCategory::Model)
-                .description("Active provider and model routed by Meow Harness"),
-            SessionConfigOption::select("effort", "Effort", current_effort, effort_options)
-                .category(SessionConfigOptionCategory::ThoughtLevel)
-                .description("Reasoning / thinking effort level"),
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                meh_core::format_model_ref(current_provider_id, current_model_id),
+                groups,
+            )
+            .category(SessionConfigOptionCategory::Model)
+            .description("Provider and model routed by Meow Harness"),
+            SessionConfigOption::select(
+                "effort",
+                "Effort",
+                current_effort.canonical_name(),
+                effort_options,
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel)
+            .description("Reasoning / thinking effort level"),
         ]
     }
 }
@@ -2912,39 +2981,33 @@ impl meh_protocol::acp::Backend for ProtocolHost {
                 additional_roots.push(root);
             }
         }
-        let (cfg, model) = self.resolve_initial_model()?;
+        let (provider, model) = self.resolve_initial_model()?;
         let config = self.config.clone();
-        // Blocking clients and MCP startup must be created outside the async ACP runtime.
+        // MCP clients start their own runtimes, so they cannot be created on a thread that
+        // already belongs to the ACP runtime.
         let session = std::thread::spawn(move || -> anyhow::Result<AcpSession> {
             let approval = Arc::new(acp_approval::SessionPermissionHandler::new(
                 config.effective_permissions().acp_decision() == meh_core::PermissionDecision::Deny,
             ));
+            let nested = provider.kind == ProviderKind::AcpAgent;
             let servers = merged_mcp_servers(&cwd, client_servers.clone())?;
-            let nested = cfg.kind == ProviderKind::AcpAgent;
-            let nested_servers = nested.then(|| to_acp_mcp_servers(servers.clone()));
             let conversation = ConversationRunner::new_with_resolved_mcp(
                 &config,
                 &cwd,
                 &additional_roots,
                 if nested { None } else { Some(servers) },
             )?;
-            let provider_id = cfg.id.clone();
-            let adapter = Adapter::new_with_permissions_at(
-                cfg,
-                approval.clone(),
-                &cwd,
-                nested_servers,
-                &additional_roots,
-            )?;
             Ok(AcpSession {
                 cwd,
                 additional_roots,
                 client_servers,
                 approval,
-                provider_id,
-                adapter,
+                effort: conversation.effort,
+                provider,
                 model,
+                adapter: None,
                 conversation,
+                nested,
             })
         })
         .join()
@@ -2960,20 +3023,11 @@ impl meh_protocol::acp::Backend for ProtocolHost {
         &self,
         session_id: &str,
     ) -> Vec<agent_client_protocol::v1::schema::SessionConfigOption> {
-        let session = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|map| map.get(session_id).cloned());
-        let Some(session) = session else {
+        let Ok(session) = self.session(session_id) else {
             return Vec::new();
         };
         let (provider_id, model, effort) = match session.lock() {
-            Ok(guard) => (
-                guard.provider_id.clone(),
-                guard.model.clone(),
-                guard.conversation.effort,
-            ),
+            Ok(guard) => (guard.provider.id.clone(), guard.model.clone(), guard.effort),
             Err(_) => return Vec::new(),
         };
         self.build_config_options(&provider_id, &model, effort)
@@ -2982,7 +3036,6 @@ impl meh_protocol::acp::Backend for ProtocolHost {
         &self,
         request: agent_client_protocol::v1::schema::SetSessionConfigOptionRequest,
     ) -> anyhow::Result<Vec<agent_client_protocol::v1::schema::SessionConfigOption>> {
-        let session_id = request.session_id.to_string();
         let config_id = request.config_id.to_string();
         if config_id != "model" && config_id != "effort" {
             anyhow::bail!("unsupported session config option '{config_id}'");
@@ -2992,123 +3045,87 @@ impl meh_protocol::acp::Backend for ProtocolHost {
             .as_value_id()
             .ok_or_else(|| anyhow::anyhow!("config option '{config_id}' expects a string value"))?
             .to_string();
-        let session = self
-            .sessions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
-        if config_id == "effort" {
-            let effort = meh_core::ReasoningEffort::parse(&raw_value)
-                .ok_or_else(|| anyhow::anyhow!("invalid effort level '{raw_value}'"))?;
-            let mut guard = session
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
-            guard.conversation.effort = effort;
-            guard.adapter.adapter().set_effort(effort);
-            let current_provider = guard.provider_id.clone();
-            let current_model = guard.model.clone();
-            drop(guard);
-            return Ok(self.build_config_options(&current_provider, &current_model, effort));
-        }
-        let enabled_ids: Vec<&str> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id.as_str())
-            .collect();
+        let session = self.session(&request.session_id.to_string())?;
         let mut guard = session
             .lock()
             .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
-        let resolved =
-            meh_core::ModelRef::resolve(&raw_value, &enabled_ids, Some(&guard.provider_id))
-                .ok_or_else(|| anyhow::anyhow!("invalid model selection '{raw_value}'"))?;
-        let target_cfg = self
-            .config
-            .providers
-            .iter()
-            .find(|p| p.id == resolved.provider_id && p.enabled)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "provider '{}' is unavailable or disabled",
-                    resolved.provider_id
-                )
-            })?;
-        let current_effort = guard.conversation.effort;
-        if guard.provider_id != target_cfg.id {
-            let servers = merged_mcp_servers(&guard.cwd, guard.client_servers.clone())?;
-            let nested = target_cfg.kind == ProviderKind::AcpAgent;
-            let nested_servers = nested.then(|| to_acp_mcp_servers(servers.clone()));
-            let mut conversation = ConversationRunner::new_with_resolved_mcp(
-                &self.config,
-                &guard.cwd,
-                &guard.additional_roots,
-                if nested { None } else { Some(servers) },
-            )?;
-            conversation.effort = current_effort;
-            let adapter = Adapter::new_with_permissions_at(
-                target_cfg.clone(),
-                guard.approval.clone(),
-                &guard.cwd,
-                nested_servers,
-                &guard.additional_roots,
-            )?;
-            adapter.adapter().set_effort(current_effort);
-            guard.provider_id = target_cfg.id;
-            guard.adapter = adapter;
-            guard.conversation = conversation;
+        if config_id == "effort" {
+            let effort = meh_core::ReasoningEffort::parse(&raw_value)
+                .ok_or_else(|| anyhow::anyhow!("invalid effort level '{raw_value}'"))?;
+            guard.effort = effort;
+            if let Some(adapter) = &guard.adapter {
+                adapter.adapter().set_effort(effort);
+            }
+        } else {
+            let enabled_ids: Vec<&str> = self
+                .config
+                .providers
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id.as_str())
+                .collect();
+            let resolved =
+                meh_core::ModelRef::resolve(&raw_value, &enabled_ids, Some(&guard.provider.id))
+                    .ok_or_else(|| anyhow::anyhow!("invalid model selection '{raw_value}'"))?;
+            let target = self
+                .config
+                .providers
+                .iter()
+                .find(|p| p.id == resolved.provider_id && p.enabled)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "provider '{}' is unavailable or disabled",
+                        resolved.provider_id
+                    )
+                })?;
+            // Switching is just a selection; the adapter is rebuilt on the next prompt and the
+            // conversation history carries over.
+            if guard.provider.id != target.id {
+                guard.provider = target;
+                guard.adapter = None;
+            }
+            guard.model = resolved.model_id;
         }
-        guard.model = resolved.model_id;
-        let current_provider = guard.provider_id.clone();
-        let current_model = guard.model.clone();
+        let (provider_id, model, effort) =
+            (guard.provider.id.clone(), guard.model.clone(), guard.effort);
         drop(guard);
-        Ok(self.build_config_options(&current_provider, &current_model, current_effort))
+        Ok(self.build_config_options(&provider_id, &model, effort))
     }
     fn prompt(
         &self,
         request: agent_client_protocol::v1::schema::PromptRequest,
-    ) -> anyhow::Result<String> {
-        self.prompt_with_approval(request, Arc::new(|_, _| false))
-    }
-    fn prompt_with_approval(
-        &self,
-        request: agent_client_protocol::v1::schema::PromptRequest,
-        approve: meh_protocol::acp::ApprovalHandler,
-    ) -> anyhow::Result<String> {
-        use agent_client_protocol::v1::schema::ContentBlock;
-        let session = self
-            .sessions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
-            .get(&request.session_id.to_string())
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
-        let mut text = Vec::new();
-        for block in request.prompt {
-            match block {
-                ContentBlock::Text(t) => text.push(t.text),
-                _ => anyhow::bail!("only text prompt content is supported"),
-            }
-        }
-        std::thread::spawn(move || -> anyhow::Result<String> {
-            let mut session = session
+        turn: meh_protocol::acp::PromptTurn,
+    ) -> anyhow::Result<agent_client_protocol::v1::schema::StopReason> {
+        use agent_client_protocol::v1::schema::StopReason;
+        let session = self.session(&request.session_id.to_string())?;
+        let text = acp_host::prompt_text(request.prompt)?;
+        let config = self.config.clone();
+        std::thread::spawn(move || -> anyhow::Result<StopReason> {
+            let mut guard = session
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
-            let AcpSession {
-                approval,
-                adapter,
-                model,
-                conversation,
-                ..
-            } = &mut *session;
-            let _approval_guard = approval.enter(approve.clone())?;
-            // The conversation worker uses the same one-time approval channel as the TUI.
-            // Translate those requests into ACP without allowing persistent grants.
+            guard.ensure_adapter(&config)?;
+            let cancel = turn.cancel_flag();
+            // An approval raised while a tool runs is attached to that tool's card.
+            let current_tool: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+            let approve: meh_protocol::acp::ApprovalHandler = {
+                let turn = turn.clone();
+                let current_tool = current_tool.clone();
+                Arc::new(move |title: String, arguments: String| {
+                    let id = current_tool
+                        .lock()
+                        .ok()
+                        .and_then(|current| current.clone())
+                        .unwrap_or_else(|| format!("meh-approval-{}", uuid::Uuid::new_v4()));
+                    turn.request_permission(acp_host::permission_request(&id, &title, &arguments))
+                })
+            };
+            let session = &mut *guard;
+            let _approval_guard = session.approval.enter(approve.clone())?;
+            // The conversation raises approvals as TUI events; answer them through ACP.
             let (events, rx) = mpsc::channel();
-            let bridge = std::thread::spawn(move || {
+            let bridge = thread::spawn(move || {
                 while let Ok(event) = rx.recv() {
                     if let TuiEvent::ToolApproval {
                         name,
@@ -3116,17 +3133,73 @@ impl meh_protocol::acp::Backend for ProtocolHost {
                         reply,
                     } = event
                     {
-                        let _ = reply.send(approve(name, arguments));
+                        let _ = reply.send(approve(
+                            acp_host::approval_title(&name, &arguments),
+                            arguments,
+                        ));
                     }
                 }
             });
-            let result =
-                conversation.complete(adapter.adapter(), model, &text.join("\n"), Some(&events));
+            let AcpSession {
+                cwd,
+                adapter,
+                model,
+                effort,
+                conversation,
+                ..
+            } = session;
+            conversation.effort = *effort;
+            let adapter = adapter.as_ref().expect("adapter ensured above");
+            let mut open_tools: Vec<String> = Vec::new();
+            let result = {
+                let mut observer = |event: TurnEvent<'_>| match event {
+                    TurnEvent::Text(text) => turn.message_chunk(text),
+                    TurnEvent::Reasoning(text) => turn.thought_chunk(text),
+                    TurnEvent::ToolStarted {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        if let Ok(mut current) = current_tool.lock() {
+                            *current = Some(id.to_string());
+                        }
+                        open_tools.push(id.to_string());
+                        turn.send(acp_host::tool_started(id, name, arguments, cwd));
+                    }
+                    TurnEvent::ToolFinished {
+                        id,
+                        output,
+                        is_error,
+                    } => {
+                        if let Ok(mut current) = current_tool.lock() {
+                            *current = None;
+                        }
+                        open_tools.retain(|open| open != id);
+                        turn.send(acp_host::tool_finished(id, output, is_error));
+                    }
+                };
+                conversation.complete_observed(
+                    adapter.adapter(),
+                    model,
+                    &text,
+                    Some(&events),
+                    Some(&cancel),
+                    &mut observer,
+                )
+            };
             drop(events);
             bridge
                 .join()
                 .map_err(|_| anyhow::anyhow!("approval worker failed"))?;
-            Ok(result?.text)
+            let cancelled = turn.is_cancelled() || matches!(result, Err(MehError::Interrupted));
+            for id in open_tools {
+                turn.send(acp_host::tool_closed(&id, cancelled));
+            }
+            match result {
+                Ok(_) => Ok(StopReason::EndTurn),
+                Err(_) if cancelled => Ok(StopReason::Cancelled),
+                Err(error) => Err(error.into()),
+            }
         })
         .join()
         .map_err(|_| anyhow::anyhow!("provider worker failed"))?
@@ -3798,9 +3871,26 @@ mod tests {
         ));
     }
     use agent_client_protocol::v1::schema::{
-        ContentBlock, NewSessionRequest, PromptRequest, TextContent,
+        ContentBlock, NewSessionRequest, PromptRequest, SessionUpdate, StopReason, TextContent,
+        ToolCallStatus, ToolCallUpdate,
     };
     use meh_protocol::acp::Backend;
+
+    /// Run one ACP turn without a connection; returns the stop reason and every update.
+    fn acp_turn(
+        host: &ProtocolHost,
+        request: PromptRequest,
+        decide: impl Fn(&ToolCallUpdate) -> bool + Send + 'static,
+    ) -> (anyhow::Result<StopReason>, Vec<SessionUpdate>) {
+        meh_protocol::acp::run_local_turn(decide, |turn| host.prompt(request, turn))
+    }
+
+    /// Answer text of a turn that must end normally without asking for permission.
+    fn acp_answer(host: &ProtocolHost, request: PromptRequest) -> String {
+        let (stop, updates) = acp_turn(host, request, |_| panic!("unexpected permission request"));
+        assert_eq!(stop.unwrap(), StopReason::EndTurn);
+        meh_protocol::acp::agent_text(&updates)
+    }
     #[test]
     #[cfg(unix)]
     fn acp_routes_text_to_configured_provider_and_rejects_unknown_session() {
@@ -3833,12 +3923,14 @@ mod tests {
             ]))
             .is_err());
         let request = || vec![ContentBlock::Text(TextContent::new("hello"))];
-        assert!(host
-            .prompt(PromptRequest::new("unknown", request()))
-            .is_err());
+        assert!(
+            acp_turn(&host, PromptRequest::new("unknown", request()), |_| false)
+                .0
+                .is_err()
+        );
         let id = host.new_session(NewSessionRequest::new("/tmp")).unwrap();
         assert_eq!(
-            host.prompt(PromptRequest::new(id, request())).unwrap(),
+            acp_answer(&host, PromptRequest::new(id, request())),
             "hello"
         );
     }
@@ -4065,19 +4157,43 @@ for line in sys.stdin:
                 .unwrap();
             let count = Arc::new(AtomicUsize::new(0));
             let called = count.clone();
-            let response = host
-                .prompt_with_approval(
-                    PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
-                    Arc::new(move |name, args| {
-                        assert_eq!(name, "write_file");
-                        assert!(args.contains("result"));
-                        called.fetch_add(1, Ordering::SeqCst);
-                        allowed
-                    }),
-                )
-                .unwrap();
-            assert_eq!(response, "done");
+            let (stop, updates) = acp_turn(
+                &host,
+                PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
+                move |update| {
+                    // The approval is attached to the running tool's card.
+                    assert_eq!(update.tool_call_id.to_string(), "call-1");
+                    assert_eq!(update.fields.title.as_deref(), Some("write_file: result"));
+                    assert_eq!(update.fields.raw_input.as_ref().unwrap()["path"], "result");
+                    called.fetch_add(1, Ordering::SeqCst);
+                    allowed
+                },
+            );
+            assert_eq!(stop.unwrap(), StopReason::EndTurn);
+            assert_eq!(meh_protocol::acp::agent_text(&updates), "done");
             assert_eq!(count.load(Ordering::SeqCst), 1);
+            let started = updates.iter().any(|u| {
+                matches!(u, SessionUpdate::ToolCall(call)
+                    if call.tool_call_id.to_string() == "call-1"
+                        && call.status == ToolCallStatus::InProgress)
+            });
+            let finished = updates.iter().find_map(|u| match u {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id.to_string() == "call-1" =>
+                {
+                    update.fields.status
+                }
+                _ => None,
+            });
+            assert!(started);
+            assert_eq!(
+                finished,
+                Some(if allowed {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                })
+            );
             assert_eq!(dir.path().join("result").exists(), allowed);
             server.join().unwrap();
         }
@@ -4181,18 +4297,24 @@ for line in sys.stdin:
                 .unwrap();
             let count = Arc::new(AtomicUsize::new(0));
             let called = count.clone();
-            let output = host
-                .prompt_with_approval(
-                    PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
-                    Arc::new(move |name, args| {
-                        assert_eq!(name, "Write nested file");
-                        assert!(args.contains("result"));
-                        called.fetch_add(1, Ordering::SeqCst);
-                        allow
-                    }),
-                )
-                .unwrap();
-            assert_eq!(output, expected);
+            let (stop, updates) = acp_turn(
+                &host,
+                PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
+                move |update| {
+                    assert_eq!(update.fields.title.as_deref(), Some("Write nested file"));
+                    assert!(update
+                        .fields
+                        .raw_input
+                        .as_ref()
+                        .unwrap()
+                        .to_string()
+                        .contains("result"));
+                    called.fetch_add(1, Ordering::SeqCst);
+                    allow
+                },
+            );
+            assert_eq!(stop.unwrap(), StopReason::EndTurn);
+            assert_eq!(meh_protocol::acp::agent_text(&updates), expected);
             assert_eq!(count.load(Ordering::SeqCst), usize::from(mode == "ask"));
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("nested-cwd")).unwrap(),
@@ -4330,12 +4452,9 @@ for line in sys.stdin:
                 vec![ContentBlock::Text(TextContent::new(text))],
             )
         };
-        assert_eq!(host.prompt(prompt(&first, "first")).unwrap(), "answer");
-        assert_eq!(host.prompt(prompt(&first, "second")).unwrap(), "answer");
-        assert_eq!(
-            host.prompt(prompt(&second, "independent")).unwrap(),
-            "answer"
-        );
+        assert_eq!(acp_answer(&host, prompt(&first, "first")), "answer");
+        assert_eq!(acp_answer(&host, prompt(&first, "second")), "answer");
+        assert_eq!(acp_answer(&host, prompt(&second, "independent")), "answer");
         let requests = server.join().unwrap();
         assert!(requests[0]["messages"][0]["content"]
             .as_str()
@@ -4791,15 +4910,14 @@ for line in sys.stdin:
             panic!("expected model select option");
         };
         assert_eq!(select.current_value.to_string(), "p1:claude-opus-5-5");
-        let SessionConfigSelectOptions::Ungrouped(items) = &select.options else {
-            panic!("expected ungrouped options");
+        // One group per provider, so clients show every provider, not just the first.
+        let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
+            panic!("expected provider-grouped options");
         };
-        assert!(items
-            .iter()
-            .any(|o| o.value.to_string() == "p1:claude-opus-5-5"));
-        assert!(items
-            .iter()
-            .any(|o| o.value.to_string() == "p2:gpt-6.2-sol"));
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Provider One", "Provider Two"]);
+        assert_eq!(groups[0].options[0].value.to_string(), "p1:claude-opus-5-5");
+        assert_eq!(groups[1].options[0].value.to_string(), "p2:gpt-6.2-sol");
 
         let updated = host
             .set_session_config_option(SetSessionConfigOptionRequest::new(
@@ -4812,6 +4930,13 @@ for line in sys.stdin:
             panic!("expected model select option");
         };
         assert_eq!(updated_select.current_value.to_string(), "p2:gpt-6.2-sol");
+        {
+            // Selecting a model is cheap: nothing is started until the next prompt.
+            let session = host.session(&session_id).unwrap();
+            let session = session.lock().unwrap();
+            assert_eq!(session.provider.id, "p2");
+            assert!(session.adapter.is_none());
+        }
 
         let effort_updated = host
             .set_session_config_option(SetSessionConfigOptionRequest::new(

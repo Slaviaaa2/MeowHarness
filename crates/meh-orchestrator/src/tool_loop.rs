@@ -4,7 +4,9 @@ use crate::{
     tools::{definitions, PermissionDecision, ToolEngine},
 };
 use meh_core::{validate_secret_name, MehError, Result, SecretDelivery, SecretScope, TokenUsage};
-use meh_providers::{ConversationMessage, ConversationRequest, ProviderAdapter, ToolCall};
+use meh_providers::{
+    ConversationMessage, ConversationRequest, ProviderAdapter, StreamDelta, ToolCall,
+};
 
 /// External tool client retained for the duration of a conversation.
 pub trait ExternalTools {
@@ -19,14 +21,59 @@ pub struct ToolLoopResult {
     pub messages: Vec<ConversationMessage>,
 }
 
+/// Model round-trips allowed in one user turn before the loop stops and hands control back.
+/// Real coding tasks routinely need dozens of read/edit/test rounds.
+pub const DEFAULT_MAX_ROUNDS: usize = 100;
+
+/// `(call, parsed arguments) -> allowed`.
+pub type ApproveHook<'a> = Box<dyn FnMut(&ToolCall, &serde_json::Value) -> bool + 'a>;
+/// `(call, output, is_error)`.
+pub type ToolEndHook<'a> = Box<dyn FnMut(&ToolCall, &str, bool) + 'a>;
+
+/// Host callbacks for one tool-loop run. The defaults deny approvals and secrets and ignore
+/// every notification, so callers only set what they handle.
+pub struct LoopHooks<'a> {
+    /// Interactive decision for `Ask` permissions; `false` denies the call.
+    pub approve: ApproveHook<'a>,
+    /// Zero-exposure `request_secret` handling.
+    pub on_secret: Box<dyn FnMut(&SecretPromptRequest) -> SecretGrant + 'a>,
+    /// Streamed answer text.
+    pub on_text: Box<dyn FnMut(&str) + 'a>,
+    /// Streamed model reasoning, when the provider exposes it.
+    pub on_reasoning: Box<dyn FnMut(&str) + 'a>,
+    /// Short human-readable progress ("Thinking…", "Running tool: grep").
+    pub on_status: Box<dyn FnMut(&str) + 'a>,
+    /// A tool call is about to be checked and run (arguments exactly as the model sent them).
+    pub on_tool_start: Box<dyn FnMut(&ToolCall) + 'a>,
+    /// A tool call finished.
+    pub on_tool_end: ToolEndHook<'a>,
+    /// Cooperative cancellation, checked between model and tool steps.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl Default for LoopHooks<'_> {
+    fn default() -> Self {
+        Self {
+            approve: Box::new(|_, _| false),
+            on_secret: Box::new(|_| SecretGrant::Declined),
+            on_text: Box::new(|_| {}),
+            on_reasoning: Box::new(|_| {}),
+            on_status: Box::new(|_| {}),
+            on_tool_start: Box::new(|_| {}),
+            on_tool_end: Box::new(|_, _, _| {}),
+            cancel: None,
+        }
+    }
+}
+
 pub fn run(
     adapter: &dyn ProviderAdapter,
     mut request: ConversationRequest,
     engine: &mut ToolEngine,
     max_turns: usize,
-    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
 ) -> Result<ToolLoopResult> {
-    run_with_transcript(adapter, &mut request, engine, max_turns, &mut approve)
+    run_with_transcript(adapter, &mut request, engine, max_turns, approve)
 }
 
 /// Preserve the conversation even if a later provider call or turn limit fails.
@@ -35,9 +82,9 @@ pub fn run_with_transcript(
     request: &mut ConversationRequest,
     engine: &mut ToolEngine,
     max_turns: usize,
-    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
 ) -> Result<ToolLoopResult> {
-    run_with_external(adapter, request, engine, max_turns, &mut approve, None)
+    run_with_external(adapter, request, engine, max_turns, approve, None)
 }
 
 pub fn run_with_external(
@@ -45,7 +92,7 @@ pub fn run_with_external(
     request: &mut ConversationRequest,
     engine: &mut ToolEngine,
     max_turns: usize,
-    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
     external: Option<&dyn ExternalTools>,
 ) -> Result<ToolLoopResult> {
     run_with_external_streamed(
@@ -53,7 +100,7 @@ pub fn run_with_external(
         request,
         engine,
         max_turns,
-        &mut approve,
+        approve,
         external,
         &mut |_| {},
     )
@@ -93,163 +140,185 @@ pub fn run_with_external_streamed_and_secrets(
     on_text: &mut dyn FnMut(&str),
     on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
 ) -> Result<ToolLoopResult> {
-    run_with_external_streamed_and_secrets_controlled(
+    run_hooked(
         adapter,
         request,
         engine,
         max_turns,
-        approve,
         external,
-        on_text,
-        on_secret,
-        None,
-        &mut |_| {},
-        &mut |_, _| {},
+        LoopHooks {
+            approve: Box::new(approve),
+            on_secret: Box::new(on_secret),
+            on_text: Box::new(on_text),
+            ..LoopHooks::default()
+        },
     )
 }
 
-/// Full-featured tool loop with cooperative cancellation, live status updates, and tool-call callbacks.
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_external_streamed_and_secrets_controlled(
+/// Parse a model-supplied argument string. Invalid input is reported back to the model as a
+/// tool error, and the stored call is normalized to `{}` so later requests stay valid.
+fn parse_arguments(call: &mut ToolCall) -> std::result::Result<serde_json::Value, String> {
+    let problem = match serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        Ok(value) if value.is_object() => return Ok(value),
+        Ok(_) => "tool arguments must be a JSON object".to_string(),
+        Err(error) => format!("tool arguments are not valid JSON ({error})"),
+    };
+    let received: String = call.arguments.chars().take(200).collect();
+    call.arguments = "{}".into();
+    Err(format!("{problem}; received: {received}"))
+}
+
+/// Full tool loop: streams text and reasoning, executes tool calls under the engine's
+/// permission policy, and keeps every step in `request.messages` even on failure.
+pub fn run_hooked(
     adapter: &dyn ProviderAdapter,
     request: &mut ConversationRequest,
     engine: &mut ToolEngine,
-    max_turns: usize,
-    mut approve: impl FnMut(&ToolCall, &serde_json::Value) -> bool,
+    max_rounds: usize,
     external: Option<&dyn ExternalTools>,
-    on_text: &mut dyn FnMut(&str),
-    on_secret: &mut dyn FnMut(&SecretPromptRequest) -> SecretGrant,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-    on_status: &mut dyn FnMut(&str),
-    on_tool: &mut dyn FnMut(&str, &str),
+    mut hooks: LoopHooks<'_>,
 ) -> Result<ToolLoopResult> {
+    let cancel = hooks.cancel;
     let is_cancelled =
         || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let mut definitions = definitions();
-    if let Some(client) = external {
-        let mut names: std::collections::HashSet<_> =
-            definitions.iter().map(|d| d.name.clone()).collect();
-        for definition in client.definitions() {
-            if !names.insert(definition.name.clone()) {
-                return Err(MehError::Config("duplicate tool name".into()));
+    let external_names: std::collections::HashSet<String> = match external {
+        Some(client) => {
+            let mut names: std::collections::HashSet<_> =
+                definitions.iter().map(|d| d.name.clone()).collect();
+            let mut external_names = std::collections::HashSet::new();
+            for definition in client.definitions() {
+                if !names.insert(definition.name.clone()) {
+                    return Err(MehError::Config("duplicate tool name".into()));
+                }
+                external_names.insert(definition.name.clone());
+                definitions.push(definition);
             }
-            definitions.push(definition);
+            external_names
         }
-    }
+        None => Default::default(),
+    };
     let mut usage = TokenUsage::default();
-    for _ in 0..max_turns {
+    for _ in 0..max_rounds {
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
-        on_status("Thinking…");
+        (hooks.on_status)("Thinking…");
         let mut streamed_any = false;
-        let response = adapter.complete_conversation_streamed(
-            request.clone(),
-            &definitions,
-            &mut |delta| {
-                if !is_cancelled() {
-                    if !streamed_any {
-                        streamed_any = true;
-                        on_status("Responding…");
-                    }
-                    on_text(delta);
+        let response = {
+            let LoopHooks {
+                on_text,
+                on_reasoning,
+                on_status,
+                ..
+            } = &mut hooks;
+            adapter.complete_conversation_streamed(request.clone(), &definitions, &mut |delta| {
+                if is_cancelled() {
+                    return;
                 }
-            },
-        )?;
+                match delta {
+                    StreamDelta::Text(text) => {
+                        if !streamed_any {
+                            streamed_any = true;
+                            on_status("Responding…");
+                        }
+                        on_text(text);
+                    }
+                    StreamDelta::Reasoning(text) => on_reasoning(text),
+                }
+            })?
+        };
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
         usage.add_assign(&response.usage);
-        if response.provider_items.is_empty() {
-            request.messages.push(ConversationMessage::Assistant {
-                text: response.text.clone(),
-                tool_calls: response.tool_calls.clone(),
-            });
-        } else {
-            request.messages.push(ConversationMessage::ProviderItems {
-                items: response.provider_items.clone(),
-            });
-        }
-        if response.tool_calls.is_empty() {
+        let started: Vec<ToolCall> = response.tool_calls.clone();
+        let mut calls = response.tool_calls;
+        let parsed: Vec<_> = calls.iter_mut().map(parse_arguments).collect();
+        request.messages.push(ConversationMessage::Assistant {
+            text: response.text.clone(),
+            tool_calls: calls.clone(),
+            provider_items: response.provider_items,
+        });
+        if calls.is_empty() {
             return Ok(ToolLoopResult {
                 text: response.text,
                 usage,
                 messages: request.messages.clone(),
             });
         }
-        for call in response.tool_calls {
+        for ((call, raw), args) in calls.into_iter().zip(&started).zip(parsed) {
             if is_cancelled() {
                 return Err(MehError::Interrupted);
             }
-            on_status(&format!("Running tool: {}", call.name));
-            on_tool(&call.name, &call.arguments);
-            let result = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .map_err(|e| format!("invalid tool arguments: {e}"))
-                .and_then(|args| {
-                    if call.name == "request_secret" {
-                        handle_request_secret(&args, engine, on_secret)
-                    } else if let Some(decision) = engine.effective_decision(&call.name, &args) {
-                        let read_shell = call.name == "manage_shell"
-                            && matches!(
-                                args.get("action").and_then(|v| v.as_str()),
-                                Some("list" | "status")
+            (hooks.on_status)(&format!("Running tool: {}", call.name));
+            (hooks.on_tool_start)(raw);
+            let result = args.and_then(|args| {
+                if call.name == "request_secret" {
+                    handle_request_secret(&args, engine, &mut *hooks.on_secret)
+                } else if let Some(decision) = engine.effective_decision(&call.name, &args) {
+                    let read_shell = call.name == "manage_shell"
+                        && matches!(
+                            args.get("action").and_then(|v| v.as_str()),
+                            Some("list" | "status")
+                        );
+                    let mut display_call = call.clone();
+                    if call.name == "remote_exec" {
+                        if let Some(remote) = args
+                            .get("remote_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|id| engine.remote(id))
+                        {
+                            display_call.name = crate::remote::remote_approval_preview(
+                                remote,
+                                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
                             );
-                        let mut display_call = call.clone();
-                        if call.name == "remote_exec" {
-                            if let Some(remote) = args
-                                .get("remote_id")
-                                .and_then(|v| v.as_str())
-                                .and_then(|id| engine.remote(id))
-                            {
-                                display_call.name = crate::remote::remote_approval_preview(
-                                    remote,
-                                    args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-                                );
-                            }
                         }
-                        let approved = decision == PermissionDecision::Ask
-                            && !read_shell
-                            && approve(&display_call, &args);
-                        if is_cancelled() {
-                            return Err("interrupted by user".into());
-                        }
-                        engine
-                            .execute(&call.name, &args, approved)
-                            .map_err(|e| e.to_string())
-                    } else if let Some(client) =
-                        external.filter(|c| c.definitions().iter().any(|d| d.name == call.name))
-                    {
-                        let allowed = match engine.external_decision() {
-                            PermissionDecision::Allow => true,
-                            PermissionDecision::Ask => {
-                                let mut display_call = call.clone();
-                                if let Some(definition) = definitions
-                                    .iter()
-                                    .find(|definition| definition.name == call.name)
-                                {
-                                    display_call.name =
-                                        format!("{} ({})", definition.description, call.name);
-                                }
-                                approve(&display_call, &args)
-                            }
-                            PermissionDecision::Deny => false,
-                        };
-                        if is_cancelled() {
-                            return Err("interrupted by user".into());
-                        }
-                        if allowed {
-                            client.call(&call.name, args)
-                        } else {
-                            Err("external tool operation not permitted".into())
-                        }
-                    } else {
-                        Err("unknown tool".into())
                     }
-                });
+                    let approved = decision == PermissionDecision::Ask
+                        && !read_shell
+                        && (hooks.approve)(&display_call, &args);
+                    if is_cancelled() {
+                        return Err("interrupted by user".into());
+                    }
+                    engine
+                        .execute(&call.name, &args, approved)
+                        .map_err(|e| e.to_string())
+                } else if let Some(client) =
+                    external.filter(|_| external_names.contains(&call.name))
+                {
+                    let allowed = match engine.external_decision() {
+                        PermissionDecision::Allow => true,
+                        PermissionDecision::Ask => {
+                            let mut display_call = call.clone();
+                            if let Some(definition) = definitions
+                                .iter()
+                                .find(|definition| definition.name == call.name)
+                            {
+                                display_call.name =
+                                    format!("{} ({})", definition.description, call.name);
+                            }
+                            (hooks.approve)(&display_call, &args)
+                        }
+                        PermissionDecision::Deny => false,
+                    };
+                    if is_cancelled() {
+                        return Err("interrupted by user".into());
+                    }
+                    if allowed {
+                        client.call(&call.name, args)
+                    } else {
+                        Err("external tool operation not permitted".into())
+                    }
+                } else {
+                    Err(format!("unknown tool '{}'", call.name))
+                }
+            });
             let (content, is_error) = match result {
                 Ok(value) => (value, false),
                 Err(error) => (error, true),
             };
+            (hooks.on_tool_end)(raw, &content, is_error);
             request.messages.push(ConversationMessage::ToolResult {
                 tool_call_id: call.id,
                 content,
@@ -259,7 +328,9 @@ pub fn run_with_external_streamed_and_secrets_controlled(
     }
     Err(MehError::ProviderUnavailable {
         provider: adapter.id().into(),
-        message: "tool turn limit reached".into(),
+        message: format!(
+            "stopped after {max_rounds} tool rounds without a final answer; send a message to continue"
+        ),
     })
 }
 
@@ -374,7 +445,7 @@ mod tests {
                 )
             } else {
                 assert!(
-                    matches!(&req.messages[1], ConversationMessage::ProviderItems { items } if items[0]["encrypted_content"] == "ciphertext")
+                    matches!(&req.messages[1], ConversationMessage::Assistant { provider_items, .. } if provider_items[0]["encrypted_content"] == "ciphertext")
                 );
                 assert!(matches!(
                     req.messages.last(),
@@ -581,18 +652,17 @@ mod tests {
             }],
         };
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        let err = match run_with_external_streamed_and_secrets_controlled(
+        let err = match run_hooked(
             &Mock(config),
             &mut request,
             &mut engine,
             2,
-            |_, _| true,
             None,
-            &mut |_| {},
-            &mut |_| SecretGrant::Declined,
-            Some(&cancel),
-            &mut |_| {},
-            &mut |_, _| {},
+            LoopHooks {
+                approve: Box::new(|_, _| true),
+                cancel: Some(&cancel),
+                ..LoopHooks::default()
+            },
         ) {
             Err(err) => err,
             Ok(_) => panic!("expected Interrupted error"),
@@ -1167,5 +1237,111 @@ mod external_tests {
         assert!(result.text.contains("not permitted"), "{}", result.text);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(root2).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+    use crate::PermissionMode;
+    use meh_core::{AuthMethod, ModelInfo, ProviderConfig, ProviderKind, ProviderStatus};
+
+    /// Sends one malformed tool call, then answers once it sees the tool error.
+    struct Malformed(ProviderConfig);
+    impl ProviderAdapter for Malformed {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        fn health_check(&self) -> Result<ProviderStatus> {
+            Ok(ProviderStatus::Ready)
+        }
+        fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        fn complete(
+            &self,
+            _: meh_providers::CompletionRequest,
+        ) -> Result<meh_providers::CompletionResponse> {
+            unreachable!()
+        }
+        fn complete_conversation_streamed(
+            &self,
+            req: ConversationRequest,
+            _: &[meh_providers::ToolDefinition],
+            on_delta: &mut dyn FnMut(StreamDelta<'_>),
+        ) -> Result<meh_providers::CompletionResponse> {
+            on_delta(StreamDelta::Reasoning("hmm"));
+            let tool_calls = if req.messages.len() == 1 {
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\": ".into(),
+                }]
+            } else {
+                vec![]
+            };
+            Ok(meh_providers::CompletionResponse {
+                text: if tool_calls.is_empty() { "done" } else { "" }.into(),
+                usage: TokenUsage::default(),
+                provider_items: vec![],
+                tool_calls,
+            })
+        }
+    }
+
+    #[test]
+    fn malformed_arguments_become_a_tool_error_without_poisoning_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = ToolEngine::new(root.path(), PermissionMode::FullAccess).unwrap();
+        let adapter = Malformed(ProviderConfig {
+            id: "mock".into(),
+            display_name: "mock".into(),
+            kind: ProviderKind::OpenAiCompat,
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: vec![],
+            auth_method: AuthMethod::None,
+            reset_ticket_supported: false,
+        });
+        let mut request = ConversationRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![ConversationMessage::User { text: "go".into() }],
+        };
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = run_hooked(
+            &adapter,
+            &mut request,
+            &mut engine,
+            DEFAULT_MAX_ROUNDS,
+            None,
+            LoopHooks {
+                on_reasoning: Box::new(|t| events.borrow_mut().push(format!("think:{t}"))),
+                on_tool_start: Box::new(|c| {
+                    events.borrow_mut().push(format!("start:{}", c.arguments))
+                }),
+                on_tool_end: Box::new(|c, _, err| {
+                    events.borrow_mut().push(format!("end:{}:{err}", c.id))
+                }),
+                ..LoopHooks::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.text, "done");
+        assert!(matches!(
+            &request.messages[1],
+            ConversationMessage::Assistant { tool_calls, .. } if tool_calls[0].arguments == "{}"
+        ));
+        assert!(matches!(
+            &request.messages[2],
+            ConversationMessage::ToolResult { is_error: true, content, .. }
+                if content.contains("not valid JSON") && content.contains("{\"path\": ")
+        ));
+        assert_eq!(
+            events.into_inner(),
+            ["think:hmm", "start:{\"path\": ", "end:c1:true", "think:hmm"]
+        );
     }
 }

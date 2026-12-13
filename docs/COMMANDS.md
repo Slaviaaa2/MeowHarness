@@ -110,7 +110,7 @@ Keys in the `/usage` view:
 - `meh agents run <PROVIDER>[:<MODEL>] <PROMPT>... [--role <ROLE>] [--worktree]` — Run one subagent synchronously (optionally in an isolated git worktree under `.meh/worktrees/`), print output and token usage/cost, and record usage to SQLite history.
 - `meh mcp list` — List merged MCP servers from `~/.meh/mcp.json`, `.mcp.json`, and `.meh/mcp.json` with secrets redacted.
 - `meh mcp serve [--http [--bind <ADDR>]] [--allow-spawn] [--allow-session-send]` — Serve MCP over stdio (default) or loopback Streamable HTTP (`127.0.0.1:3000`; legacy SSE unsupported). Read-only by default; `--allow-spawn` and `--allow-session-send` opt in to mutations for the server's lifetime.
-- `meh connect <SUBCOMMAND>` — Manage curated MCP connectors, ACP bridge/agents, and SSH/VPS remotes (see [Connector Hub](#7-connector-hub-connect-meh-connect)).
+- `meh connect <SUBCOMMAND>` — Manage MCP tool connectors, apps that use `meh` (T3 Code, Zed, JetBrains, OpenCode, Orca), external ACP agents, and SSH/VPS remotes (see [Connector Hub](#7-connector-hub-connect-meh-connect)).
 - `meh update` (alias: `meh upgrade`) `[--check] [--nightly | --version <TAG>] [--from-source] [--with-rustxng] [--prefix <DIR>] [--yes] [--json]` — Check for releases or self-update `meh` over HTTPS with mandatory `SHA256SUMS` verification, `--version` smoke check, and atomic executable replacement.
 
 ---
@@ -136,7 +136,7 @@ Keys in the `/usage` view:
 | `/search [options] <query...>` | `/web`, `/ws` | Search the web in the background and show results in the timeline (see [Web Search](#5-web-search)) |
 | `/mcp` | — | List configured MCP servers (secrets redacted) and connected tools |
 | `/acp` | — | List configured ACP agents and status |
-| `/connect [list\|mcp\|acp\|remote]` | `/conn`, `/integrations` | Open the 3-tab Connector Hub (`Tools (MCP)`, `ACP (T3 Code)`, `Remotes (VPS)`) or run a shortcut (see [Connector Hub](#7-connector-hub-connect-meh-connect)) |
+| `/connect [list\|mcp\|app\|agent\|remote]` | `/conn`, `/integrations` | Open the Connector Hub (`Tools (MCP)`, `Apps`, `Agents (ACP)`, `Remotes (VPS)`) or run a shortcut (see [Connector Hub](#7-connector-hub-connect-meh-connect)) |
 | `/permissions [ask\|auto-approve\|full-access]` | `/mode` | Open the interactive Permissions modal (**Standard** 3 modes + **Advanced** per-tool rules; `←`/`→` switch tabs, `Enter` edits a tool rule) or set mode directly |
 | `/secrets` | `/secret`, `/vault` | Manage temporary (`once`/`session`) and `persistent` zero-exposure secrets injected into shell commands |
 | `/config [list\|get <key>\|set <key> <value>\|reset <key>\|validate]` | `/settings`, `/cfg` | Open the interactive Config modal, or inspect/edit/reset/validate settings with autocomplete (subcommand `set`/`reset` writes to global scope; use `s` in the modal for project scope) |
@@ -464,16 +464,37 @@ Live subagent runs are tracked with IDs `sa-1`, … alongside their role, `provi
 
 ## 7. Connector Hub (`/connect`, `meh connect`)
 
-Unified management for curated **MCP tool connectors**, **ACP (T3 Code / Zed)** bridges, and **SSH/VPS remotes**.
+One place for everything `meh` connects to, split by direction:
+
+| Tab | Direction | What it manages |
+| --- | --- | --- |
+| **Tools (MCP)** | meh → tools | MCP servers `meh` calls (curated catalog + custom) |
+| **Apps** | apps → meh | Apps that run `meh`, each through the integration it actually supports |
+| **Agents (ACP)** | meh → agents | Other coding agents `meh` drives as providers over ACP |
+| **Remotes (VPS)** | meh → hosts | SSH hosts for the `remote_exec` tool |
+
+Apps and how they run `meh`:
+
+| App (`id`) | Runs meh as | Launch | Set up by |
+| --- | --- | --- | --- |
+| T3 Code (`t3-code`) | ACP agent | `meh --acp` | `meh` writes `providerInstances.meh` in `~/.t3/userdata/settings.json` (`$T3_HOME`) |
+| Zed (`zed`) | ACP agent | `meh --acp` | `meh` writes `agent_servers."Meow Harness"` in `~/.config/zed/settings.json` |
+| JetBrains IDEs (`jetbrains`) | ACP agent | `meh --acp` | `meh` writes `agent_servers."Meow Harness"` in `~/.jetbrains/acp.json` |
+| OpenCode (`opencode`) | MCP server | `meh mcp serve` | `meh` writes `mcp."meow-harness"` in `~/.config/opencode/opencode.json` (`$OPENCODE_CONFIG`) |
+| Orca (`orca`) | terminal agent | `meh` | You: Orca → Settings → Agents → Add custom agent (Orca has no settings file to write) |
+| Other ACP client (`acp-client`) | ACP agent | `meh --acp` | You: paste the generic `{"command", "args", "env"}` entry |
+
+Writing an app's settings keeps every other key, writes `<file>.bak` first, and refuses files that are not plain JSON (e.g. JSONC with comments). Over ACP, `meh` offers every enabled provider's models grouped by provider (fair share of a 200-entry budget so a large catalog such as OpenRouter cannot hide the others), streams answer/thinking text and tool cards, asks permission on the running tool's card, and honours `session/cancel`.
 
 ### TUI Slash Commands (`/connect`)
 
 Aliases: `/conn`, `/integrations`.
 
-- `/connect` — Open the 3-tab Connector Hub modal (see [TUI Design](./TUI_DESIGN.md#38-connect--connector-hub-3-tab-modal)).
-- `/connect list` — Summarize configured MCP servers, ACP agents, and remotes.
+- `/connect` — Open the Connector Hub modal (see [TUI Design](./TUI_DESIGN.md#38-connect--connector-hub)).
+- `/connect list` — Summarize every tab.
 - `/connect mcp [list|add <preset>|remove <name>]` — List MCP connectors, or open the modal with the 2-step confirmation pre-opened to add `<preset>` or remove `<name>` (nothing is written without confirming).
-- `/connect acp [t3-code|test|install <t3-code|zed|opencode>|remove <t3-code|zed|opencode>]` — Show T3 Code / Zed `meh --acp` config, run a live ACP v1 `initialize` handshake test, or open the 2-step confirmation to auto-configure / remove `meh` in T3 Code (`~/.t3/userdata/settings.json`) or Zed (`~/.config/zed/settings.json`). `opencode` adds or removes the `meh` MCP entry in OpenCode's config (see below).
+- `/connect app [list|setup <app>|remove <app>|test]` — Show app status; open the confirmation to write or remove `meh` in an app's settings (for Orca / other ACP clients, `setup` posts the manual steps instead); `test` runs a live ACP v1 `initialize` handshake against `meh --acp`.
+- `/connect agent [list|add|remove <id>]` — List external ACP agents, open the add form, or open the remove confirmation.
 - `/connect remote [list|test <id>|remove <id>]` — List remotes, run a live SSH `BatchMode` connectivity test, or open the 2-step remove confirmation.
 
 ### CLI (`meh connect`)
@@ -484,9 +505,14 @@ meh connect mcp catalog
 meh connect mcp add <PRESET> [--project] [--install] [--yes] [--url <URL>] [--root <DIR>]
 meh connect mcp add-custom <NAME> (--command <CMD> [--arg <ARG>...] | --url <URL>) [--project]
 meh connect mcp remove <NAME> [--project] --yes
-meh connect acp install <t3-code|zed|opencode> [--path <SETTINGS_JSON>] [--remove] [--yes] [--no-test]
-meh connect acp t3-code [--json] [--test]
-meh connect acp test [--in-process]
+meh connect app list [--json]
+meh connect app show <APP>
+meh connect app setup <APP> [--path <SETTINGS_JSON>] [--yes] [--no-test]
+meh connect app remove <APP> [--path <SETTINGS_JSON>] [--yes]
+meh connect app test [--in-process]
+meh connect agent list [--json]
+meh connect agent add <ID> <COMMAND> [ARGS...]
+meh connect agent remove <ID> --yes
 meh connect remote list [--json]
 meh connect remote add <ID> <user@host> [--port <PORT>] [--identity <PATH>] [--working-dir <DIR>] [--mode ask|read-only|allow] [--description <TEXT>]
 meh connect remote test <ID>
@@ -494,10 +520,10 @@ meh connect remote remove <ID> --yes
 ```
 
 - `meh connect mcp add`: prints the exact server command before writing; `--install` requires `--yes` in non-interactive use; `--url` applies only to `unity` (HTTP bridge); `--root` overrides the workspace root for `filesystem`.
-- `meh connect acp install <t3-code|zed>`: atomically merges Meow Harness (`meh --acp`) into the client's `settings.json` (creating a `.bak` backup and preserving all other providers/keys) and runs a live ACP handshake check. Pass `--remove --yes` to uninstall cleanly.
-- `meh connect acp install opencode` (aliases `open-code`, `oc`) / `--remove`: adds or removes `mcp."meow-harness" = {"type":"local","command":["<meh>","mcp","serve"],"enabled":true}` in `~/.config/opencode/opencode.json`, so OpenCode can use `meh` tools over MCP. Respects `OPENCODE_CONFIG` and `$XDG_CONFIG_HOME`, writes a `.bak` backup, preserves all other keys, and refuses to touch JSONC or invalid JSON.
-- OpenCode as an outbound ACP agent: in `/connect` → ACP, add an agent with the command `opencode acp`.
-- `meh connect acp test` (and `acp t3-code --test`): runs a real ACP v1 `initialize` handshake by spawning `meh --acp` (15 s timeout); `--in-process` tests the built-in ACP server without spawning a process. `meh --acp` advertises all enabled providers' models via ACP v1 `SessionConfigOptionCategory::Model` (`session/new` & `session/set_config_option`).
+- `meh connect app setup <APP>` (`APP` is an id from the table above; `t3`, `intellij`, `open-code` are accepted aliases): shows the target file and launch command, asks for confirmation (`--yes` in scripts), writes the entry, and for ACP apps runs the `meh --acp` handshake (`--no-test` skips it). For `orca` and `acp-client` it prints the values to enter by hand.
+- `meh connect app show <APP>`: prints the exact settings entry (or manual values) without writing anything.
+- `meh connect app test`: spawns `meh --acp` and runs a real ACP v1 `initialize` handshake (15 s timeout); `--in-process` tests the built-in server without spawning a process.
+- `meh connect agent add <ID> <COMMAND> [ARGS...]`: registers an external ACP agent as a provider in the global `~/.meh/config.toml` (e.g. `meh connect agent add opencode opencode acp`); pick its models with `/model`.
 - `meh connect remote add` writes to the global `~/.meh/config.toml`; passwords and passphrases are never accepted (use SSH keys / `ssh-agent`).
 
 ### Curated MCP Connector Catalog

@@ -6,7 +6,7 @@ use crate::connect_modal::{
 };
 use crate::{theme::UiPalette, timeline::terminal_text, view, AppState};
 use meh_core::{
-    mcp_connector, McpConnectorCatalogEntry, RemoteAccessMode, RemoteHostConfig,
+    mcp_connector, AppLink, McpConnectorCatalogEntry, RemoteAccessMode, RemoteHostConfig,
     MCP_CONNECTOR_CATALOG,
 };
 use ratatui::{
@@ -109,9 +109,10 @@ fn hints(tab: ConnectTab) -> &'static str {
         ConnectTab::Mcp => {
             "←/→ tabs · ↑/↓ select · Enter add · n custom · s scope · d remove · t reconnect · Esc close"
         }
-        ConnectTab::Acp => {
-            "←/→ tabs · ↑/↓ select · i install T3 Code · z install Zed · t test · c copy · n add · d remove · Esc close"
+        ConnectTab::Apps => {
+            "←/→ tabs · ↑/↓ select · Enter set up · d remove · c show config · t test meh --acp · Esc close"
         }
+        ConnectTab::Agents => "←/→ tabs · ↑/↓ select · n add · d remove · Esc close",
         ConnectTab::Remotes => {
             "←/→ tabs · ↑/↓ select · n add · m mode · t test · d remove · Esc close"
         }
@@ -160,10 +161,15 @@ fn draw_body(frame: &mut Frame, state: &AppState, area: Rect, p: &UiPalette) {
             mcp_list(state, p),
             mcp_detail(state, p),
         ),
-        ConnectTab::Acp => (
-            " ACP ".to_string(),
-            acp_list(state, p),
-            acp_detail(state, p),
+        ConnectTab::Apps => (
+            " Use Meow Harness from… ".to_string(),
+            app_list(state, p),
+            app_detail(state, p),
+        ),
+        ConnectTab::Agents => (
+            " External ACP agents ".to_string(),
+            agent_list(state, p),
+            agent_detail(state, p),
         ),
         ConnectTab::Remotes => (
             " Remotes ".to_string(),
@@ -187,7 +193,14 @@ fn draw_body(frame: &mut Frame, state: &AppState, area: Rect, p: &UiPalette) {
         })
         .collect();
     let rows = if empty {
-        vec![muted(p, "No remotes yet. Press n to add one.")]
+        vec![muted(
+            p,
+            match ui.tab {
+                ConnectTab::Agents => "No ACP agents yet. Press n to add one.",
+                ConnectTab::Remotes => "No remotes yet. Press n to add one.",
+                ConnectTab::Mcp | ConnectTab::Apps => "Loading…",
+            },
+        )]
     } else {
         rows
     };
@@ -380,104 +393,145 @@ fn preset_detail(
     lines
 }
 
-fn acp_list(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
+fn handshake_line(state: &AppState, p: &UiPalette) -> Line<'static> {
     let ui = &state.connect_ui;
-    let handshake = if ui.acp_testing {
-        Span::styled("testing…", fg(p.accent_glow))
-    } else {
-        match &ui.acp_test {
-            Some(result) if result.ok => Span::styled("✓", fg(p.success)),
-            Some(_) => Span::styled("✗", fg(p.error)),
-            None => Span::styled("untested", fg(p.text_muted)),
-        }
-    };
-    std::iter::once(Line::from(vec![
-        Span::styled("meh --acp (this harness)  ", fg(p.text_primary)),
-        handshake,
-    ]))
-    .chain(state.connect.acp_agents.iter().map(|agent| {
-        Line::from(vec![
-            Span::styled(format!("{}  ", clean(&agent.id)), fg(p.text_primary)),
-            Span::styled(clean(&agent.command), fg(p.text_muted)),
-            Span::styled(
-                if agent.enabled { "" } else { "  (disabled)" },
-                fg(p.warning),
-            ),
-        ])
-    }))
-    .collect()
+    if ui.acp_testing {
+        return Line::styled("meh --acp test: running…", fg(p.accent_glow));
+    }
+    match &ui.acp_test {
+        Some(result) => Line::styled(
+            format!("meh --acp test: {}", clean(&describe_result(result))),
+            fg(if result.ok { p.success } else { p.error }),
+        ),
+        None => muted(p, "meh --acp test: not run yet (press t)."),
+    }
 }
 
-fn acp_detail(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
-    let ui = &state.connect_ui;
-    let agent = ui
-        .selected
-        .checked_sub(1)
-        .and_then(|index| state.connect.acp_agents.get(index));
-    if let Some(agent) = agent {
-        return vec![
-            heading(p, clean(&agent.display_name)),
-            field(p, "Id", &agent.id),
-            field(p, "Command", &agent.command),
-            field(p, "Args", &agent.args.join(" ")),
-            field(p, "Enabled", if agent.enabled { "yes" } else { "no" }),
-        ];
-    }
-    let bridge = &state.connect.acp_bridge;
-    let handshake = if ui.acp_testing {
-        Line::styled("Handshake: testing…", fg(p.accent_glow))
-    } else {
-        match &ui.acp_test {
-            Some(result) => Line::styled(
-                format!("Handshake: {}", clean(&describe_result(result))),
-                fg(if result.ok { p.success } else { p.error }),
-            ),
-            None => muted(p, "Handshake: not tested yet (press t)."),
-        }
-    };
-    let mut lines = vec![
-        heading(p, "meh --acp (this harness)"),
-        handshake,
-        field(p, "Binary", &bridge.binary_path),
-    ];
-    if !bridge.clients.is_empty() {
-        lines.push(heading(p, "Auto-configure ACP clients (no manual JSON)"));
-        for client in &bridge.clients {
-            let key_hint = if client.id == "t3-code" {
-                if client.configured {
-                    "i update · u remove"
-                } else {
-                    "press i to auto-configure"
-                }
-            } else if client.configured {
-                "z update"
+fn app_list(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
+    state
+        .connect
+        .apps
+        .iter()
+        .map(|entry| {
+            let status = if entry.settings_path.is_none() {
+                Span::styled("manual", fg(p.text_muted))
+            } else if entry.configured() {
+                Span::styled("✓ set up", fg(p.success))
             } else {
-                "press z to auto-configure"
+                Span::styled("not set up", fg(p.text_muted))
             };
-            let status_span = if client.configured {
-                Span::styled("✓ Configured", fg(p.success))
-            } else {
-                Span::styled("Not configured", fg(p.text_muted))
-            };
-            lines.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(
-                    format!("  {:<10} ", clean(&client.display_name)),
+                    format!("{:<17}", entry.app.display_name()),
                     fg(p.text_primary),
                 ),
-                status_span,
-                Span::styled(format!("  ({key_hint})"), fg(p.accent)),
-            ]));
-            lines.push(muted(p, format!("    {}", clean(&client.settings_path))));
+                Span::styled(format!("{:<15}", entry.app.link().label()), fg(p.accent)),
+                status,
+            ])
+        })
+        .collect()
+}
+
+fn app_detail(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
+    let Some(entry) = state.connect.apps.get(state.connect_ui.selected) else {
+        return vec![muted(p, "Loading app status…")];
+    };
+    let app = entry.app;
+    let binary = &state.connect.binary_path;
+    let launch = std::iter::once(binary.as_str())
+        .chain(app.link().args().iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec![
+        heading(p, app.display_name()),
+        Line::raw(app.summary()),
+        Line::raw(""),
+        field(p, "Runs meh as", app.link().label()),
+        field(p, "Launch", &launch),
+    ];
+    match &entry.settings_path {
+        Some(path) => {
+            lines.push(field(p, "Settings", path));
+            lines.push(match &entry.configured_command {
+                Some(command) if command == binary => {
+                    Line::styled("✓ Set up · d removes it", fg(p.success))
+                }
+                Some(command) => Line::styled(
+                    format!(
+                        "Set up with another binary ({}) · Enter points it here",
+                        clean(command)
+                    ),
+                    fg(p.warning),
+                ),
+                None => muted(
+                    p,
+                    "Not set up · Enter writes it (keeps other settings, writes a .bak).",
+                ),
+            });
+        }
+        None => {
+            if let Some(steps) = app.manual_steps() {
+                lines.push(Line::styled(steps, fg(p.warning)));
+            }
         }
     }
-    for (title, snippet) in [
-        ("T3 Code snippet (reference)", &bridge.t3_code_snippet),
-        ("Zed snippet (reference)", &bridge.zed_snippet),
-        ("OpenCode snippet (reference)", &bridge.opencode_snippet),
-    ] {
-        lines.push(heading(p, title));
-        lines.extend(snippet.lines().map(|line| Line::raw(clean(line))));
+    if app.link() == AppLink::Acp {
+        lines.push(handshake_line(state, p));
     }
+    lines.push(Line::raw(""));
+    lines.push(heading(
+        p,
+        if entry.settings_path.is_some() {
+            "Settings entry (c posts it to the timeline)"
+        } else {
+            "Values to enter (c posts them to the timeline)"
+        },
+    ));
+    lines.extend(entry.snippet.lines().map(|line| Line::raw(clean(line))));
+    lines
+}
+
+fn agent_list(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
+    state
+        .connect
+        .agents
+        .iter()
+        .map(|agent| {
+            Line::from(vec![
+                Span::styled(format!("{}  ", clean(&agent.id)), fg(p.text_primary)),
+                Span::styled(clean(&agent.command), fg(p.text_muted)),
+                Span::styled(
+                    if agent.enabled { "" } else { "  (disabled)" },
+                    fg(p.warning),
+                ),
+            ])
+        })
+        .collect()
+}
+
+fn agent_detail(state: &AppState, p: &UiPalette) -> Vec<Line<'static>> {
+    let about = [
+        muted(
+            p,
+            "ACP agents are other coding agents that Meow Harness drives as providers;",
+        ),
+        muted(
+            p,
+            "pick them with /model. Example: id `opencode`, command `opencode acp`.",
+        ),
+    ];
+    let Some(agent) = state.connect.agents.get(state.connect_ui.selected) else {
+        return about.to_vec();
+    };
+    let mut lines = vec![
+        heading(p, clean(&agent.display_name)),
+        field(p, "Id", &agent.id),
+        field(p, "Command", &agent.command),
+        field(p, "Args", &agent.args.join(" ")),
+        field(p, "Enabled", if agent.enabled { "yes" } else { "no" }),
+        Line::raw(""),
+    ];
+    lines.extend(about);
     lines
 }
 
@@ -617,7 +671,7 @@ fn form_bar(state: &AppState, form: &ConnectForm, p: &UiPalette) -> Bar {
             " Custom MCP ({}) · Enter save · Esc discard ",
             state.connect_ui.scope.label()
         ),
-        FormKind::AcpAgent => " ACP agent · Enter save · Esc discard ".into(),
+        FormKind::Agent => " ACP agent · Enter save · Esc discard ".into(),
         FormKind::Remote => " New remote · Enter save · Esc discard ".into(),
     };
     let mut lines: Vec<Line> = form
@@ -727,37 +781,35 @@ fn confirm_bar(state: &AppState, confirm: &ConnectConfirm, p: &UiPalette) -> Bar
             Line::raw(format!("Remove MCP server '{}'?", clean(name))),
             scope_line(state, *scope, p),
         ],
-        ConnectConfirm::RemoveAcp { id } => {
+        ConnectConfirm::RemoveAgent { id } => {
             vec![Line::raw(format!("Remove ACP agent '{}'?", clean(id)))]
         }
-        ConnectConfirm::InstallAcpClient {
-            display_name,
+        ConnectConfirm::SetupApp {
+            app,
             settings_path,
             binary_path,
             remove,
-            ..
         } => {
             if *remove {
                 vec![
-                    Line::raw(format!(
-                        "Remove Meow Harness (`meh`) from {}?",
-                        clean(display_name)
-                    )),
+                    Line::raw(format!("Remove Meow Harness from {}?", app.display_name())),
                     field(p, "Settings", settings_path),
-                    muted(p, "Creates a .bak backup and keeps all other providers."),
+                    muted(p, "Writes a .bak backup and keeps every other entry."),
                 ]
             } else {
+                let launch = std::iter::once(binary_path.as_str())
+                    .chain(app.link().args().iter().copied())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 vec![
                     Line::raw(format!(
-                        "Auto-configure {} to launch Meow Harness via ACP?",
-                        clean(display_name)
+                        "Set up {} to run Meow Harness as its {}?",
+                        app.display_name(),
+                        app.link().label()
                     )),
                     field(p, "Settings", settings_path),
-                    field(p, "Command", &format!("{} --acp", clean(binary_path))),
-                    muted(
-                        p,
-                        "Creates a .bak backup and preserves all existing settings.",
-                    ),
+                    field(p, "Launch", &launch),
+                    muted(p, "Writes a .bak backup and keeps every other setting."),
                 ]
             }
         }

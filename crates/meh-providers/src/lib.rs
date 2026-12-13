@@ -53,19 +53,29 @@ pub enum ConversationMessage {
     User {
         text: String,
     },
+    /// One assistant turn. `text` and `tool_calls` are the portable form every adapter can
+    /// replay, so a conversation survives switching providers or models mid-session.
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,
+        /// Opaque continuation items replayed only to the API family that produced them
+        /// (OpenAI Responses output items, Anthropic `thinking` blocks); others ignore them.
+        provider_items: Vec<serde_json::Value>,
     },
     ToolResult {
         tool_call_id: String,
         content: String,
         is_error: bool,
     },
-    /// Ordered, provider-specific output items needed to continue stateless responses.
-    ProviderItems {
-        items: Vec<serde_json::Value>,
-    },
+}
+
+/// One incremental piece of a streamed model turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    /// User-visible answer text.
+    Text(&'a str),
+    /// Model reasoning / thinking text; shown as progress, never stored as answer text.
+    Reasoning(&'a str),
 }
 
 /// Unified completion response returned by a `ProviderAdapter`.
@@ -135,11 +145,11 @@ pub trait ProviderAdapter: Send + Sync {
         &self,
         request: ConversationRequest,
         tools: &[ToolDefinition],
-        callback: &mut dyn FnMut(&str),
+        on_delta: &mut dyn FnMut(StreamDelta<'_>),
     ) -> Result<CompletionResponse> {
         let response = self.complete_conversation(request, tools)?;
         if !response.text.is_empty() {
-            callback(&response.text);
+            on_delta(StreamDelta::Text(&response.text));
         }
         Ok(response)
     }

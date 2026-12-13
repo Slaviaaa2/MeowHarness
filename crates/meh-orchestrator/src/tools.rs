@@ -4,7 +4,26 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+
+/// `read_file` returns at most this many bytes per call; use `offset`/`limit` for the rest.
+const READ_FILE_MAX_BYTES: usize = 128 * 1024;
+/// `grep` stops after this many matching lines.
+const GREP_MAX_MATCHES: usize = 200;
+/// Matching lines longer than this are shortened in `grep` output.
+const GREP_MAX_LINE_CHARS: usize = 300;
+/// Files larger than this are not searched by `grep` (generated or binary data).
+const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Directory names `grep` never descends into: VCS metadata, dependencies, build output.
+const GREP_SKIPPED_DIRS: [&str; 3] = ["node_modules", "target", "__pycache__"];
+/// `glob` returns at most this many paths.
+const GLOB_MAX_RESULTS: usize = 500;
+/// Default and maximum wall-clock limit for a foreground `shell` command.
+const SHELL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const SHELL_MAX_TIMEOUT_SECS: u64 = 3600;
+/// Each of stdout/stderr is clipped to this many bytes (head and tail kept).
+const SHELL_MAX_STREAM_BYTES: usize = 32 * 1024;
 
 pub fn permission(mode: PermissionMode, access: ToolAccess) -> PermissionDecision {
     mode.base_decision(access)
@@ -299,6 +318,10 @@ impl ToolEngine {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        // `resolve` already confined the nearest existing ancestor to the workspace.
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&path, data)?;
         self.checkpoints.push(Checkpoint {
             path,
@@ -337,11 +360,20 @@ impl ToolEngine {
         self.authorize_tool("edit_file", approved)?;
         let text = String::from_utf8(self.read_file_inner(path.as_ref())?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if old.is_empty() || text.matches(old).count() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "edit must match exactly once",
-            ));
+        let found = if old.is_empty() {
+            0
+        } else {
+            text.matches(old).count()
+        };
+        if found != 1 {
+            let hint = if found == 0 {
+                "`old` was not found; read the file again and copy the exact text, including whitespace".to_string()
+            } else {
+                format!(
+                    "`old` matches {found} places; include more surrounding lines so it is unique"
+                )
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, hint));
         }
         self.write_file_inner(path.as_ref(), text.replacen(old, new, 1).as_bytes())
     }
@@ -451,9 +483,16 @@ impl ToolEngine {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
                 if kind.is_dir() {
-                    pending.push(entry.path());
+                    if !name.starts_with('.') && !GREP_SKIPPED_DIRS.contains(&name.as_ref()) {
+                        pending.push(entry.path());
+                    }
                 } else if kind.is_file() {
+                    if entry.metadata()?.len() > GREP_MAX_FILE_BYTES {
+                        continue;
+                    }
                     let content = match fs::read_to_string(entry.path()) {
                         Ok(text) => text,
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
@@ -470,6 +509,33 @@ impl ToolEngine {
         matches.sort();
         Ok(matches)
     }
+    /// `grep` results as compact `path:line: text` lines relative to the workspace root.
+    fn format_grep(&self, matches: Vec<(PathBuf, usize, String)>) -> String {
+        if matches.is_empty() {
+            return "No matches.".into();
+        }
+        let total = matches.len();
+        let mut out = String::new();
+        for (path, line, text) in matches.into_iter().take(GREP_MAX_MATCHES) {
+            let shown = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let text = text.trim_end();
+            let mut clipped: String = text.chars().take(GREP_MAX_LINE_CHARS).collect();
+            if clipped.len() < text.len() {
+                clipped.push('…');
+            }
+            out.push_str(&format!("{shown}:{line}: {clipped}\n"));
+        }
+        if total > GREP_MAX_MATCHES {
+            out.push_str(&format!(
+                "[showing {GREP_MAX_MATCHES} of {total} matches; narrow `directory` or `needle`]\n"
+            ));
+        }
+        out
+    }
     pub fn shell(&self, command: &str, approved: bool) -> io::Result<std::process::Output> {
         self.authorize_tool("shell", approved)?;
         let mut process = shell_command(command, &self.root);
@@ -477,27 +543,165 @@ impl ToolEngine {
         prepared.apply(&mut process);
         process.output()
     }
-    /// Execute a shell command with injected secrets, redact any leaked secret values from
-    /// stdout/stderr, and immediately expire `SecretScope::Once` entries.
+    /// Execute a shell command with injected secrets and a wall-clock limit, redact any leaked
+    /// secret values from stdout/stderr, and immediately expire `SecretScope::Once` entries.
+    /// The exit status is `None` when the command was killed at `timeout`.
     pub fn shell_redacted(
         &mut self,
         command: &str,
         approved: bool,
-    ) -> io::Result<(std::process::ExitStatus, String, String)> {
+        timeout: Duration,
+    ) -> io::Result<(Option<std::process::ExitStatus>, String, String)> {
         self.authorize_tool("shell", approved)?;
         let mut process = shell_command(command, &self.root);
         let prepared = self.secrets.prepare_shell_env()?;
         prepared.apply(&mut process);
-        let output = process.output()?;
+        let (status, stdout, stderr) = output_with_timeout(process, timeout)?;
         let stdout = self
             .secrets
-            .redact_output(&String::from_utf8_lossy(&output.stdout));
+            .redact_output(&String::from_utf8_lossy(&stdout));
         let stderr = self
             .secrets
-            .redact_output(&String::from_utf8_lossy(&output.stderr));
+            .redact_output(&String::from_utf8_lossy(&stderr));
         prepared.consume_once(&mut self.secrets);
-        Ok((output.status, stdout, stderr))
+        Ok((status, stdout, stderr))
     }
+}
+
+/// Run `process` with null stdin, capturing both streams, and kill it (with its process
+/// group on Unix) once `timeout` elapses. Background children that keep the pipes open
+/// cannot stall the caller past the deadline.
+fn output_with_timeout(
+    mut process: Command,
+    timeout: Duration,
+) -> io::Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+    let mut child = process.spawn()?;
+    let (tx, rx) = mpsc::channel();
+    for (index, pipe) in [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            let _ = tx.send((index, buffer));
+        });
+    }
+    drop(tx);
+    let kill_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: signalling our own child's process group has no memory-safety effects.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            kill_group(&mut child);
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut streams = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok((index, buffer)) => streams[index] = buffer,
+            Err(_) => {
+                // A detached grandchild still holds a pipe; stop it and keep what arrived.
+                kill_group(&mut child);
+                if let Ok((index, buffer)) = rx.recv_timeout(Duration::from_millis(500)) {
+                    streams[index] = buffer;
+                }
+                break;
+            }
+        }
+    }
+    let [stdout, stderr] = streams;
+    Ok((status, stdout, stderr))
+}
+
+/// Keep the head and tail of a long stream (build errors usually sit at the end).
+fn clip_middle(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut head = limit / 4;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (limit - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n…[{} bytes omitted]…\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}
+
+/// Select a line window from a file and cap its size, telling the model how to continue.
+fn read_window(text: &str, offset: Option<u64>, limit: Option<u64>) -> String {
+    let total = text.lines().count();
+    let start = offset.unwrap_or(1).max(1) as usize;
+    let mut out = String::new();
+    let mut last = start.saturating_sub(1);
+    for (index, line) in text
+        .lines()
+        .enumerate()
+        .skip(start - 1)
+        .take(limit.map_or(usize::MAX, |l| l.max(1) as usize))
+    {
+        if out.len() + line.len() + 1 > READ_FILE_MAX_BYTES {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        last = index + 1;
+    }
+    if offset.is_none() && limit.is_none() && last >= total {
+        return text.to_string();
+    }
+    if last < total {
+        out.push_str(&format!(
+            "[lines {start}-{last} of {total}; continue with offset={}]\n",
+            last + 1
+        ));
+    }
+    out
 }
 
 /// Truncate `text` to at most `limit` bytes on a char boundary, marking the cut.
@@ -600,8 +804,17 @@ impl ToolEngine {
                     }
                 ))
             }
-            "read_file" => String::from_utf8(self.read_file_with_approval(arg("path")?, approved)?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            "read_file" => {
+                let bytes = self.read_file_with_approval(arg("path")?, approved)?;
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file is not UTF-8 text (binary?); inspect it with shell instead",
+                    )
+                })?;
+                let line_arg = |name| args.get(name).and_then(serde_json::Value::as_u64);
+                Ok(read_window(&text, line_arg("offset"), line_arg("limit")))
+            }
             "write_file" => {
                 self.write_file(arg("path")?, arg("content")?.as_bytes(), approved)?;
                 Ok("File written".into())
@@ -610,14 +823,39 @@ impl ToolEngine {
                 self.edit_file(arg("path")?, arg("old")?, arg("new")?, approved)?;
                 Ok("File edited".into())
             }
-            "glob" => serde_json::to_string(&self.glob_with_approval(arg("pattern")?, approved)?)
-                .map_err(io::Error::other),
-            "grep" => serde_json::to_string(&self.grep_with_approval(
-                arg("directory")?,
-                arg("needle")?,
-                approved,
-            )?)
-            .map_err(io::Error::other),
+            "glob" => {
+                let paths = self.glob_with_approval(arg("pattern")?, approved)?;
+                if paths.is_empty() {
+                    return Ok("No files matched.".into());
+                }
+                let mut out: Vec<String> = paths
+                    .iter()
+                    .take(GLOB_MAX_RESULTS)
+                    .map(|path| {
+                        path.strip_prefix(&self.root)
+                            .unwrap_or(path)
+                            .display()
+                            .to_string()
+                    })
+                    .collect();
+                if paths.len() > GLOB_MAX_RESULTS {
+                    out.push(format!(
+                        "[showing {GLOB_MAX_RESULTS} of {} paths; use a narrower pattern]",
+                        paths.len()
+                    ));
+                }
+                Ok(out.join("\n"))
+            }
+            "grep" => {
+                let matches = self.grep_with_approval(
+                    args.get("directory")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("."),
+                    arg("needle")?,
+                    approved,
+                )?;
+                Ok(self.format_grep(matches))
+            }
             "shell" => {
                 if args
                     .get("background")
@@ -633,9 +871,24 @@ impl ToolEngine {
                     env.expire_once(&mut self.secrets);
                     return Ok(serde_json::json!({"id":info.id,"pid":info.pid,"status":info.status,"command":info.command}).to_string());
                 }
-                let (status, stdout, stderr) = self.shell_redacted(arg("command")?, approved)?;
+                let timeout = args
+                    .get("timeout_secs")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|secs| Duration::from_secs(secs.clamp(1, SHELL_MAX_TIMEOUT_SECS)))
+                    .unwrap_or(SHELL_DEFAULT_TIMEOUT);
+                let (status, stdout, stderr) =
+                    self.shell_redacted(arg("command")?, approved, timeout)?;
+                let exit = match status {
+                    Some(status) => status.to_string(),
+                    None => format!(
+                        "killed after {}s timeout (use background=true for long-running processes)",
+                        timeout.as_secs()
+                    ),
+                };
                 Ok(format!(
-                    "exit: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                    "exit: {exit}\nstdout:\n{}\nstderr:\n{}",
+                    clip_middle(&stdout, SHELL_MAX_STREAM_BYTES),
+                    clip_middle(&stderr, SHELL_MAX_STREAM_BYTES)
                 ))
             }
             "manage_shell" => {
@@ -719,22 +972,69 @@ impl ToolEngine {
 /// Tool schemas exposed to providers that support structured tool calls.
 pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
     use serde_json::json;
-    let specs: &[(&str, &str, &[&str])] = &[
-        ("read_file", "Read a workspace file", &["path"]),
-        ("write_file", "Write a workspace file", &["path", "content"]),
-        (
+    let string = |description: &str| json!({"type": "string", "description": description});
+    let tool = |name: &str, description: &str, properties: serde_json::Value, required: &[&str]| {
+        meh_providers::ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false}),
+        }
+    };
+    let mut defs = vec![
+        tool(
+            "read_file",
+            "Read a UTF-8 text file in the workspace. Large files are returned in windows of up to 128 KiB; the output says which lines were shown and the `offset` to continue from.",
+            json!({
+                "path": string("File path, relative to the workspace root or absolute inside it"),
+                "offset": {"type": "integer", "minimum": 1, "description": "1-based line to start from (default 1)"},
+                "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return"}
+            }),
+            &["path"],
+        ),
+        tool(
+            "write_file",
+            "Create or overwrite a file with the given full content. Missing parent directories are created. Prefer edit_file for changing part of an existing file.",
+            json!({
+                "path": string("File path, relative to the workspace root or absolute inside it"),
+                "content": string("The complete new file content")
+            }),
+            &["path", "content"],
+        ),
+        tool(
             "edit_file",
-            "Replace one exact occurrence",
+            "Replace one exact occurrence of `old` with `new` in a file. `old` must match the file byte-for-byte (including indentation) and must be unique; include surrounding lines when needed. Read the file first.",
+            json!({
+                "path": string("File path, relative to the workspace root or absolute inside it"),
+                "old": string("Exact existing text to replace (must occur exactly once)"),
+                "new": string("Replacement text")
+            }),
             &["path", "old", "new"],
         ),
-        ("glob", "Find files using a glob pattern", &["pattern"]),
-        ("grep", "Search file contents", &["directory", "needle"]),
-        ("shell", "Run a shell command", &["command"]),
+        tool(
+            "glob",
+            "List workspace files matching a glob pattern such as `src/**/*.rs` (up to 500 paths, sorted).",
+            json!({"pattern": string("Glob pattern relative to the workspace root")}),
+            &["pattern"],
+        ),
+        tool(
+            "grep",
+            "Search text files for lines containing a literal string (case-sensitive, not a regex). Skips hidden directories, node_modules, target, and files over 2 MiB. Returns `path:line: text`, at most 200 matches.",
+            json!({
+                "needle": string("Literal text to search for"),
+                "directory": string("Directory to search recursively (default: workspace root)")
+            }),
+            &["needle"],
+        ),
+        tool(
+            "shell",
+            "Run a shell command (sh -c / cmd /C) in the workspace root with no stdin. Returns the exit status with stdout and stderr (each clipped to 32 KiB, keeping the head and tail). Foreground commands are killed after `timeout_secs` (default 300); use background=true for servers and watchers.",
+            json!({
+                "command": string("Command line to execute"),
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": SHELL_MAX_TIMEOUT_SECS, "description": "Foreground time limit in seconds (default 300)"}
+            }),
+            &["command"],
+        ),
     ];
-    let mut defs: Vec<meh_providers::ToolDefinition> = specs.iter().map(|(name, description, fields)| {
-        let properties = fields.iter().map(|field| ((*field).to_owned(), json!({"type": "string"}))).collect::<serde_json::Map<_, _>>();
-        meh_providers::ToolDefinition { name: (*name).into(), description: (*description).into(), input_schema: json!({"type": "object", "properties": properties, "required": fields, "additionalProperties": false}) }
-    }).collect();
     defs.push(meh_providers::ToolDefinition {
         name: "remote_list".into(),
         description: "List enabled remotes".into(),
@@ -1341,5 +1641,142 @@ pub(crate) mod tests {
             serde_json::json!(["remote_id", "command"])
         );
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod agent_tool_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn engine(root: &Path) -> ToolEngine {
+        ToolEngine::new(root, PermissionMode::FullAccess).unwrap()
+    }
+
+    #[test]
+    fn grep_skips_vcs_dependency_and_build_dirs_and_reports_relative_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in [".git", "target/debug", "node_modules/pkg", "src"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        for file in [".git/HEAD", "target/debug/x.rs", "node_modules/pkg/i.js"] {
+            fs::write(dir.path().join(file), "needle\n").unwrap();
+        }
+        fs::write(dir.path().join("src/lib.rs"), "one\nfind the needle here\n").unwrap();
+        let mut engine = engine(dir.path());
+        let out = engine
+            .execute("grep", &json!({"needle": "needle"}), false)
+            .unwrap();
+        assert_eq!(out, "src/lib.rs:2: find the needle here\n");
+        let out = engine
+            .execute("grep", &json!({"needle": "absent"}), false)
+            .unwrap();
+        assert_eq!(out, "No matches.");
+    }
+
+    #[test]
+    fn read_file_windows_large_files_and_reports_how_to_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        fs::write(dir.path().join("f.txt"), &text).unwrap();
+        let mut engine = engine(dir.path());
+        assert_eq!(
+            engine
+                .execute("read_file", &json!({"path": "f.txt"}), false)
+                .unwrap(),
+            text
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    "read_file",
+                    &json!({"path": "f.txt", "offset": 3, "limit": 2}),
+                    false
+                )
+                .unwrap(),
+            "line 3\nline 4\n[lines 3-4 of 10; continue with offset=5]\n"
+        );
+        let big = "x".repeat(1000) + "\n";
+        fs::write(dir.path().join("big.txt"), big.repeat(400)).unwrap();
+        let out = engine
+            .execute("read_file", &json!({"path": "big.txt"}), false)
+            .unwrap();
+        assert!(out.len() <= READ_FILE_MAX_BYTES + 100);
+        assert!(
+            out.ends_with("of 400; continue with offset=131]\n"),
+            "{}",
+            &out[out.len() - 60..]
+        );
+    }
+
+    #[test]
+    fn write_creates_parents_and_edit_explains_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        engine
+            .execute(
+                "write_file",
+                &json!({"path": "a/b/c.txt", "content": "x x"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a/b/c.txt")).unwrap(),
+            "x x"
+        );
+        let err = engine
+            .execute(
+                "edit_file",
+                &json!({"path": "a/b/c.txt", "old": "x", "new": "y"}),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("matches 2 places"), "{err}");
+        let err = engine
+            .execute(
+                "edit_file",
+                &json!({"path": "a/b/c.txt", "old": "z", "new": "y"}),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_commands_are_killed_at_their_timeout_and_output_is_clipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        let started = std::time::Instant::now();
+        let out = engine
+            .execute(
+                "shell",
+                &json!({"command": "echo before; sleep 30 & sleep 30", "timeout_secs": 1}),
+                false,
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.starts_with("exit: killed after 1s timeout"), "{out}");
+        assert!(out.contains("before"), "{out}");
+        let out = engine
+            .execute("shell", &json!({"command": "yes | head -c 200000"}), false)
+            .unwrap();
+        assert!(out.starts_with("exit: exit status: 0"), "{}", &out[..40]);
+        assert!(out.contains("bytes omitted"));
+        assert!(out.len() < SHELL_MAX_STREAM_BYTES + 200);
+    }
+
+    #[test]
+    fn clip_middle_keeps_head_and_tail_on_char_boundaries() {
+        let text = format!("{}{}", "あ".repeat(100), "end");
+        let clipped = clip_middle(&text, 64);
+        assert!(clipped.starts_with('あ'));
+        assert!(clipped.ends_with("end"));
+        assert!(clipped.contains("bytes omitted"));
+        assert_eq!(clip_middle("short", 64), "short");
     }
 }

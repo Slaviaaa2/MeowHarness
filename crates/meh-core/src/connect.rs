@@ -470,6 +470,156 @@ pub fn mcp_connector(id: &str) -> Option<&'static McpConnectorCatalogEntry> {
         .find(|entry| entry.id.eq_ignore_ascii_case(id))
 }
 
+/// How an app runs Meow Harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLink {
+    /// The app is an ACP client and starts `meh --acp` as its agent.
+    Acp,
+    /// The app is an MCP client and starts `meh mcp serve` as a tool server.
+    Mcp,
+    /// The app runs CLI agents in its own terminals and starts `meh` itself.
+    Terminal,
+}
+
+impl AppLink {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Acp => "ACP agent",
+            Self::Mcp => "MCP server",
+            Self::Terminal => "terminal agent",
+        }
+    }
+
+    /// Arguments the app passes to the `meh` binary.
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Acp => &["--acp"],
+            Self::Mcp => &["mcp", "serve"],
+            Self::Terminal => &[],
+        }
+    }
+}
+
+/// An app that can use Meow Harness, each through the integration it actually supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum App {
+    T3Code,
+    Zed,
+    JetBrains,
+    OpenCode,
+    Orca,
+    /// Any other ACP client, configured by hand from the generic snippet.
+    OtherAcp,
+}
+
+impl App {
+    pub const ALL: [Self; 6] = [
+        Self::T3Code,
+        Self::Zed,
+        Self::JetBrains,
+        Self::OpenCode,
+        Self::Orca,
+        Self::OtherAcp,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::T3Code => "t3-code",
+            Self::Zed => "zed",
+            Self::JetBrains => "jetbrains",
+            Self::OpenCode => "opencode",
+            Self::Orca => "orca",
+            Self::OtherAcp => "acp-client",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::T3Code => "T3 Code",
+            Self::Zed => "Zed",
+            Self::JetBrains => "JetBrains IDEs",
+            Self::OpenCode => "OpenCode",
+            Self::Orca => "Orca",
+            Self::OtherAcp => "Other ACP client",
+        }
+    }
+
+    pub fn link(self) -> AppLink {
+        match self {
+            Self::T3Code | Self::Zed | Self::JetBrains | Self::OtherAcp => AppLink::Acp,
+            Self::OpenCode => AppLink::Mcp,
+            Self::Orca => AppLink::Terminal,
+        }
+    }
+
+    /// What the app gets from Meow Harness.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::T3Code => {
+                "Meow Harness appears as a provider; every enabled provider's models are in the model picker."
+            }
+            Self::Zed => "Meow Harness appears as an external agent in the Agent Panel.",
+            Self::JetBrains => {
+                "Meow Harness appears as a custom agent in the AI Assistant agent picker."
+            }
+            Self::OpenCode => {
+                "OpenCode calls Meow Harness tools over MCP. To drive OpenCode from meh instead, add `opencode acp` under Agents (ACP) or /login → OpenCode CLI."
+            }
+            Self::Orca => "Orca runs Meow Harness (the TUI) as a CLI agent in its worktree terminals.",
+            Self::OtherAcp => "Any client that speaks the Agent Client Protocol can start `meh --acp`.",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
+            "zed" => Some(Self::Zed),
+            "jetbrains" | "intellij" | "idea" => Some(Self::JetBrains),
+            "opencode" | "open-code" => Some(Self::OpenCode),
+            "orca" => Some(Self::Orca),
+            "acp-client" | "acp" | "other" => Some(Self::OtherAcp),
+            _ => None,
+        }
+    }
+
+    /// Settings file Meow Harness registers itself in, or `None` when the app is set up by
+    /// hand (see [`App::manual_steps`]).
+    pub fn settings_path(self) -> Option<PathBuf> {
+        let env = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home = || env("HOME").or_else(|| env("USERPROFILE"));
+        let config_dir = || env("XDG_CONFIG_HOME").or_else(|| home().map(|h| h.join(".config")));
+        match self {
+            Self::T3Code => env("T3_HOME")
+                .or_else(|| home().map(|h| h.join(".t3")))
+                .map(|d| d.join("userdata").join("settings.json")),
+            Self::Zed => config_dir().map(|d| d.join("zed").join("settings.json")),
+            Self::JetBrains => home().map(|h| h.join(".jetbrains").join("acp.json")),
+            Self::OpenCode => env("OPENCODE_CONFIG")
+                .or_else(|| config_dir().map(|d| d.join("opencode").join("opencode.json"))),
+            Self::Orca | Self::OtherAcp => None,
+        }
+    }
+
+    /// Steps for apps that keep their agent list in their own UI.
+    pub fn manual_steps(self) -> Option<&'static str> {
+        match self {
+            Self::Orca => Some(
+                "In Orca open Settings → Agents → Add custom agent, then enter the name and command below (no arguments).",
+            ),
+            Self::OtherAcp => Some(
+                "Register an agent server in the client's settings with the command and arguments below.",
+            ),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
