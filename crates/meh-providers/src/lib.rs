@@ -48,7 +48,9 @@ pub struct ConversationRequest {
     pub messages: Vec<ConversationMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Serializable so front-ends can persist a session's history and resume it later.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum ConversationMessage {
     User {
         text: String,
@@ -60,6 +62,7 @@ pub enum ConversationMessage {
         tool_calls: Vec<ToolCall>,
         /// Opaque continuation items replayed only to the API family that produced them
         /// (OpenAI Responses output items, Anthropic `thinking` blocks); others ignore them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         provider_items: Vec<serde_json::Value>,
     },
     ToolResult {

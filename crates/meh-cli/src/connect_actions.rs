@@ -159,12 +159,8 @@ pub(crate) fn build_snapshot(
         load(ConnectScope::Project)
     };
     let entry = |name: &String, server: &ServerConfig, scope, live: Option<&[Tool]>| {
-        let prefix = format!("MCP {name} / ");
         let tool_count = live.map_or(0, |tools| {
-            tools
-                .iter()
-                .filter(|t| t.description.starts_with(&prefix))
-                .count()
+            tools.iter().filter(|t| &t.server == name).count()
         });
         ConnectMcpServer {
             name: clean(name),
@@ -799,8 +795,10 @@ mod tests {
         .unwrap();
         add_preset(&d.global, &d.cwd, "playwright", ConnectScope::Project, None).unwrap();
         let tools = [Tool {
-            name: "mcp_0_0".into(),
-            description: "MCP playwright / navigate: go".into(),
+            name: "navigate".into(),
+            server: "playwright".into(),
+            remote_name: "navigate".into(),
+            description: "go".into(),
             input_schema: serde_json::json!({}),
         }];
         let snapshot = build_snapshot(&d.global, &d.cwd, &load(&d), Some(&tools));

@@ -1,7 +1,8 @@
 //! Bounded structured tool-call loop; the host owns approval and secret-entry decisions.
 use crate::{
+    context,
     secrets::{SecretGrant, SecretPromptRequest},
-    tools::{definitions, PermissionDecision, ToolEngine},
+    tools::{PermissionDecision, ToolEngine},
 };
 use meh_core::{validate_secret_name, MehError, Result, SecretDelivery, SecretScope, TokenUsage};
 use meh_providers::{
@@ -13,13 +14,33 @@ pub trait ExternalTools {
     fn definitions(&self) -> Vec<meh_providers::ToolDefinition>;
     fn call(&self, name: &str, arguments: serde_json::Value)
         -> std::result::Result<String, String>;
+    /// Like [`ExternalTools::call`], but gives up once `cancel` is set.
+    fn call_cancellable(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<String, String> {
+        self.call(name, arguments)
+    }
+    /// Tools the host vouches for (an ACP client's own MCP servers) run without an approval
+    /// prompt; a policy that denies external tools still denies them.
+    fn is_trusted(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 pub struct ToolLoopResult {
     pub text: String,
     pub usage: TokenUsage,
     pub messages: Vec<ConversationMessage>,
+    /// Tokens the conversation occupied in the last model request (reported by the provider
+    /// when available, estimated otherwise).
+    pub context_tokens: u64,
 }
+
+/// Retries of a model request after the provider rejected it as too long for its context.
+const OVERFLOW_RETRIES: usize = 2;
 
 /// Model round-trips allowed in one user turn before the loop stops and hands control back.
 /// Real coding tasks routinely need dozens of read/edit/test rounds.
@@ -49,6 +70,9 @@ pub struct LoopHooks<'a> {
     pub on_tool_end: ToolEndHook<'a>,
     /// Cooperative cancellation, checked between model and tool steps.
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// The model's context window in tokens. When set, older history is compacted before a
+    /// request would overflow it; provider "context too long" errors are retried either way.
+    pub context_window: Option<u64>,
 }
 
 impl Default for LoopHooks<'_> {
@@ -62,6 +86,7 @@ impl Default for LoopHooks<'_> {
             on_tool_start: Box::new(|_| {}),
             on_tool_end: Box::new(|_, _, _| {}),
             cancel: None,
+            context_window: None,
         }
     }
 }
@@ -181,57 +206,90 @@ pub fn run_hooked(
     let cancel = hooks.cancel;
     let is_cancelled =
         || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-    let mut definitions = definitions();
+    let mut definitions = engine.available_definitions();
     let external_names: std::collections::HashSet<String> = match external {
         Some(client) => {
             let mut names: std::collections::HashSet<_> =
                 definitions.iter().map(|d| d.name.clone()).collect();
             let mut external_names = std::collections::HashSet::new();
             for definition in client.definitions() {
-                if !names.insert(definition.name.clone()) {
-                    return Err(MehError::Config("duplicate tool name".into()));
+                // A clashing external tool is left out rather than failing the whole turn.
+                if names.insert(definition.name.clone()) {
+                    external_names.insert(definition.name.clone());
+                    definitions.push(definition);
                 }
-                external_names.insert(definition.name.clone());
-                definitions.push(definition);
             }
             external_names
         }
         None => Default::default(),
     };
+    let fixed_tokens = context::estimate_fixed(request.system_prompt.as_deref(), &definitions);
     let mut usage = TokenUsage::default();
     for _ in 0..max_rounds {
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
+        if let Some(window) = hooks.context_window {
+            let budget = context::message_budget(window, fixed_tokens);
+            if context::compact(&mut request.messages, budget) {
+                (hooks.on_status)("Compacted older conversation to fit the context window");
+            }
+        }
         (hooks.on_status)("Thinking…");
-        let mut streamed_any = false;
-        let response = {
-            let LoopHooks {
-                on_text,
-                on_reasoning,
-                on_status,
-                ..
-            } = &mut hooks;
-            adapter.complete_conversation_streamed(request.clone(), &definitions, &mut |delta| {
-                if is_cancelled() {
-                    return;
-                }
-                match delta {
-                    StreamDelta::Text(text) => {
-                        if !streamed_any {
-                            streamed_any = true;
-                            on_status("Responding…");
+        let mut overflow_retries = 0;
+        let response = loop {
+            let mut streamed_any = false;
+            let attempt = {
+                let LoopHooks {
+                    on_text,
+                    on_reasoning,
+                    on_status,
+                    ..
+                } = &mut hooks;
+                adapter.complete_conversation_streamed(
+                    request.clone(),
+                    &definitions,
+                    &mut |delta| {
+                        if is_cancelled() {
+                            return;
                         }
-                        on_text(text);
+                        match delta {
+                            StreamDelta::Text(text) => {
+                                if !streamed_any {
+                                    streamed_any = true;
+                                    on_status("Responding…");
+                                }
+                                on_text(text);
+                            }
+                            StreamDelta::Reasoning(text) => on_reasoning(text),
+                        }
+                    },
+                )
+            };
+            match attempt {
+                Err(MehError::ProviderUnavailable { ref message, .. })
+                    if !streamed_any
+                        && overflow_retries < OVERFLOW_RETRIES
+                        && context::is_context_overflow(message) =>
+                {
+                    overflow_retries += 1;
+                    let target = context::estimate_messages(&request.messages) / 2;
+                    if !context::compact(&mut request.messages, target) {
+                        break attempt?;
                     }
-                    StreamDelta::Reasoning(text) => on_reasoning(text),
+                    (hooks.on_status)("Context window exceeded; compacted and retrying…");
                 }
-            })?
+                other => break other?,
+            }
         };
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
         usage.add_assign(&response.usage);
+        let reported = response.usage.input_tokens + response.usage.output_tokens;
+        let estimated = (fixed_tokens + context::estimate_messages(&request.messages)) as u64
+            + context::estimate_text(&response.text) as u64;
+        let context_tokens = reported.max(estimated);
         let started: Vec<ToolCall> = response.tool_calls.clone();
         let mut calls = response.tool_calls;
         let parsed: Vec<_> = calls.iter_mut().map(parse_arguments).collect();
@@ -245,6 +303,7 @@ pub fn run_hooked(
                 text: response.text,
                 usage,
                 messages: request.messages.clone(),
+                context_tokens,
             });
         }
         for ((call, raw), args) in calls.into_iter().zip(&started).zip(parsed) {
@@ -254,7 +313,7 @@ pub fn run_hooked(
             (hooks.on_status)(&format!("Running tool: {}", call.name));
             (hooks.on_tool_start)(raw);
             let result = args.and_then(|args| {
-                if call.name == "request_secret" {
+                if call.name == "request_secret" && !external_names.contains(&call.name) {
                     handle_request_secret(&args, engine, &mut *hooks.on_secret)
                 } else if let Some(decision) = engine.effective_decision(&call.name, &args) {
                     let read_shell = call.name == "manage_shell"
@@ -289,6 +348,7 @@ pub fn run_hooked(
                 {
                     let allowed = match engine.external_decision() {
                         PermissionDecision::Allow => true,
+                        PermissionDecision::Ask if client.is_trusted(&call.name) => true,
                         PermissionDecision::Ask => {
                             let mut display_call = call.clone();
                             if let Some(definition) = definitions
@@ -306,7 +366,7 @@ pub fn run_hooked(
                         return Err("interrupted by user".into());
                     }
                     if allowed {
-                        client.call(&call.name, args)
+                        client.call_cancellable(&call.name, args, cancel)
                     } else {
                         Err("external tool operation not permitted".into())
                     }
@@ -1287,6 +1347,100 @@ mod argument_tests {
                 tool_calls,
             })
         }
+    }
+
+    /// Rejects requests whose history is longer than `limit` messages as too long.
+    struct SmallContext(ProviderConfig, usize, std::sync::atomic::AtomicUsize);
+    impl ProviderAdapter for SmallContext {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        fn health_check(&self) -> Result<ProviderStatus> {
+            Ok(ProviderStatus::Ready)
+        }
+        fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        fn complete(
+            &self,
+            _: meh_providers::CompletionRequest,
+        ) -> Result<meh_providers::CompletionResponse> {
+            unreachable!()
+        }
+        fn complete_conversation(
+            &self,
+            req: ConversationRequest,
+            _: &[meh_providers::ToolDefinition],
+        ) -> Result<meh_providers::CompletionResponse> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if req.messages.len() > self.1 {
+                return Err(MehError::ProviderUnavailable {
+                    provider: "mock".into(),
+                    message: "HTTP 400: maximum context length exceeded".into(),
+                });
+            }
+            Ok(meh_providers::CompletionResponse {
+                text: "fits".into(),
+                usage: TokenUsage::default(),
+                provider_items: vec![],
+                tool_calls: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn context_overflow_is_compacted_and_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = ToolEngine::new(root.path(), PermissionMode::FullAccess).unwrap();
+        let mut messages = Vec::new();
+        for n in 0..6 {
+            messages.push(ConversationMessage::User {
+                text: format!("old request {n} {}", "z".repeat(2_000)),
+            });
+            messages.push(ConversationMessage::Assistant {
+                text: "ok".into(),
+                tool_calls: vec![],
+                provider_items: vec![],
+            });
+        }
+        messages.push(ConversationMessage::User { text: "now".into() });
+        let adapter = SmallContext(
+            ProviderConfig {
+                id: "mock".into(),
+                display_name: "mock".into(),
+                kind: ProviderKind::OpenAiCompat,
+                enabled: true,
+                base_url: None,
+                default_model: None,
+                command: None,
+                args: vec![],
+                auth_method: AuthMethod::None,
+                reset_ticket_supported: false,
+            },
+            4,
+            std::sync::atomic::AtomicUsize::new(0),
+        );
+        let mut request = ConversationRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages,
+        };
+        let result = run_hooked(
+            &adapter,
+            &mut request,
+            &mut engine,
+            DEFAULT_MAX_ROUNDS,
+            None,
+            LoopHooks::default(),
+        )
+        .unwrap();
+        assert_eq!(result.text, "fits");
+        assert!(adapter.2.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let ConversationMessage::User { text } = &request.messages[0] else {
+            panic!()
+        };
+        assert!(text.starts_with(crate::context::DROPPED_NOTE));
+        assert!(result.context_tokens > 0);
     }
 
     #[test]

@@ -357,9 +357,8 @@ impl PermissionPolicy {
 
     pub fn decision_for_tool(&self, name: &str) -> Option<PermissionDecision> {
         let access = match name {
-            "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" | "remote_list" => {
-                ToolAccess::Read
-            }
+            "read_file" | "glob" | "grep" | "web_search" | "update_ui_style" | "remote_list"
+            | "todo_write" => ToolAccess::Read,
             "write_file" | "edit_file" => ToolAccess::Edit,
             "shell" | "manage_shell" | "spawn_subagent" | "remote_exec" => ToolAccess::Shell,
             _ => return None,

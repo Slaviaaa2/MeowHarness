@@ -1,10 +1,16 @@
-//! ACP v1 stdio bridge; session state and model routing are owned by the host.
+//! ACP v1 over stdio. The agent side (`meh --acp`) is driven by a host-supplied [`Backend`];
+//! the client side drives external ACP agents. Session state and model routing belong to the host.
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallUpdate,
+    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
+    ContentChunk, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, Meta,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
+    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigOption,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, ToolCallUpdate,
 };
 use agent_client_protocol::{Agent, Stdio};
 use std::collections::HashMap;
@@ -14,35 +20,142 @@ use std::sync::{
 };
 use std::time::Duration;
 
-/// How long a permission request may wait for the client before it is treated as denied.
-const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a permission request may wait for the client before it is treated as rejected.
+const PERMISSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Host implements session creation and prompt execution, including permissions.
-pub trait Backend: Send + Sync + 'static {
-    fn new_session(&self, request: NewSessionRequest) -> anyhow::Result<String>;
-    /// Run one prompt turn on a blocking worker thread. Output, tool progress and permission
-    /// requests go through `turn`; return `Cancelled` once `turn.is_cancelled()` is observed.
-    fn prompt(&self, request: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason>;
-    /// Return ACP v1 session configuration options (such as the selectable model list) for `session_id`.
-    fn session_config_options(&self, _session_id: &str) -> Vec<SessionConfigOption> {
-        Vec::new()
+/// What a session setup request (`session/new`, `load`, `resume`) answers.
+#[derive(Debug, Clone)]
+pub struct SessionSetup {
+    pub session_id: String,
+    pub modes: Option<SessionModeState>,
+    pub config_options: Vec<SessionConfigOption>,
+}
+
+impl SessionSetup {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            modes: None,
+            config_options: Vec::new(),
+        }
     }
-    /// Apply a client-initiated `session/set_config_option` change and return the refreshed options.
+}
+
+/// Capabilities of an agent that only supports the baseline session lifecycle.
+pub fn baseline_capabilities() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .prompt_capabilities(PromptCapabilities::new().embedded_context(true))
+        .mcp_capabilities(McpCapabilities::new().http(true))
+        .session_capabilities(
+            SessionCapabilities::new()
+                .additional_directories(SessionAdditionalDirectoriesCapabilities::new()),
+        )
+}
+
+/// The host side of `meh --acp`. Methods run on blocking worker threads.
+pub trait Backend: Send + Sync + 'static {
+    /// Capabilities advertised in the `initialize` response.
+    fn capabilities(&self) -> AgentCapabilities {
+        baseline_capabilities()
+    }
+    /// The client's `initialize` request (its name and capabilities), before any session.
+    fn initialize(&self, _request: &InitializeRequest) {}
+    fn new_session(&self, request: NewSessionRequest) -> anyhow::Result<SessionSetup>;
+    /// Reopen a stored session. The returned updates replay its history to the client.
+    fn load_session(
+        &self,
+        _request: LoadSessionRequest,
+    ) -> anyhow::Result<(SessionSetup, Vec<SessionUpdate>)> {
+        anyhow::bail!("session/load is not supported")
+    }
+    /// Reopen a stored session without replaying its history.
+    fn resume_session(&self, _request: ResumeSessionRequest) -> anyhow::Result<SessionSetup> {
+        anyhow::bail!("session/resume is not supported")
+    }
+    fn list_sessions(&self, _request: ListSessionsRequest) -> anyhow::Result<ListSessionsResponse> {
+        anyhow::bail!("session/list is not supported")
+    }
+    /// Release a session's resources. Its stored history stays loadable.
+    fn close_session(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn set_session_mode(&self, _request: SetSessionModeRequest) -> anyhow::Result<()> {
+        anyhow::bail!("session modes are not supported")
+    }
+    /// Apply a `session/set_config_option` change and return the refreshed options.
     fn set_session_config_option(
         &self,
         _request: SetSessionConfigOptionRequest,
     ) -> anyhow::Result<Vec<SessionConfigOption>> {
         anyhow::bail!("session configuration options are not supported")
     }
+    /// Run one prompt turn. Output, tool progress and permission requests go through `turn`;
+    /// return once `turn.is_cancelled()` is observed (the client already got `cancelled`).
+    fn prompt(&self, request: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason>;
 }
 
 /// One-time approval callback `(title, arguments) -> allowed` used by hosts that forward
 /// permission requests from nested agents.
 pub type ApprovalHandler = Arc<dyn Fn(String, String) -> bool + Send + Sync>;
 
+/// The client's answer to a permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    /// Allowed this one time.
+    Once,
+    /// Allowed, and the client asked not to be asked again for this kind of operation.
+    Always,
+    /// Rejected, cancelled, timed out, or the client went away.
+    Rejected,
+}
+
+impl Approval {
+    pub fn allowed(self) -> bool {
+        self != Self::Rejected
+    }
+}
+
+const ALLOW_ONCE: &str = "allow";
+const ALLOW_ALWAYS: &str = "allow-always";
+const REJECT: &str = "reject";
+
+/// Options offered for a permission request; `always` names what "always allow" covers.
+pub fn permission_options(always: Option<&str>) -> Vec<PermissionOption> {
+    let mut options = vec![PermissionOption::new(
+        ALLOW_ONCE,
+        "Allow",
+        PermissionOptionKind::AllowOnce,
+    )];
+    if let Some(scope) = always {
+        options.push(PermissionOption::new(
+            ALLOW_ALWAYS,
+            format!("Always allow {scope} in this session"),
+            PermissionOptionKind::AllowAlways,
+        ));
+    }
+    options.push(PermissionOption::new(
+        REJECT,
+        "Reject",
+        PermissionOptionKind::RejectOnce,
+    ));
+    options
+}
+
+fn approval_of(outcome: &RequestPermissionOutcome) -> Approval {
+    match outcome {
+        RequestPermissionOutcome::Selected(selected) => match &*selected.option_id.0 {
+            ALLOW_ONCE => Approval::Once,
+            ALLOW_ALWAYS => Approval::Always,
+            _ => Approval::Rejected,
+        },
+        _ => Approval::Rejected,
+    }
+}
+
 struct PermissionAsk {
     tool_call: ToolCallUpdate,
-    reply: std::sync::mpsc::Sender<bool>,
+    options: Vec<PermissionOption>,
+    reply: std::sync::mpsc::Sender<Approval>,
 }
 
 /// The live channel of one prompt turn: ordered session updates, blocking permission
@@ -70,8 +183,11 @@ impl PromptTurn {
         (turn, updates_rx, permissions_rx)
     }
     /// Stream a session update; updates reach the client before the turn's response.
+    /// Nothing is sent once the turn was cancelled.
     pub fn send(&self, update: SessionUpdate) {
-        let _ = self.updates.send(update);
+        if !self.is_cancelled() {
+            let _ = self.updates.send(update);
+        }
     }
     /// Stream a piece of the answer.
     pub fn message_chunk(&self, text: &str) {
@@ -85,18 +201,31 @@ impl PromptTurn {
             ContentBlock::Text(TextContent::new(text)),
         )));
     }
-    /// Ask the client to allow `tool_call` once. Blocks the worker thread; returns `false`
-    /// when denied, cancelled, disconnected, or unanswered for five minutes.
-    pub fn request_permission(&self, tool_call: ToolCallUpdate) -> bool {
+    /// Ask the client to allow `tool_call`. `always` (such as "file edits") adds an
+    /// "always allow" option. Blocks the worker thread until the client answers.
+    pub fn request_permission(&self, tool_call: ToolCallUpdate, always: Option<&str>) -> Approval {
         if self.is_cancelled() {
-            return false;
+            return Approval::Rejected;
         }
         let (reply, answer) = std::sync::mpsc::channel();
-        self.permissions
-            .send(PermissionAsk { tool_call, reply })
-            .is_ok()
-            && answer.recv().unwrap_or(false)
-            && !self.is_cancelled()
+        let asked = self
+            .permissions
+            .send(PermissionAsk {
+                tool_call,
+                options: permission_options(always),
+                reply,
+            })
+            .is_ok();
+        let approval = if asked {
+            answer.recv().unwrap_or(Approval::Rejected)
+        } else {
+            Approval::Rejected
+        };
+        if self.is_cancelled() {
+            Approval::Rejected
+        } else {
+            approval
+        }
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
@@ -110,13 +239,13 @@ impl PromptTurn {
 /// Run `work` with a turn that is not attached to a connection: permission requests are
 /// answered by `decide` and every update is returned. For in-process callers and tests.
 pub fn run_local_turn<T>(
-    decide: impl Fn(&ToolCallUpdate) -> bool + Send + 'static,
+    decide: impl Fn(&ToolCallUpdate, &[PermissionOption]) -> Approval + Send + 'static,
     work: impl FnOnce(PromptTurn) -> T,
 ) -> (T, Vec<SessionUpdate>) {
     let (turn, mut updates, mut permissions) = PromptTurn::channel();
     let responder = std::thread::spawn(move || {
         while let Some(ask) = permissions.blocking_recv() {
-            let _ = ask.reply.send(decide(&ask.tool_call));
+            let _ = ask.reply.send(decide(&ask.tool_call, &ask.options));
         }
     });
     let result = work(turn);
@@ -142,9 +271,50 @@ pub fn agent_text(updates: &[SessionUpdate]) -> String {
         .collect()
 }
 
+/// `_meta` marking a replayed history update (`session/load`).
+fn replay_meta() -> Meta {
+    let mut meta = Meta::new();
+    meta.insert("isReplay".into(), serde_json::Value::Bool(true));
+    meta
+}
+
 /// Run an ACP v1 server on standard input and output.
 pub async fn serve_stdio(backend: Arc<dyn Backend>) -> agent_client_protocol::Result<()> {
     serve(backend, Stdio::new()).await
+}
+
+/// Run `work` on a blocking thread and flatten join failures into the error.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| anyhow::anyhow!("worker failed: {error}"))?
+}
+
+/// Error text for the client: the whole cause chain.
+fn describe(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+/// A running turn: its cancellation flag and the signal that wakes its forwarding loop.
+#[derive(Clone)]
+struct Running {
+    cancelled: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+type RunningTurns = Arc<Mutex<HashMap<String, Running>>>;
+
+fn cancel_running(running: &RunningTurns, session_id: &str) {
+    if let Some(turn) = running
+        .lock()
+        .ok()
+        .and_then(|map| map.get(session_id).cloned())
+    {
+        turn.cancelled.store(true, Ordering::Release);
+        turn.wake.notify_one();
+    }
 }
 
 /// Serve on an ACP transport.
@@ -152,106 +322,162 @@ pub async fn serve(
     backend: Arc<dyn Backend>,
     transport: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
 ) -> agent_client_protocol::Result<()> {
-    use agent_client_protocol::v1::schema::{
-        AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities,
-        SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
-    };
-    let sessions = backend.clone();
-    let config_options_backend = backend.clone();
-    let prompts = backend;
-    // Cancellation flags of the turns currently running, by session id.
-    let running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
-    let cancels = running.clone();
+    let running: RunningTurns = Arc::default();
+    let init_backend = backend.clone();
+    let new_backend = backend.clone();
+    let load_backend = backend.clone();
+    let resume_backend = backend.clone();
+    let list_backend = backend.clone();
+    let close_backend = backend.clone();
+    let close_running = running.clone();
+    let mode_backend = backend.clone();
+    let config_backend = backend.clone();
+    let cancel_running_turns = running.clone();
+    let prompt_backend = backend;
     Agent
         .v1()
         .name("meh")
         .on_receive_request(
             async move |init: InitializeRequest, responder, _| {
+                let backend = init_backend.clone();
+                let version = init.protocol_version;
+                let capabilities = blocking(move || {
+                    backend.initialize(&init);
+                    Ok(backend.capabilities())
+                })
+                .await
+                .unwrap_or_else(|_| baseline_capabilities());
                 responder.respond(
-                    InitializeResponse::new(init.protocol_version)
+                    InitializeResponse::new(version)
                         .agent_info(
                             Implementation::new("meh", env!("CARGO_PKG_VERSION"))
                                 .title("Meow Harness"),
                         )
-                        .agent_capabilities(
-                            AgentCapabilities::new()
-                                .prompt_capabilities(PromptCapabilities::new().embedded_context(true))
-                                .mcp_capabilities(McpCapabilities::new().http(true))
-                                .session_capabilities(SessionCapabilities::new().additional_directories(
-                                    SessionAdditionalDirectoriesCapabilities::new(),
-                                )),
-                        ),
+                        .agent_capabilities(capabilities),
                 )
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: NewSessionRequest, responder, _| {
-                let backend = sessions.clone();
-                // Session setup starts MCP servers and may discover models over the network.
-                let created = tokio::task::spawn_blocking(move || {
-                    backend.new_session(request).map(|id| {
-                        let options = backend.session_config_options(&id);
-                        (id, options)
-                    })
-                })
-                .await;
-                match created {
-                    Ok(Ok((id, options))) => {
-                        let mut response = NewSessionResponse::new(id);
-                        if !options.is_empty() {
-                            response = response.config_options(options);
+                let backend = new_backend.clone();
+                match blocking(move || backend.new_session(request)).await {
+                    Ok(setup) => {
+                        let mut response =
+                            NewSessionResponse::new(setup.session_id).modes(setup.modes);
+                        if !setup.config_options.is_empty() {
+                            response = response.config_options(setup.config_options);
                         }
                         responder.respond(response)
                     }
-                    Ok(Err(error)) => responder.respond_with_internal_error(error),
-                    Err(error) => responder.respond_with_internal_error(error),
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoadSessionRequest, responder, connection| {
+                let backend = load_backend.clone();
+                match blocking(move || backend.load_session(request)).await {
+                    Ok((setup, replay)) => {
+                        // History reaches the client before the response, as ACP requires.
+                        for update in replay {
+                            connection.send_notification(
+                                SessionNotification::new(setup.session_id.clone(), update)
+                                    .meta(replay_meta()),
+                            )?;
+                        }
+                        let mut response = LoadSessionResponse::new().modes(setup.modes);
+                        if !setup.config_options.is_empty() {
+                            response = response.config_options(setup.config_options);
+                        }
+                        responder.respond(response)
+                    }
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ResumeSessionRequest, responder, _| {
+                let backend = resume_backend.clone();
+                match blocking(move || backend.resume_session(request)).await {
+                    Ok(setup) => {
+                        let mut response = ResumeSessionResponse::new().modes(setup.modes);
+                        if !setup.config_options.is_empty() {
+                            response = response.config_options(setup.config_options);
+                        }
+                        responder.respond(response)
+                    }
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ListSessionsRequest, responder, _| {
+                let backend = list_backend.clone();
+                match blocking(move || backend.list_sessions(request)).await {
+                    Ok(response) => responder.respond(response),
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: CloseSessionRequest, responder, _| {
+                let id = request.session_id.to_string();
+                cancel_running(&close_running, &id);
+                let backend = close_backend.clone();
+                match blocking(move || backend.close_session(&id)).await {
+                    Ok(()) => responder.respond(CloseSessionResponse::new()),
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionModeRequest, responder, _| {
+                let backend = mode_backend.clone();
+                match blocking(move || backend.set_session_mode(request)).await {
+                    Ok(()) => responder.respond(SetSessionModeResponse::new()),
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
                 }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: SetSessionConfigOptionRequest, responder, _| {
-                let backend = config_options_backend.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    backend.set_session_config_option(request)
-                })
-                .await;
-                match result {
-                    Ok(Ok(options)) => {
-                        responder.respond(SetSessionConfigOptionResponse::new(options))
-                    }
-                    Ok(Err(error)) => responder.respond_with_internal_error(error),
-                    Err(error) => responder.respond_with_internal_error(error),
+                let backend = config_backend.clone();
+                match blocking(move || backend.set_session_config_option(request)).await {
+                    Ok(options) => responder.respond(SetSessionConfigOptionResponse::new(options)),
+                    Err(error) => responder.respond_with_internal_error(describe(&error)),
                 }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _| {
-                if let Some(flag) = cancels
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&notification.session_id.to_string()).cloned())
-                {
-                    flag.store(true, Ordering::Release);
-                }
+                cancel_running(&cancel_running_turns, &notification.session_id.to_string());
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
             async move |request: PromptRequest, responder, connection| {
-                let backend = prompts.clone();
+                let backend = prompt_backend.clone();
                 let running = running.clone();
                 let task_connection = connection.clone();
                 connection.spawn(async move {
                     let session_id = request.session_id.clone();
                     let key = session_id.to_string();
                     let (turn, mut updates, mut permissions) = PromptTurn::channel();
-                    let cancelled = turn.cancel_flag();
+                    let this = Running {
+                        cancelled: turn.cancel_flag(),
+                        wake: Arc::new(tokio::sync::Notify::new()),
+                    };
                     if let Ok(mut map) = running.lock() {
-                        map.insert(key.clone(), cancelled.clone());
+                        map.insert(key.clone(), this.clone());
                     }
                     let mut task =
                         tokio::task::spawn_blocking(move || backend.prompt(request, turn));
@@ -262,34 +488,44 @@ pub async fn serve(
                                 task_connection.send_notification(SessionNotification::new(session_id.clone(), update))?;
                             }
                             Some(ask) = permissions.recv() => {
-                                let options = vec![
-                                    PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
-                                    PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
-                                ];
-                                let request = RequestPermissionRequest::new(session_id.clone(), ask.tool_call, options);
+                                let request = RequestPermissionRequest::new(session_id.clone(), ask.tool_call, ask.options);
                                 let answer = tokio::time::timeout(PERMISSION_TIMEOUT, task_connection.send_request(request).block_task()).await;
-                                let allowed = matches!(answer, Ok(Ok(response)) if matches!(response.outcome, RequestPermissionOutcome::Selected(ref selected) if selected.option_id.to_string() == "allow"));
-                                let _ = ask.reply.send(allowed);
+                                let approval = match answer {
+                                    Ok(Ok(response)) => approval_of(&response.outcome),
+                                    _ => Approval::Rejected,
+                                };
+                                let _ = ask.reply.send(approval);
                             }
-                            result = &mut task => break result,
+                            _ = this.wake.notified(), if !this.cancelled.load(Ordering::Acquire) => {}
+                            result = &mut task => break Some(result),
+                        }
+                        if this.cancelled.load(Ordering::Acquire) {
+                            // Answer `cancelled` right away; the worker winds down on its own
+                            // and the session's next turn waits for it.
+                            break None;
                         }
                     };
-                    // Everything the worker streamed must reach the client before the response.
-                    while let Ok(update) = updates.try_recv() {
-                        task_connection.send_notification(SessionNotification::new(session_id.clone(), update))?;
+                    if let Some(result) = &result {
+                        if result.is_ok() {
+                            // Everything the worker streamed reaches the client before the response.
+                            while let Ok(update) = updates.try_recv() {
+                                task_connection.send_notification(SessionNotification::new(session_id.clone(), update))?;
+                            }
+                        }
                     }
                     if let Ok(mut map) = running.lock() {
-                        if map.get(&key).is_some_and(|flag| Arc::ptr_eq(flag, &cancelled)) {
+                        if map.get(&key).is_some_and(|turn| Arc::ptr_eq(&turn.cancelled, &this.cancelled)) {
                             map.remove(&key);
                         }
                     }
-                    let was_cancelled = cancelled.load(Ordering::Acquire);
+                    let was_cancelled = this.cancelled.load(Ordering::Acquire);
                     match result {
-                        Ok(Ok(stop)) => responder.respond(PromptResponse::new(if was_cancelled { StopReason::Cancelled } else { stop })),
+                        None => responder.respond(PromptResponse::new(StopReason::Cancelled)),
+                        Some(Ok(Ok(stop))) => responder.respond(PromptResponse::new(if was_cancelled { StopReason::Cancelled } else { stop })),
                         // ACP requires a `cancelled` stop reason, not an error, after session/cancel.
-                        Ok(Err(_)) | Err(_) if was_cancelled => responder.respond(PromptResponse::new(StopReason::Cancelled)),
-                        Ok(Err(error)) => responder.respond_with_internal_error(error),
-                        Err(error) => responder.respond_with_internal_error(error),
+                        Some(Ok(Err(_)) | Err(_)) if was_cancelled => responder.respond(PromptResponse::new(StopReason::Cancelled)),
+                        Some(Ok(Err(error))) => responder.respond_with_internal_error(describe(&error)),
+                        Some(Err(error)) => responder.respond_with_internal_error(error),
                     }
                 })
             },
@@ -308,8 +544,8 @@ mod tests {
     use agent_client_protocol::{Channel, Client};
     struct Echo;
     impl Backend for Echo {
-        fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
-            Ok("test-session".into())
+        fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+            Ok(SessionSetup::new("test-session"))
         }
         fn prompt(&self, _: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason> {
             turn.message_chunk("hello");
@@ -333,23 +569,30 @@ mod tests {
     }
     struct ApprovalBackend;
     impl Backend for ApprovalBackend {
-        fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
-            Ok("approval-session".into())
+        fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+            Ok(SessionSetup::new("approval-session"))
         }
         fn prompt(&self, _: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason> {
             use agent_client_protocol::v1::schema::ToolCallUpdateFields;
-            let allowed = turn.request_permission(ToolCallUpdate::new(
-                "call-1",
-                ToolCallUpdateFields::new()
-                    .title("write_file".to_string())
-                    .raw_input(serde_json::json!({"path":"a"})),
-            ));
-            turn.message_chunk(if allowed { "allowed" } else { "denied" });
+            let approval = turn.request_permission(
+                ToolCallUpdate::new(
+                    "call-1",
+                    ToolCallUpdateFields::new()
+                        .title("write_file".to_string())
+                        .raw_input(serde_json::json!({"path":"a"})),
+                ),
+                Some("file edits"),
+            );
+            turn.message_chunk(match approval {
+                Approval::Once => "once",
+                Approval::Always => "always",
+                Approval::Rejected => "denied",
+            });
             Ok(StopReason::EndTurn)
         }
     }
     struct ApprovalClient {
-        allow: bool,
+        choice: &'static str,
         updates: std::sync::Mutex<Vec<String>>,
         requests: std::sync::atomic::AtomicUsize,
     }
@@ -379,17 +622,30 @@ mod tests {
                 request.tool_call.fields.raw_input.as_ref().unwrap()["path"],
                 "a"
             );
+            let kinds: Vec<_> = request.options.iter().map(|o| o.kind).collect();
+            assert_eq!(
+                kinds,
+                [
+                    agent_client_protocol::v1::schema::PermissionOptionKind::AllowOnce,
+                    agent_client_protocol::v1::schema::PermissionOptionKind::AllowAlways,
+                    agent_client_protocol::v1::schema::PermissionOptionKind::RejectOnce
+                ]
+            );
             RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
-                SelectedPermissionOutcome::new(if self.allow { "allow" } else { "reject" }),
+                SelectedPermissionOutcome::new(self.choice),
             ))
         }
     }
     #[tokio::test]
-    async fn forwards_one_time_approval_without_blocking_connection() -> anyhow::Result<()> {
-        for allow in [true, false] {
+    async fn forwards_approval_choices_without_blocking_connection() -> anyhow::Result<()> {
+        for (choice, expected) in [
+            ("allow", "once"),
+            ("allow-always", "always"),
+            ("reject", "denied"),
+        ] {
             let (server, client) = Channel::duplex();
             let events = Arc::new(ApprovalClient {
-                allow,
+                choice,
                 updates: Default::default(),
                 requests: Default::default(),
             });
@@ -409,10 +665,7 @@ mod tests {
             };
             tokio::time::timeout(std::time::Duration::from_secs(5), both).await??;
             assert_eq!(events.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(
-                events.updates.lock().unwrap().as_slice(),
-                &[if allow { "allowed" } else { "denied" }]
-            );
+            assert_eq!(events.updates.lock().unwrap().as_slice(), &[expected]);
         }
         Ok(())
     }
@@ -454,9 +707,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct NoRoots(AtomicUsize);
         impl Backend for NoRoots {
-            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok("unexpected".into())
+                Ok(SessionSetup::new("unexpected"))
             }
             fn prompt(&self, _: PromptRequest, _: PromptTurn) -> anyhow::Result<StopReason> {
                 unreachable!()
@@ -477,8 +730,8 @@ mod tests {
                 {
                     let backend = backend.clone();
                     async move |request: NewSessionRequest, responder, _| {
-                        let id = backend.new_session(request).unwrap();
-                        responder.respond(NewSessionResponse::new(id))
+                        let setup = backend.new_session(request).unwrap();
+                        responder.respond(NewSessionResponse::new(setup.session_id))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -536,25 +789,14 @@ mod tests {
         };
         struct ConfigurableBackend(std::sync::Mutex<String>);
         impl Backend for ConfigurableBackend {
-            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
-                Ok("cfg-session".into())
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+                let mut setup = SessionSetup::new("cfg-session");
+                setup.config_options = self.session_config_options();
+                Ok(setup)
             }
             fn prompt(&self, _: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason> {
                 turn.message_chunk(&self.0.lock().unwrap());
                 Ok(StopReason::EndTurn)
-            }
-            fn session_config_options(&self, _: &str) -> Vec<SessionConfigOption> {
-                let current = self.0.lock().unwrap().clone();
-                vec![SessionConfigOption::select(
-                    "model",
-                    "Model",
-                    current,
-                    vec![
-                        SessionConfigSelectOption::new("p:m1", "Model One"),
-                        SessionConfigSelectOption::new("p:m2", "Model Two"),
-                    ],
-                )
-                .category(SessionConfigOptionCategory::Model)]
             }
             fn set_session_config_option(
                 &self,
@@ -567,7 +809,22 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("expected value id"))?
                     .to_string();
                 *self.0.lock().unwrap() = next;
-                Ok(self.session_config_options(&request.session_id.to_string()))
+                Ok(self.session_config_options())
+            }
+        }
+        impl ConfigurableBackend {
+            fn session_config_options(&self) -> Vec<SessionConfigOption> {
+                let current = self.0.lock().unwrap().clone();
+                vec![SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    current,
+                    vec![
+                        SessionConfigSelectOption::new("p:m1", "Model One"),
+                        SessionConfigSelectOption::new("p:m2", "Model Two"),
+                    ],
+                )
+                .category(SessionConfigOptionCategory::Model)]
             }
         }
         let backend = Arc::new(ConfigurableBackend(std::sync::Mutex::new("p:m1".into())));
@@ -664,12 +921,151 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn cancel_is_answered_before_a_slow_worker_finishes() -> anyhow::Result<()> {
+        /// Ignores cancellation for a long time, like a provider stream that cannot be aborted.
+        struct Stubborn;
+        impl Backend for Stubborn {
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+                Ok(SessionSetup::new("stubborn"))
+            }
+            fn prompt(&self, _: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason> {
+                std::thread::sleep(Duration::from_secs(3));
+                turn.message_chunk("too late");
+                Ok(StopReason::EndTurn)
+            }
+        }
+        let events = Arc::new(Events(std::sync::Mutex::new(Vec::new())));
+        let recorded = events.clone();
+        let (server, client) = Channel::duplex();
+        let client_future = Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _| {
+                    recorded.update(notification);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client, |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new("/tmp"))
+                    .block_task()
+                    .await?;
+                let prompt = connection.send_request(PromptRequest::new(
+                    session.session_id.clone(),
+                    vec![ContentBlock::Text(TextContent::new("go"))],
+                ));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let cancelled_at = std::time::Instant::now();
+                connection.send_notification(CancelNotification::new(session.session_id))?;
+                let response = prompt.block_task().await?;
+                assert_eq!(response.stop_reason, StopReason::Cancelled);
+                assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+                Ok(())
+            });
+        let server_future = serve(Arc::new(Stubborn), server);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = client_future => result,
+                result = server_future => result,
+            }
+        })
+        .await??;
+        assert!(agent_text(
+            &events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|n| n.update.clone())
+                .collect::<Vec<_>>()
+        )
+        .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_session_replays_history_before_responding() -> anyhow::Result<()> {
+        use agent_client_protocol::v1::schema::{ContentChunk, LoadSessionRequest};
+        struct Stored;
+        impl Backend for Stored {
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+                anyhow::bail!("unused")
+            }
+            fn load_session(
+                &self,
+                request: LoadSessionRequest,
+            ) -> anyhow::Result<(SessionSetup, Vec<SessionUpdate>)> {
+                Ok((
+                    SessionSetup::new(request.session_id.to_string()),
+                    vec![
+                        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("question"),
+                        ))),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("answer"),
+                        ))),
+                    ],
+                ))
+            }
+            fn prompt(&self, _: PromptRequest, _: PromptTurn) -> anyhow::Result<StopReason> {
+                unreachable!()
+            }
+        }
+        let events = Arc::new(Events(std::sync::Mutex::new(Vec::new())));
+        let recorded = events.clone();
+        let seen_at_response = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = seen_at_response.clone();
+        let counted = events.clone();
+        let (server, client) = Channel::duplex();
+        let client_future = Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _| {
+                    recorded.update(notification);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client, |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                connection
+                    .send_request(LoadSessionRequest::new("stored-1", "/tmp"))
+                    .block_task()
+                    .await?;
+                seen.store(counted.0.lock().unwrap().len(), Ordering::SeqCst);
+                Ok(())
+            });
+        let (server_result, client_result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve(Arc::new(Stored), server), client_future)
+        })
+        .await?;
+        client_result?;
+        server_result?;
+        assert_eq!(seen_at_response.load(Ordering::SeqCst), 2);
+        let events = events.0.lock().unwrap();
+        assert_eq!(events[0].session_id.to_string(), "stored-1");
+        assert_eq!(
+            events[0].meta.as_ref().unwrap()["isReplay"],
+            serde_json::Value::Bool(true)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn streams_updates_before_response_and_honours_session_cancel() -> anyhow::Result<()> {
         /// Streams one chunk, then works until the client cancels.
         struct Slow;
         impl Backend for Slow {
-            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<String> {
-                Ok("slow".into())
+            fn new_session(&self, _: NewSessionRequest) -> anyhow::Result<SessionSetup> {
+                Ok(SessionSetup::new("slow"))
             }
             fn prompt(&self, _: PromptRequest, turn: PromptTurn) -> anyhow::Result<StopReason> {
                 turn.thought_chunk("planning");

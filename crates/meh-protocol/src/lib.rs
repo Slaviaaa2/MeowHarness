@@ -1,6 +1,5 @@
-//! ACP (`agent-client-protocol`) and MCP (`rmcp`) client/server integration descriptors.
-//!
-//! MCP transports use rmcp; ACP integration is still in progress.
+//! ACP (`agent-client-protocol`) and MCP (`rmcp`) clients and servers. Application state
+//! (sessions, providers, permissions) is supplied by the host crate.
 
 use serde::{Deserialize, Serialize};
 

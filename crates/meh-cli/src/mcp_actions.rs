@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn protocol_host_denies_mutations_by_default() {
         use meh_protocol::mcp::Backend;
-        let host = super::super::ProtocolHost::new(AppConfig::default());
+        let host = super::super::McpHost::new(AppConfig::default());
         assert!(host
             .invoke("meh_spawn_subagent", json!({"task": "hi"}))
             .is_err());

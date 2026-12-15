@@ -11,11 +11,35 @@ use std::{
 };
 
 const LIMIT: usize = 64 * 1024;
+/// After the process exits, its output readers get this long to reach end-of-file before
+/// the task is reported as exited anyway (a detached grandchild may keep a pipe open).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 struct Task {
     info: ShellTaskInfo,
     child: Child,
     last: Instant,
     _env: Option<ShellSecretEnv>,
+    /// Output readers (stdout, stderr) that have not reached end-of-file.
+    open_readers: u8,
+    /// Exit code and when the exit was first seen.
+    exit: Option<(i32, Instant)>,
+}
+impl Task {
+    /// The exit code once the process has exited and its output has been read (or the
+    /// readers had [`DRAIN_GRACE`] to finish).
+    fn finished(&mut self) -> Option<i32> {
+        if self.exit.is_none() {
+            if let Ok(Some(exit)) = self.child.try_wait() {
+                self.exit = Some((exit.code().unwrap_or(-1), Instant::now()));
+            }
+        }
+        match self.exit {
+            Some((code, seen)) if self.open_readers == 0 || seen.elapsed() >= DRAIN_GRACE => {
+                Some(code)
+            }
+            _ => None,
+        }
+    }
 }
 struct State {
     next: u64,
@@ -60,12 +84,14 @@ impl ShellManager {
             if !task.info.status.is_active() {
                 continue;
             }
-            let status = match task.child.try_wait() {
-                Ok(Some(exit)) => {
+            let status = match task.finished() {
+                // Reported once all output has been read, so the output is complete.
+                Some(code) => {
                     task.info.finished_at_unix = Some(now());
                     task._env = None;
-                    ShellStatus::Exited(exit.code().unwrap_or(-1))
+                    ShellStatus::Exited(code)
                 }
+                None if task.exit.is_some() => ShellStatus::Running,
                 _ if task.last.elapsed() >= self.idle
                     || (!task.info.output.is_empty()
                         && !task.info.output.ends_with('\n')
@@ -146,6 +172,8 @@ impl ShellManager {
                 child,
                 last: Instant::now(),
                 _env: Some(env),
+                open_readers: 2,
+                exit: None,
             },
         );
         s.version += 1;
@@ -199,6 +227,9 @@ impl ShellManager {
                         }
                     }
                     if count == 0 {
+                        if let Some(t) = state.lock().unwrap().tasks.get_mut(&n) {
+                            t.open_readers = t.open_readers.saturating_sub(1);
+                        }
                         break;
                     }
                 }
@@ -215,8 +246,8 @@ impl ShellManager {
             if !task.info.status.is_active() {
                 break;
             }
-            if let Ok(Some(exit)) = task.child.try_wait() {
-                task.info.status = ShellStatus::Exited(exit.code().unwrap_or(-1));
+            if let Some(code) = task.finished() {
+                task.info.status = ShellStatus::Exited(code);
                 task.info.finished_at_unix = Some(now());
                 task._env = None;
                 s.version += 1;

@@ -1,5 +1,6 @@
 //! Tool execution engine, `/goal` autonomous loop, cross-provider subagents, and cross-session IPC.
 
+pub mod context;
 pub mod goal_driver;
 pub mod goal_store;
 pub mod ipc;

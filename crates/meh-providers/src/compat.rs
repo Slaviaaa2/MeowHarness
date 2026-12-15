@@ -30,7 +30,7 @@ const RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_sec
 /// A 429 is retried in place only when the server asks for at most this long.
 const MAX_INLINE_RATE_LIMIT_WAIT_SECS: u64 = 10;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,

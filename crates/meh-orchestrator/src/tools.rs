@@ -17,8 +17,12 @@ const GREP_MAX_LINE_CHARS: usize = 300;
 const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Directory names `grep` never descends into: VCS metadata, dependencies, build output.
 const GREP_SKIPPED_DIRS: [&str; 3] = ["node_modules", "target", "__pycache__"];
+/// `grep` stops scanning after this many matching lines.
+const GREP_SCAN_LIMIT: usize = 5_000;
 /// `glob` returns at most this many paths.
 const GLOB_MAX_RESULTS: usize = 500;
+/// Path components `glob` leaves out unless the pattern names them.
+const GLOB_SKIPPED_DIRS: [&str; 4] = [".git", "node_modules", "target", "__pycache__"];
 /// Default and maximum wall-clock limit for a foreground `shell` command.
 const SHELL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const SHELL_MAX_TIMEOUT_SECS: u64 = 3600;
@@ -48,6 +52,12 @@ pub struct ToolEngine {
     web_search_store: Option<std::sync::Arc<dyn meh_config::credentials::CredentialStore>>,
     web_search_endpoints: Option<crate::web_search::WebSearchEndpoints>,
     ui_style_sink: Option<std::sync::Arc<dyn crate::ui_style::UiStyleSink>>,
+    /// Whether the host can prompt the user for `request_secret`.
+    secret_prompts: bool,
+    /// Set by the host while a turn runs; a running foreground command is killed when it flips.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Checklist maintained by the model through `todo_write`.
+    todos: Vec<TodoItem>,
     /// Tests ignore real environment variables so a developer's keys/URLs never leak in.
     #[cfg(test)]
     pub(crate) web_search_ignore_env: bool,
@@ -111,6 +121,39 @@ impl ToolEngine {
     /// Install the host sink behind `update_ui_style`; without one the tool reports itself unavailable.
     pub fn set_ui_style_sink(&mut self, sink: std::sync::Arc<dyn crate::ui_style::UiStyleSink>) {
         self.ui_style_sink = Some(sink);
+    }
+    /// Hide `request_secret` from the model when the host cannot prompt for secrets.
+    pub fn set_secret_prompts(&mut self, available: bool) {
+        self.secret_prompts = available;
+    }
+    /// Cancellation flag of the running turn; foreground `shell` commands stop when it is set.
+    pub fn set_cancel_flag(
+        &mut self,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.cancel = cancel;
+    }
+    /// The model's current `todo_write` checklist.
+    pub fn todos(&self) -> &[TodoItem] {
+        &self.todos
+    }
+    /// Restore a checklist (resumed sessions).
+    pub fn set_todos(&mut self, todos: Vec<TodoItem>) {
+        self.todos = todos;
+    }
+    /// Tool schemas the model may use in this session: tools whose backing service is not
+    /// configured (UI style sink, remotes, subagents, secret prompts) are left out.
+    pub fn available_definitions(&self) -> Vec<meh_providers::ToolDefinition> {
+        definitions()
+            .into_iter()
+            .filter(|d| match d.name.as_str() {
+                "update_ui_style" => self.ui_style_sink.is_some(),
+                "remote_list" | "remote_exec" => self.remotes.iter().any(|r| r.enabled),
+                "spawn_subagent" => self.subagent_spawner.is_some(),
+                "request_secret" => self.secret_prompts,
+                _ => true,
+            })
+            .collect()
     }
     /// Permission-gated live theme update: patch the sink's current theme and persist the result.
     fn update_ui_style(&self, args: &serde_json::Value, approved: bool) -> io::Result<String> {
@@ -222,6 +265,9 @@ impl ToolEngine {
             web_search_store: None,
             web_search_endpoints: None,
             ui_style_sink: None,
+            secret_prompts: true,
+            cancel: None,
+            todos: Vec::new(),
             #[cfg(test)]
             web_search_ignore_env: true,
         })
@@ -357,25 +403,76 @@ impl ToolEngine {
         new: &str,
         approved: bool,
     ) -> io::Result<()> {
+        self.edit_file_with(path, old, new, false, approved)
+            .map(|_| ())
+    }
+    /// Replace `old` with `new` (exactly once unless `replace_all`) and return how many
+    /// occurrences changed. Tolerates two common model slips: `read_file` line-number prefixes
+    /// copied into `old`/`new`, and `\n` line endings against a CRLF file.
+    pub fn edit_file_with(
+        &mut self,
+        path: impl AsRef<Path>,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+        approved: bool,
+    ) -> io::Result<usize> {
         self.authorize_tool("edit_file", approved)?;
+        if old.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`old` is empty; use write_file to create a file",
+            ));
+        }
+        if old == new {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`old` and `new` are identical; nothing to change",
+            ));
+        }
         let text = String::from_utf8(self.read_file_inner(path.as_ref())?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let found = if old.is_empty() {
-            0
-        } else {
-            text.matches(old).count()
-        };
-        if found != 1 {
-            let hint = if found == 0 {
-                "`old` was not found; read the file again and copy the exact text, including whitespace".to_string()
-            } else {
-                format!(
-                    "`old` matches {found} places; include more surrounding lines so it is unique"
-                )
-            };
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, hint));
+        let mut candidates = vec![(old.to_string(), new.to_string())];
+        if let Some(stripped) = strip_line_numbers(old) {
+            let new = strip_line_numbers(new).unwrap_or_else(|| new.to_string());
+            candidates.push((stripped, new));
         }
-        self.write_file_inner(path.as_ref(), text.replacen(old, new, 1).as_bytes())
+        if text.contains("\r\n") {
+            let crlf: Vec<_> = candidates
+                .iter()
+                .map(|(o, n)| (to_crlf(o), to_crlf(n)))
+                .collect();
+            candidates.extend(crlf);
+        }
+        let (old, new, found) = candidates
+            .into_iter()
+            .map(|(o, n)| {
+                let found = text.matches(o.as_str()).count();
+                (o, n, found)
+            })
+            .find(|(_, _, found)| *found > 0)
+            .unwrap_or_default();
+        if found == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`old` was not found; read the file again and copy the exact text, including whitespace (without line-number prefixes)",
+            ));
+        }
+        if found > 1 && !replace_all {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "`old` matches {found} places; include more surrounding lines so it is unique, or set replace_all"
+                ),
+            ));
+        }
+        let updated = if replace_all {
+            text.replace(&old, &new)
+        } else {
+            text.replacen(&old, &new, 1)
+        };
+        self.write_file_inner(path.as_ref(), updated.as_bytes())?;
+        Ok(if replace_all { found } else { 1 })
     }
     pub fn undo(&mut self, approved: bool) -> io::Result<()> {
         self.authorize_tool("write_file", approved)?;
@@ -455,7 +552,15 @@ impl ToolEngine {
             glob::glob(&full_pattern).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         {
             let path = path.map_err(io::Error::other)?;
-            if self.contains_resolved(&path.canonicalize()?) {
+            let skipped = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .components()
+                .any(|c| {
+                    let c = c.as_os_str().to_string_lossy();
+                    GLOB_SKIPPED_DIRS.contains(&c.as_ref()) && !pattern.contains(c.as_ref())
+                });
+            if !skipped && self.contains_resolved(&path.canonicalize()?) {
                 results.push(path);
             }
         }
@@ -476,9 +581,49 @@ impl ToolEngine {
         needle: &str,
         approved: bool,
     ) -> io::Result<Vec<(PathBuf, usize, String)>> {
+        let query = GrepQuery {
+            pattern: needle,
+            literal: true,
+            ..GrepQuery::default()
+        };
+        self.search(directory, &query, approved)
+    }
+    /// Search a file, or regular files under a directory (hidden, dependency and build
+    /// directories skipped; symlinked directories not followed), for lines matching `query`.
+    pub fn search(
+        &self,
+        path: impl AsRef<Path>,
+        query: &GrepQuery<'_>,
+        approved: bool,
+    ) -> io::Result<Vec<(PathBuf, usize, String)>> {
         self.authorize_tool("grep", approved)?;
-        let mut pending = vec![self.resolve(directory.as_ref())?];
-        let mut matches = Vec::new();
+        let source = if query.literal {
+            regex::escape(query.pattern)
+        } else {
+            query.pattern.to_string()
+        };
+        let regex = regex::RegexBuilder::new(&source)
+            .case_insensitive(query.case_insensitive)
+            .size_limit(1 << 22)
+            .build()
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid regex ({e}); escape special characters or set literal=true"),
+                )
+            })?;
+        let include = match query.include {
+            Some(include) => Some(IncludeFilter::new(include)?),
+            None => None,
+        };
+        let start = self.resolve(path.as_ref())?;
+        let mut pending = Vec::new();
+        let mut files = Vec::new();
+        if fs::metadata(&start)?.is_file() {
+            files.push(start);
+        } else {
+            pending.push(start);
+        }
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
@@ -490,23 +635,34 @@ impl ToolEngine {
                         pending.push(entry.path());
                     }
                 } else if kind.is_file() {
-                    if entry.metadata()?.len() > GREP_MAX_FILE_BYTES {
-                        continue;
-                    }
-                    let content = match fs::read_to_string(entry.path()) {
-                        Ok(text) => text,
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
-                        Err(e) => return Err(e),
-                    };
-                    for (index, line) in content.lines().enumerate() {
-                        if line.contains(needle) {
-                            matches.push((entry.path(), index + 1, line.to_owned()));
-                        }
+                    let relative = entry.path();
+                    let relative = relative.strip_prefix(&self.root).unwrap_or(&relative);
+                    if include.as_ref().is_none_or(|f| f.matches(relative)) {
+                        files.push(entry.path());
                     }
                 }
             }
         }
-        matches.sort();
+        files.sort();
+        let mut matches = Vec::new();
+        for file in files {
+            if fs::metadata(&file)?.len() > GREP_MAX_FILE_BYTES {
+                continue;
+            }
+            let content = match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                Err(e) => return Err(e),
+            };
+            for (index, line) in content.lines().enumerate() {
+                if regex.is_match(line) {
+                    matches.push((file.clone(), index + 1, line.to_owned()));
+                    if matches.len() >= GREP_SCAN_LIMIT {
+                        return Ok(matches);
+                    }
+                }
+            }
+        }
         Ok(matches)
     }
     /// `grep` results as compact `path:line: text` lines relative to the workspace root.
@@ -530,8 +686,13 @@ impl ToolEngine {
             out.push_str(&format!("{shown}:{line}: {clipped}\n"));
         }
         if total > GREP_MAX_MATCHES {
+            let total = if total >= GREP_SCAN_LIMIT {
+                format!("{total}+")
+            } else {
+                total.to_string()
+            };
             out.push_str(&format!(
-                "[showing {GREP_MAX_MATCHES} of {total} matches; narrow `directory` or `needle`]\n"
+                "[showing {GREP_MAX_MATCHES} of {total} matches; narrow `path`, `include` or `pattern`]\n"
             ));
         }
         out
@@ -556,7 +717,8 @@ impl ToolEngine {
         let mut process = shell_command(command, &self.root);
         let prepared = self.secrets.prepare_shell_env()?;
         prepared.apply(&mut process);
-        let (status, stdout, stderr) = output_with_timeout(process, timeout)?;
+        let (status, stdout, stderr) =
+            output_with_timeout(process, timeout, self.cancel.as_deref())?;
         let stdout = self
             .secrets
             .redact_output(&String::from_utf8_lossy(&stdout));
@@ -574,6 +736,7 @@ impl ToolEngine {
 fn output_with_timeout(
     mut process: Command,
     timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
     use std::process::Stdio;
@@ -627,7 +790,8 @@ fn output_with_timeout(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if std::time::Instant::now() >= deadline {
+        let cancelled = cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        if cancelled || std::time::Instant::now() >= deadline {
             kill_group(&mut child);
             let _ = child.wait();
             break None;
@@ -673,10 +837,17 @@ fn clip_middle(text: &str, limit: usize) -> String {
     )
 }
 
-/// Select a line window from a file and cap its size, telling the model how to continue.
+/// Select a line window from a file, number its lines (`cat -n` style: right-aligned number,
+/// tab, text) and cap its size, telling the model how to continue.
 fn read_window(text: &str, offset: Option<u64>, limit: Option<u64>) -> String {
     let total = text.lines().count();
+    if total == 0 {
+        return "(empty file)\n".into();
+    }
     let start = offset.unwrap_or(1).max(1) as usize;
+    if start > total {
+        return format!("[offset {start} is past the end; the file has {total} lines]\n");
+    }
     let mut out = String::new();
     let mut last = start.saturating_sub(1);
     for (index, line) in text
@@ -685,15 +856,12 @@ fn read_window(text: &str, offset: Option<u64>, limit: Option<u64>) -> String {
         .skip(start - 1)
         .take(limit.map_or(usize::MAX, |l| l.max(1) as usize))
     {
-        if out.len() + line.len() + 1 > READ_FILE_MAX_BYTES {
+        let numbered = format!("{:>6}\t{line}\n", index + 1);
+        if out.len() + numbered.len() > READ_FILE_MAX_BYTES {
             break;
         }
-        out.push_str(line);
-        out.push('\n');
+        out.push_str(&numbered);
         last = index + 1;
-    }
-    if offset.is_none() && limit.is_none() && last >= total {
-        return text.to_string();
     }
     if last < total {
         out.push_str(&format!(
@@ -716,6 +884,142 @@ fn cap_output(mut text: String, limit: usize) -> String {
     text.truncate(end);
     text.push_str("\n…[truncated]");
     text
+}
+
+/// `old` text copied from `read_file` output with its line-number prefixes (every non-empty
+/// line starts with `<spaces><digits><tab>`), with the prefixes removed.
+fn strip_line_numbers(text: &str) -> Option<String> {
+    let mut any = false;
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            out.push(line);
+            continue;
+        }
+        let trimmed = line.trim_start_matches(' ');
+        let digits = trimmed.len()
+            - trimmed
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        let rest = &trimmed[digits..];
+        if digits == 0 || !rest.starts_with('\t') {
+            return None;
+        }
+        any = true;
+        out.push(&rest[1..]);
+    }
+    any.then(|| out.join("\n"))
+}
+
+fn to_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Optional search parameters of [`ToolEngine::search`].
+#[derive(Debug, Clone, Default)]
+pub struct GrepQuery<'a> {
+    /// Regular expression (Rust `regex` syntax), or literal text when `literal`.
+    pub pattern: &'a str,
+    pub literal: bool,
+    pub case_insensitive: bool,
+    /// Glob limiting which files are searched: `*.rs` matches file names, `src/**/*.ts` paths
+    /// relative to the workspace root; `{a,b}` alternatives are expanded.
+    pub include: Option<&'a str>,
+}
+
+struct IncludeFilter(Vec<(glob::Pattern, bool)>);
+
+impl IncludeFilter {
+    fn new(spec: &str) -> io::Result<Self> {
+        let mut patterns = Vec::new();
+        for expanded in expand_braces(spec) {
+            let by_path = expanded.contains('/');
+            let pattern = glob::Pattern::new(&expanded).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid include glob: {e}"),
+                )
+            })?;
+            patterns.push((pattern, by_path));
+        }
+        Ok(Self(patterns))
+    }
+    fn matches(&self, relative: &Path) -> bool {
+        let name = relative
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        self.0.iter().any(|(pattern, by_path)| {
+            if *by_path {
+                pattern.matches_path(relative)
+            } else {
+                pattern.matches(&name)
+            }
+        })
+    }
+}
+
+/// `*.{rs,toml}` → `["*.rs", "*.toml"]` (one level, first group).
+fn expand_braces(spec: &str) -> Vec<String> {
+    let (Some(open), Some(close)) = (spec.find('{'), spec.find('}')) else {
+        return vec![spec.to_string()];
+    };
+    if close < open {
+        return vec![spec.to_string()];
+    }
+    let (head, tail) = (&spec[..open], &spec[close + 1..]);
+    spec[open + 1..close]
+        .split(',')
+        .flat_map(|choice| expand_braces(&format!("{head}{choice}{tail}")))
+        .collect()
+}
+
+/// One checklist item of `todo_write`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// The checklist of `todo_write` arguments.
+pub fn parse_todos(args: &serde_json::Value) -> io::Result<Vec<TodoItem>> {
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
+    let items = args
+        .get("todos")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| invalid("missing array argument: todos"))?;
+    let mut todos = Vec::with_capacity(items.len());
+    for item in items {
+        let content = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| invalid("every todo needs non-empty `content`"))?;
+        let status = match item.get("status").and_then(|v| v.as_str()) {
+            Some("pending") | None => TodoStatus::Pending,
+            Some("in_progress") => TodoStatus::InProgress,
+            Some("completed") => TodoStatus::Completed,
+            Some(_) => {
+                return Err(invalid(
+                    "`status` must be pending, in_progress or completed",
+                ))
+            }
+        };
+        todos.push(TodoItem {
+            content: content.to_string(),
+            status,
+        });
+    }
+    Ok(todos)
 }
 
 fn shell_command(command: &str, root: &Path) -> Command {
@@ -816,12 +1120,47 @@ impl ToolEngine {
                 Ok(read_window(&text, line_arg("offset"), line_arg("limit")))
             }
             "write_file" => {
-                self.write_file(arg("path")?, arg("content")?.as_bytes(), approved)?;
-                Ok("File written".into())
+                let path = arg("path")?;
+                let content = arg("content")?;
+                let existed = self.resolve(Path::new(path)).is_ok_and(|p| p.exists());
+                self.write_file(path, content.as_bytes(), approved)?;
+                Ok(format!(
+                    "{} {path} ({} lines)",
+                    if existed { "Overwrote" } else { "Created" },
+                    content.lines().count()
+                ))
             }
             "edit_file" => {
-                self.edit_file(arg("path")?, arg("old")?, arg("new")?, approved)?;
-                Ok("File edited".into())
+                let path = arg("path")?;
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let count =
+                    self.edit_file_with(path, arg("old")?, arg("new")?, replace_all, approved)?;
+                Ok(format!(
+                    "Edited {path} ({count} replacement{})",
+                    if count == 1 { "" } else { "s" }
+                ))
+            }
+            "todo_write" => {
+                self.authorize_tool("todo_write", approved)?;
+                self.todos = parse_todos(args)?;
+                let done = self
+                    .todos
+                    .iter()
+                    .filter(|t| t.status == TodoStatus::Completed)
+                    .count();
+                let mut out = format!("Todo list updated ({done}/{} done):\n", self.todos.len());
+                for todo in &self.todos {
+                    let mark = match todo.status {
+                        TodoStatus::Pending => "[ ]",
+                        TodoStatus::InProgress => "[~]",
+                        TodoStatus::Completed => "[x]",
+                    };
+                    out.push_str(&format!("{mark} {}\n", todo.content));
+                }
+                Ok(out)
             }
             "glob" => {
                 let paths = self.glob_with_approval(arg("pattern")?, approved)?;
@@ -847,13 +1186,31 @@ impl ToolEngine {
                 Ok(out.join("\n"))
             }
             "grep" => {
-                let matches = self.grep_with_approval(
-                    args.get("directory")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("."),
-                    arg("needle")?,
-                    approved,
-                )?;
+                let text = |name: &str| args.get(name).and_then(serde_json::Value::as_str);
+                let flag = |name: &str| {
+                    args.get(name)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                };
+                // `needle`/`directory` are the original literal-search arguments.
+                let (pattern, literal) = match (text("pattern"), text("needle")) {
+                    (Some(pattern), _) => (pattern, flag("literal")),
+                    (None, Some(needle)) => (needle, true),
+                    (None, None) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "missing string argument: pattern",
+                        ))
+                    }
+                };
+                let query = GrepQuery {
+                    pattern,
+                    literal,
+                    case_insensitive: flag("case_insensitive"),
+                    include: text("include"),
+                };
+                let path = text("path").or_else(|| text("directory")).unwrap_or(".");
+                let matches = self.search(path, &query, approved)?;
                 Ok(self.format_grep(matches))
             }
             "shell" => {
@@ -878,8 +1235,13 @@ impl ToolEngine {
                     .unwrap_or(SHELL_DEFAULT_TIMEOUT);
                 let (status, stdout, stderr) =
                     self.shell_redacted(arg("command")?, approved, timeout)?;
+                let cancelled = self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
                 let exit = match status {
                     Some(status) => status.to_string(),
+                    None if cancelled => "killed: the user cancelled the turn".to_string(),
                     None => format!(
                         "killed after {}s timeout (use background=true for long-running processes)",
                         timeout.as_secs()
@@ -983,9 +1345,9 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
     let mut defs = vec![
         tool(
             "read_file",
-            "Read a UTF-8 text file in the workspace. Large files are returned in windows of up to 128 KiB; the output says which lines were shown and the `offset` to continue from.",
+            "Read a UTF-8 text file. Output lines are numbered like `cat -n` (right-aligned line number, a tab, then the text); the number prefix is not part of the file. Files are returned in windows of up to 128 KiB; when cut, the output ends with the `offset` to continue from. Read a file before editing it.",
             json!({
-                "path": string("File path, relative to the workspace root or absolute inside it"),
+                "path": string("File path, relative to the workspace root or absolute inside the workspace"),
                 "offset": {"type": "integer", "minimum": 1, "description": "1-based line to start from (default 1)"},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return"}
             }),
@@ -993,59 +1355,110 @@ pub fn definitions() -> Vec<meh_providers::ToolDefinition> {
         ),
         tool(
             "write_file",
-            "Create or overwrite a file with the given full content. Missing parent directories are created. Prefer edit_file for changing part of an existing file.",
+            "Create a file, or overwrite one with completely new content. Missing parent directories are created. To change part of an existing file use edit_file instead.",
             json!({
-                "path": string("File path, relative to the workspace root or absolute inside it"),
+                "path": string("File path, relative to the workspace root or absolute inside the workspace"),
                 "content": string("The complete new file content")
             }),
             &["path", "content"],
         ),
         tool(
             "edit_file",
-            "Replace one exact occurrence of `old` with `new` in a file. `old` must match the file byte-for-byte (including indentation) and must be unique; include surrounding lines when needed. Read the file first.",
+            "Replace exact text in a file. `old` must match the file byte-for-byte, including indentation and blank lines, but without read_file's line-number prefixes. Unless `replace_all` is true, `old` must occur exactly once: include enough surrounding lines to make it unique. Read the file first; make several small edits rather than one huge one.",
             json!({
-                "path": string("File path, relative to the workspace root or absolute inside it"),
-                "old": string("Exact existing text to replace (must occur exactly once)"),
-                "new": string("Replacement text")
+                "path": string("File path, relative to the workspace root or absolute inside the workspace"),
+                "old": string("Exact existing text to replace"),
+                "new": string("Replacement text (may be empty to delete)"),
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of exactly one (default false)"}
             }),
             &["path", "old", "new"],
         ),
         tool(
             "glob",
-            "List workspace files matching a glob pattern such as `src/**/*.rs` (up to 500 paths, sorted).",
+            "Find files by glob pattern such as `src/**/*.rs` or `**/Cargo.toml` (sorted, up to 500 paths). .git, node_modules, target and __pycache__ are skipped unless the pattern names them.",
             json!({"pattern": string("Glob pattern relative to the workspace root")}),
             &["pattern"],
         ),
         tool(
             "grep",
-            "Search text files for lines containing a literal string (case-sensitive, not a regex). Skips hidden directories, node_modules, target, and files over 2 MiB. Returns `path:line: text`, at most 200 matches.",
+            "Search file contents with a regular expression (Rust regex syntax, matched per line). Returns `path:line: text`, at most 200 matches. Hidden directories, node_modules, target and files over 2 MiB are skipped. Use `include` to limit file types and `path` to limit the directory.",
             json!({
-                "needle": string("Literal text to search for"),
-                "directory": string("Directory to search recursively (default: workspace root)")
+                "pattern": string("Regular expression, e.g. `fn\\s+main` or `TODO|FIXME`"),
+                "path": string("File or directory to search (default: workspace root)"),
+                "include": string("Glob for files to search: `*.rs`, `*.{ts,tsx}`, or a path glob like `src/**/*.py`"),
+                "case_insensitive": {"type": "boolean", "description": "Ignore case (default false)"},
+                "literal": {"type": "boolean", "description": "Treat `pattern` as plain text instead of a regex (default false)"}
             }),
-            &["needle"],
+            &["pattern"],
         ),
         tool(
             "shell",
-            "Run a shell command (sh -c / cmd /C) in the workspace root with no stdin. Returns the exit status with stdout and stderr (each clipped to 32 KiB, keeping the head and tail). Foreground commands are killed after `timeout_secs` (default 300); use background=true for servers and watchers.",
+            "Run a shell command (sh -c / cmd /C) in the workspace root with no stdin. Returns the exit status with stdout and stderr (each clipped to 32 KiB, keeping head and tail). Foreground commands are killed after `timeout_secs` (default 300) or when the user cancels. Use `background: true` for servers, watchers and other processes that do not exit, then inspect them with manage_shell. Prefer read_file/grep/glob/edit_file over cat/grep/find/sed.",
             json!({
-                "command": string("Command line to execute"),
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": SHELL_MAX_TIMEOUT_SECS, "description": "Foreground time limit in seconds (default 300)"}
+                "command": string("Command line to execute; use `cd dir && ...` to run elsewhere"),
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": SHELL_MAX_TIMEOUT_SECS, "description": "Foreground time limit in seconds (default 300)"},
+                "background": {"type": "boolean", "description": "Start in the background and return its shell id immediately"}
             }),
             &["command"],
         ),
+        tool(
+            "manage_shell",
+            "Inspect or control background shells started with `shell` and `background: true`: `list` all, `status` (recent output and state of one), `send_input` (write a line to its stdin), `kill`.",
+            json!({
+                "action": {"type": "string", "enum": ["list", "status", "send_input", "kill"]},
+                "id": string("Shell id (for status, send_input and kill)"),
+                "input": string("Text to send (for send_input)")
+            }),
+            &["action"],
+        ),
+        tool(
+            "todo_write",
+            "Create or replace your task checklist for the current request; the user sees it as a live plan. Use it for work with three or more steps: list the steps, keep exactly one `in_progress` while working, and mark each `completed` as soon as it is done. Send the full list every time. Skip it for simple one-step requests.",
+            json!({
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string", "description": "Short imperative description of the step"},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                        },
+                        "required": ["content", "status"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            &["todos"],
+        ),
+        tool(
+            "remote_list",
+            "List the SSH remotes configured for this workspace (id, target, access mode, working directory).",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "remote_exec",
+            "Run a command on a configured SSH remote. Each remote has its own policy (ReadOnly, Ask or Allow); the user may be asked to approve.",
+            json!({
+                "remote_id": string("Remote id from remote_list"),
+                "command": string("Command line to run on the remote"),
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600}
+            }),
+            &["remote_id", "command"],
+        ),
+        tool(
+            "spawn_subagent",
+            "Start a background subagent (optionally on another provider/model, optionally in an isolated git worktree) for a self-contained task. Returns its id immediately; the result arrives later.",
+            json!({
+                "prompt": string("Complete, self-contained task description"),
+                "role": string("Short role label, e.g. reviewer or worker"),
+                "provider_id": string("Provider id (default: the configured default provider)"),
+                "model_id": string("Model id (default: the provider's default model)"),
+                "isolated_worktree": {"type": "boolean", "description": "Run in a separate git worktree"}
+            }),
+            &["prompt"],
+        ),
     ];
-    defs.push(meh_providers::ToolDefinition {
-        name: "remote_list".into(),
-        description: "List enabled remotes".into(),
-        input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
-    });
-    defs.push(meh_providers::ToolDefinition { name: "remote_exec".into(), description: "Execute on a remote with user approval and per-remote ReadOnly, Ask, or Allow policy".into(), input_schema: json!({"type":"object","properties":{"remote_id":{"type":"string"},"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":600}},"required":["remote_id","command"],"additionalProperties":false}) });
-    if let Some(shell) = defs.iter_mut().find(|d| d.name == "shell") {
-        shell.input_schema["properties"]["background"] = json!({"type":"boolean", "description":"Run command in the background and return immediately with shell task ID (inspect/control via manage_shell or /shells)"});
-    }
-    defs.push(meh_providers::ToolDefinition { name: "manage_shell".into(), description: "Inspect or control background shells".into(), input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list","status","send_input","kill"]},"id":{"type":"string"},"input":{"type":"string"}},"required":["action"],"additionalProperties":false}) });
-    defs.push(meh_providers::ToolDefinition { name: "spawn_subagent".into(), description: "Spawn a background subagent".into(), input_schema: json!({"type":"object","properties":{"provider_id":{"type":"string"},"model_id":{"type":"string"},"role":{"type":"string"},"prompt":{"type":"string"},"isolated_worktree":{"type":"boolean"}},"required":["prompt"],"additionalProperties":false}) });
     defs.push(meh_providers::ToolDefinition {
         name: "web_search".into(),
         description: "Search the web (RustXNG first, then Tavily/Brave/Exa/SearXNG/DuckDuckGo fallback). Returns numbered titles, URLs, snippets, and the backend used.".into(),
@@ -1675,17 +2088,19 @@ mod agent_tool_tests {
     }
 
     #[test]
-    fn read_file_windows_large_files_and_reports_how_to_continue() {
+    fn read_file_numbers_lines_windows_large_files_and_reports_how_to_continue() {
         let dir = tempfile::tempdir().unwrap();
         let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
         fs::write(dir.path().join("f.txt"), &text).unwrap();
         let mut engine = engine(dir.path());
-        assert_eq!(
-            engine
-                .execute("read_file", &json!({"path": "f.txt"}), false)
-                .unwrap(),
-            text
+        let whole = engine
+            .execute("read_file", &json!({"path": "f.txt"}), false)
+            .unwrap();
+        assert!(
+            whole.starts_with("     1\tline 1\n     2\tline 2\n"),
+            "{whole}"
         );
+        assert!(whole.ends_with("    10\tline 10\n"), "{whole}");
         assert_eq!(
             engine
                 .execute(
@@ -1694,7 +2109,14 @@ mod agent_tool_tests {
                     false
                 )
                 .unwrap(),
-            "line 3\nline 4\n[lines 3-4 of 10; continue with offset=5]\n"
+            "     3\tline 3\n     4\tline 4\n[lines 3-4 of 10; continue with offset=5]\n"
+        );
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        assert_eq!(
+            engine
+                .execute("read_file", &json!({"path": "empty.txt"}), false)
+                .unwrap(),
+            "(empty file)\n"
         );
         let big = "x".repeat(1000) + "\n";
         fs::write(dir.path().join("big.txt"), big.repeat(400)).unwrap();
@@ -1706,6 +2128,158 @@ mod agent_tool_tests {
             out.ends_with("of 400; continue with offset=131]\n"),
             "{}",
             &out[out.len() - 60..]
+        );
+    }
+
+    #[test]
+    fn grep_supports_regex_include_case_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "fn main() {}\nFN other\n").unwrap();
+        fs::write(dir.path().join("src/b.toml"), "fn = 1\n").unwrap();
+        let mut engine = engine(dir.path());
+        let out = engine
+            .execute("grep", &json!({"pattern": "^fn\\s+\\w+\\("}), false)
+            .unwrap();
+        assert_eq!(out, "src/a.rs:1: fn main() {}\n");
+        let out = engine
+            .execute(
+                "grep",
+                &json!({"pattern": "fn", "include": "*.{rs,md}", "case_insensitive": true}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(out, "src/a.rs:1: fn main() {}\nsrc/a.rs:2: FN other\n");
+        let out = engine
+            .execute(
+                "grep",
+                &json!({"pattern": "fn (", "literal": true, "path": "src/a.rs"}),
+                false,
+            )
+            .unwrap_or_else(|e| e.to_string());
+        assert_eq!(out, "No matches.");
+        let err = engine
+            .execute("grep", &json!({"pattern": "fn ("}), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid regex"), "{err}");
+    }
+
+    #[test]
+    fn edit_file_tolerates_line_number_prefixes_crlf_and_supports_replace_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        fs::write(dir.path().join("a.txt"), "alpha\nbeta\nbeta\n").unwrap();
+        let out = engine
+            .execute(
+                "edit_file",
+                &json!({"path": "a.txt", "old": "     1\talpha\n     2\tbeta", "new": "     1\tALPHA\n     2\tbeta"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(out, "Edited a.txt (1 replacement)");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "ALPHA\nbeta\nbeta\n"
+        );
+        let out = engine
+            .execute(
+                "edit_file",
+                &json!({"path": "a.txt", "old": "beta", "new": "gamma", "replace_all": true}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(out, "Edited a.txt (2 replacements)");
+        fs::write(dir.path().join("w.txt"), "one\r\ntwo\r\n").unwrap();
+        engine
+            .execute(
+                "edit_file",
+                &json!({"path": "w.txt", "old": "one\ntwo", "new": "1\n2"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("w.txt")).unwrap(),
+            "1\r\n2\r\n"
+        );
+    }
+
+    #[test]
+    fn todo_write_validates_and_keeps_the_checklist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        let out = engine
+            .execute(
+                "todo_write",
+                &json!({"todos": [
+                    {"content": "Read code", "status": "completed"},
+                    {"content": "Fix bug", "status": "in_progress"},
+                    {"content": "Run tests", "status": "pending"}
+                ]}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "Todo list updated (1/3 done):\n[x] Read code\n[~] Fix bug\n[ ] Run tests\n"
+        );
+        assert_eq!(engine.todos()[1].status, TodoStatus::InProgress);
+        assert!(engine
+            .execute(
+                "todo_write",
+                &json!({"todos": [{"content": "x", "status": "done"}]}),
+                false
+            )
+            .is_err());
+        assert_eq!(engine.todos().len(), 3);
+    }
+
+    #[test]
+    fn unavailable_tools_are_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        let names = |engine: &ToolEngine| -> Vec<String> {
+            engine
+                .available_definitions()
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        let offered = names(&engine);
+        for hidden in [
+            "update_ui_style",
+            "remote_exec",
+            "remote_list",
+            "spawn_subagent",
+        ] {
+            assert!(!offered.iter().any(|n| n == hidden), "{hidden} offered");
+        }
+        assert!(offered.iter().any(|n| n == "request_secret"));
+        assert!(offered.iter().any(|n| n == "todo_write"));
+        engine.set_secret_prompts(false);
+        assert!(!names(&engine).iter().any(|n| n == "request_secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_the_turn_kills_a_foreground_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.set_cancel_flag(Some(cancel.clone()));
+        let flag = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let out = engine
+            .execute("shell", &json!({"command": "sleep 30"}), false)
+            .unwrap();
+        canceller.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            out.starts_with("exit: killed: the user cancelled the turn"),
+            "{out}"
         );
     }
 

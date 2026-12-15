@@ -1,7 +1,8 @@
+#[path = "acp/mod.rs"]
+mod acp;
 #[path = "acp_approval.rs"]
 mod acp_approval;
-#[path = "acp_host.rs"]
-mod acp_host;
+pub use acp::{acp_self_test_in_process, serve_acp};
 #[path = "cli_commands.rs"]
 mod cli_commands;
 #[path = "mcp_actions.rs"]
@@ -384,7 +385,36 @@ fn to_acp_mcp_servers(
         .collect()
 }
 
-struct McpTools(meh_protocol::mcp_client::Clients);
+/// Connected MCP clients, and the servers whose tools run without approval prompts
+/// (those an ACP client supplied for its own session).
+struct McpTools(
+    meh_protocol::mcp_client::Clients,
+    std::collections::HashSet<String>,
+);
+impl McpTools {
+    /// `secret_prompts`: whether the built-in `request_secret` is offered; when it is not,
+    /// an MCP tool of that name (T3 Code has one) may use it.
+    fn start(
+        servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
+        cwd: &Path,
+        trusted: std::collections::HashSet<String>,
+        secret_prompts: bool,
+    ) -> anyhow::Result<Self> {
+        let reserved: Vec<String> = meh_orchestrator::tools::definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|name| secret_prompts || name != "request_secret")
+            .collect();
+        Ok(Self(
+            meh_protocol::mcp_client::Clients::start_in_directory(
+                servers,
+                Some(cwd.to_path_buf()),
+                &reserved,
+            )?,
+            trusted,
+        ))
+    }
+}
 impl meh_orchestrator::tool_loop::ExternalTools for McpTools {
     fn definitions(&self) -> Vec<meh_providers::ToolDefinition> {
         self.0
@@ -399,6 +429,21 @@ impl meh_orchestrator::tool_loop::ExternalTools for McpTools {
     }
     fn call(&self, name: &str, args: serde_json::Value) -> std::result::Result<String, String> {
         self.0.call(name, args).map_err(|e| e.to_string())
+    }
+    fn call_cancellable(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<String, String> {
+        self.0
+            .call_cancellable(name, args, cancel)
+            .map_err(|e| e.to_string())
+    }
+    fn is_trusted(&self, name: &str) -> bool {
+        self.0
+            .tool(name)
+            .is_some_and(|tool| self.1.contains(&tool.server))
     }
 }
 
@@ -457,9 +502,120 @@ enum TurnEvent<'a> {
     },
 }
 
+/// A tool call waiting for the user's approval.
+struct ApprovalRequest<'a> {
+    /// The tool call this approval belongs to (`None` for native agents, which do not
+    /// report call ids).
+    call_id: Option<&'a str>,
+    /// Title to show; for remote and MCP tools it describes the operation.
+    title: &'a str,
+    /// Arguments, pretty-printed JSON when they parse.
+    arguments: &'a str,
+}
+
+/// The front-end side of a turn: where progress goes and who answers approvals and secret
+/// requests. The TUI and the ACP server each implement it.
+trait TurnIo {
+    fn event(&mut self, event: TurnEvent<'_>);
+    fn status(&mut self, _status: &str) {}
+    fn approve(&mut self, request: ApprovalRequest<'_>) -> bool;
+    fn secret(
+        &mut self,
+        _request: &meh_orchestrator::secrets::SecretPromptRequest,
+    ) -> meh_orchestrator::secrets::SecretGrant {
+        meh_orchestrator::secrets::SecretGrant::Declined
+    }
+}
+
+/// [`TurnIo`] for the TUI: everything becomes a [`TuiEvent`]; `observer` also sees progress.
+struct TuiIo<'a> {
+    tx: Option<&'a Sender<TuiEvent>>,
+    observer: &'a mut dyn FnMut(TurnEvent<'_>),
+}
+impl TurnIo for TuiIo<'_> {
+    fn event(&mut self, event: TurnEvent<'_>) {
+        if let Some(tx) = self.tx {
+            match &event {
+                TurnEvent::Text(delta) => {
+                    let _ = tx.send(TuiEvent::AssistantDelta((*delta).to_owned()));
+                }
+                TurnEvent::ToolStarted {
+                    name, arguments, ..
+                } => {
+                    let _ = tx.send(TuiEvent::Entry(TimelineEntry::ToolCall {
+                        name: name.to_string(),
+                        detail: compact_tool_detail(name, arguments),
+                    }));
+                }
+                TurnEvent::Reasoning(_) | TurnEvent::ToolFinished { .. } => {}
+            }
+        }
+        (self.observer)(event);
+    }
+    fn status(&mut self, status: &str) {
+        if let Some(tx) = self.tx {
+            let _ = tx.send(TuiEvent::Activity(status.to_string()));
+        }
+    }
+    fn approve(&mut self, request: ApprovalRequest<'_>) -> bool {
+        let Some(tx) = self.tx else {
+            return false;
+        };
+        let (reply, rx) = mpsc::channel();
+        tx.send(TuiEvent::ToolApproval {
+            name: request.title.to_string(),
+            arguments: request.arguments.to_string(),
+            reply,
+        })
+        .is_ok()
+            && rx.recv().unwrap_or(false)
+    }
+    fn secret(
+        &mut self,
+        req: &meh_orchestrator::secrets::SecretPromptRequest,
+    ) -> meh_orchestrator::secrets::SecretGrant {
+        use meh_orchestrator::secrets::SecretGrant;
+        use meh_tui::SecretPromptResponse;
+        let Some(tx) = self.tx else {
+            return SecretGrant::Declined;
+        };
+        let (reply, rx) = mpsc::channel();
+        if tx
+            .send(TuiEvent::SecretRequest {
+                name: req.name.clone(),
+                prompt: req.prompt.clone(),
+                suggested_scope: req.suggested_scope,
+                delivery: req.delivery,
+                has_stored_persistent: req.has_stored_persistent,
+                reply,
+            })
+            .is_err()
+        {
+            return SecretGrant::Declined;
+        }
+        match rx.recv().unwrap_or(SecretPromptResponse::Declined) {
+            SecretPromptResponse::Provided {
+                ref value,
+                scope,
+                delivery,
+            } => SecretGrant::Provided {
+                value: zeroize::Zeroizing::new(value.clone()),
+                scope,
+                delivery,
+            },
+            SecretPromptResponse::UseStored { delivery } => SecretGrant::UseStored { delivery },
+            SecretPromptResponse::Declined => SecretGrant::Declined,
+        }
+    }
+}
+
+/// Context window assumed for models the catalog does not know.
+const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
 /// Conversation history and tool permissions for a single client session.
 struct ConversationRunner {
     cwd: std::path::PathBuf,
+    additional_roots: Vec<std::path::PathBuf>,
     effort: meh_core::ReasoningEffort,
     cli_tool_mode: meh_core::CliToolMode,
     cli_mcp_json: Option<String>,
@@ -468,8 +624,14 @@ struct ConversationRunner {
     engine: meh_orchestrator::tools::ToolEngine,
     /// Project instructions and skills; sent to every provider.
     system_prompt: Option<String>,
-    /// Harness identity, environment and tool guidance; only for meh's own tool loop.
-    base_prompt: String,
+    /// Name of the ACP client driving this conversation (`None` in the TUI).
+    client: Option<String>,
+    /// Instructions the client supplied for the whole session.
+    client_instructions: Option<String>,
+    /// Read-only planning mode (also enforced by the engine's policy).
+    plan_mode: bool,
+    /// Tokens the conversation filled in the last model request.
+    last_context_tokens: u64,
     mcp: Option<McpTools>,
 }
 impl ConversationRunner {
@@ -490,6 +652,25 @@ impl ConversationRunner {
         additional_roots: &[std::path::PathBuf],
         servers: Option<std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_trusted_mcp(
+            config,
+            cwd,
+            additional_roots,
+            servers,
+            Default::default(),
+            true,
+        )
+    }
+    /// `trusted` names MCP servers whose tools need no approval (an ACP client's own);
+    /// `secret_prompts` is whether the front-end can prompt for `request_secret`.
+    fn new_with_trusted_mcp(
+        config: &AppConfig,
+        cwd: &Path,
+        additional_roots: &[std::path::PathBuf],
+        servers: Option<std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>>,
+        trusted: std::collections::HashSet<String>,
+        secret_prompts: bool,
+    ) -> anyhow::Result<Self> {
         let raw_mode = config.general.default_permission_mode.trim();
         if !raw_mode.eq_ignore_ascii_case("plan")
             && meh_core::PermissionMode::parse(raw_mode).is_none()
@@ -497,19 +678,18 @@ impl ConversationRunner {
             anyhow::bail!("Unknown permission mode: {raw_mode}");
         }
         let policy = config.effective_permissions();
+        let plan_mode = policy == meh_core::PermissionPolicy::read_only_plan();
         let cli_mcp_json = servers.as_ref().and_then(build_cli_mcp_config_json);
         let mcp = match servers {
-            Some(servers) if !servers.is_empty() => Some(McpTools(
-                meh_protocol::mcp_client::Clients::start_in_directory(
-                    servers,
-                    Some(cwd.to_path_buf()),
-                )?,
-            )),
+            Some(servers) if !servers.is_empty() => {
+                Some(McpTools::start(servers, cwd, trusted, secret_prompts)?)
+            }
             _ => None,
         };
         let registry = meh_config::skills::SkillRegistry::discover(Some(cwd), &config.skills);
         let mut engine =
             meh_orchestrator::tools::ToolEngine::with_policy(cwd, additional_roots, policy)?;
+        engine.set_secret_prompts(secret_prompts);
         engine.set_web_search_config(config.web_search.clone());
         engine.set_remotes(config.remotes.clone());
         engine.set_web_search_credentials(Arc::new(KeyringCredentialStore::new()));
@@ -518,17 +698,79 @@ impl ConversationRunner {
             .set_persistent_store(Arc::new(KeyringCredentialStore::new()));
         Ok(Self {
             cwd: cwd.to_path_buf(),
+            additional_roots: additional_roots.to_vec(),
             effort: config.general.reasoning_effort,
             cli_tool_mode: config.general.cli_tool_mode,
             cli_mcp_json,
             history: Vec::new(),
             engine,
-            system_prompt: skill_prompt(&registry, additional_roots),
-            base_prompt: meh_orchestrator::prompt::base_system_prompt(
-                &meh_orchestrator::prompt::PromptEnv::detect(cwd),
-            ),
+            system_prompt: skill_prompt(&registry, &[]),
+            client: None,
+            client_instructions: None,
+            plan_mode,
+            last_context_tokens: 0,
             mcp,
         })
+    }
+    /// `(server, error)` of configured MCP servers that could not be connected.
+    fn mcp_failures(&self) -> Vec<(String, String)> {
+        self.mcp
+            .as_ref()
+            .map(|m| m.0.failures().to_vec())
+            .unwrap_or_default()
+    }
+    /// The system prompt for meh's own tool loop this turn.
+    fn loop_system_prompt(&self) -> String {
+        use meh_orchestrator::tool_loop::ExternalTools;
+        let mut tools: Vec<String> = self
+            .engine
+            .available_definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        if let Some(mcp) = &self.mcp {
+            tools.extend(mcp.definitions().into_iter().map(|d| d.name));
+        }
+        let mcp_instructions = self
+            .mcp
+            .as_ref()
+            .map(|m| m.0.instructions().to_vec())
+            .unwrap_or_default();
+        meh_orchestrator::prompt::system_prompt(
+            &meh_orchestrator::prompt::PromptEnv::detect(&self.cwd),
+            &meh_orchestrator::prompt::PromptContext {
+                client: self.client.as_deref(),
+                additional_roots: &self.additional_roots,
+                plan_mode: self.plan_mode,
+                tools: &tools,
+                mcp_instructions: &mcp_instructions,
+                client_instructions: self.client_instructions.as_deref(),
+                project: self.system_prompt.as_deref(),
+            },
+        )
+    }
+    /// Instructions for native CLI agents, which bring their own harness prompt.
+    fn native_system_prompt(&self) -> Option<String> {
+        let mut parts: Vec<String> = self.system_prompt.iter().cloned().collect();
+        if !self.additional_roots.is_empty() {
+            let mut roots = "# Additional workspace directories\n".to_string();
+            for root in &self.additional_roots {
+                roots.push_str(&format!("- {}\n", root.display()));
+            }
+            parts.push(roots);
+        }
+        if let Some(instructions) = &self.client_instructions {
+            parts.push(format!(
+                "# Instructions from {}\n{instructions}",
+                self.client.as_deref().unwrap_or("the client")
+            ));
+        }
+        if self.plan_mode {
+            parts.push(
+                "# Plan mode\nRead-only planning: investigate, do not modify files or run state-changing commands, and end with a concrete implementation plan.".into(),
+            );
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
     fn complete(
         &mut self,
@@ -549,8 +791,8 @@ impl ConversationRunner {
     ) -> meh_core::Result<meh_providers::CompletionResponse> {
         self.complete_observed(adapter, model, prompt, approval_tx, cancel, &mut |_| {})
     }
-    /// Run one turn. TUI events (activity, streamed text, approvals, secrets) go to
-    /// `approval_tx`; `observer` additionally receives structured progress.
+    /// Run one turn for the TUI. TUI events (activity, streamed text, approvals, secrets) go
+    /// to `approval_tx`; `observer` additionally receives structured progress.
     fn complete_observed(
         &mut self,
         adapter: &dyn ProviderAdapter,
@@ -560,40 +802,40 @@ impl ConversationRunner {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         observer: &mut dyn FnMut(TurnEvent<'_>),
     ) -> meh_core::Result<meh_providers::CompletionResponse> {
+        let mut io = TuiIo {
+            tx: approval_tx,
+            observer,
+        };
+        self.run_turn(adapter, model, prompt, cancel, &mut io)
+    }
+    /// Run one user turn on `adapter`, reporting through `io`.
+    fn run_turn(
+        &mut self,
+        adapter: &dyn ProviderAdapter,
+        model: &str,
+        prompt: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        io: &mut dyn TurnIo,
+    ) -> meh_core::Result<meh_providers::CompletionResponse> {
         use meh_providers::{ConversationMessage, ConversationRequest};
         let is_cancelled =
             || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         if is_cancelled() {
             return Err(MehError::Interrupted);
         }
-        let observer = std::cell::RefCell::new(observer);
+        let io = std::cell::RefCell::new(io);
         let emit = |event: TurnEvent<'_>| {
             if !is_cancelled() {
-                (observer.borrow_mut())(event);
+                io.borrow_mut().event(event);
             }
         };
-        let tui = |event: TuiEvent| {
+        let status = |text: &str| {
             if !is_cancelled() {
-                if let Some(tx) = approval_tx {
-                    let _ = tx.send(event);
-                }
+                io.borrow_mut().status(text);
             }
         };
-        let ask = |name: &str, arguments: String| -> bool {
-            if is_cancelled() {
-                return false;
-            }
-            let Some(tx) = approval_tx else {
-                return false;
-            };
-            let (reply, rx) = mpsc::channel();
-            tx.send(TuiEvent::ToolApproval {
-                name: name.to_string(),
-                arguments,
-                reply,
-            })
-            .is_ok()
-                && rx.recv().unwrap_or(false)
+        let ask = |request: ApprovalRequest<'_>| -> bool {
+            !is_cancelled() && io.borrow_mut().approve(request)
         };
         if !matches!(
             adapter.kind(),
@@ -603,21 +845,11 @@ impl ConversationRunner {
                 | ProviderKind::Gemini
                 | ProviderKind::ChatGptOAuth
         ) {
-            tui(TuiEvent::Activity(format!(
-                "Working ({}:{model})…",
-                adapter.id()
-            )));
+            status(&format!("Working ({}:{model})…", adapter.id()));
             // Native agents report tool use but not completion.
-            let mut on_text = |delta: &str| {
-                tui(TuiEvent::AssistantDelta(delta.to_owned()));
-                emit(TurnEvent::Text(delta));
-            };
-            let mut on_status = |status: &str| tui(TuiEvent::Activity(status.to_string()));
+            let mut on_text = |delta: &str| emit(TurnEvent::Text(delta));
+            let mut on_status = |text: &str| status(text);
             let mut on_tool = |tool_name: &str, raw_args: &str| {
-                tui(TuiEvent::Entry(TimelineEntry::ToolCall {
-                    name: tool_name.to_string(),
-                    detail: compact_tool_detail(tool_name, raw_args),
-                }));
                 emit(TurnEvent::ToolStarted {
                     id: &format!("native-{}", uuid::Uuid::new_v4()),
                     name: tool_name,
@@ -625,7 +857,11 @@ impl ConversationRunner {
                 });
             };
             let mut approve = |tool_name: &str, arguments: &str| -> bool {
-                ask(tool_name, arguments.to_string())
+                ask(ApprovalRequest {
+                    call_id: None,
+                    title: tool_name,
+                    arguments,
+                })
             };
             let mut ctx = meh_providers::NativeTurnContext {
                 cwd: Some(&self.cwd),
@@ -642,7 +878,7 @@ impl ConversationRunner {
             let response = adapter.complete_native_turn(
                 meh_providers::CompletionRequest {
                     model: model.into(),
-                    system_prompt: self.system_prompt.clone(),
+                    system_prompt: self.native_system_prompt(),
                     prompt: prompt.into(),
                 },
                 &mut ctx,
@@ -658,68 +894,33 @@ impl ConversationRunner {
         });
         let mut request = ConversationRequest {
             model: model.into(),
-            system_prompt: Some(meh_orchestrator::prompt::compose_system_prompt(
-                &self.base_prompt,
-                self.system_prompt.as_deref(),
-            )),
+            system_prompt: Some(self.loop_system_prompt()),
             messages,
         };
+        let context_window = meh_core::model_info(model)
+            .context_window
+            .map(u64::from)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
         let hooks = meh_orchestrator::tool_loop::LoopHooks {
             approve: Box::new(|call, args| {
                 let arguments = serde_json::to_string_pretty(args)
                     .unwrap_or_else(|_| "<invalid arguments>".into());
-                ask(&call.name, arguments)
+                ask(ApprovalRequest {
+                    call_id: Some(&call.id),
+                    title: &call.name,
+                    arguments: &arguments,
+                })
             }),
             on_secret: Box::new(|req| {
-                use meh_orchestrator::secrets::SecretGrant;
-                use meh_tui::SecretPromptResponse;
                 if is_cancelled() {
-                    return SecretGrant::Declined;
+                    return meh_orchestrator::secrets::SecretGrant::Declined;
                 }
-                let Some(tx) = approval_tx else {
-                    return SecretGrant::Declined;
-                };
-                let (reply, rx) = mpsc::channel();
-                if tx
-                    .send(TuiEvent::SecretRequest {
-                        name: req.name.clone(),
-                        prompt: req.prompt.clone(),
-                        suggested_scope: req.suggested_scope,
-                        delivery: req.delivery,
-                        has_stored_persistent: req.has_stored_persistent,
-                        reply,
-                    })
-                    .is_err()
-                {
-                    return SecretGrant::Declined;
-                }
-                match rx.recv().unwrap_or(SecretPromptResponse::Declined) {
-                    SecretPromptResponse::Provided {
-                        ref value,
-                        scope,
-                        delivery,
-                    } => SecretGrant::Provided {
-                        value: zeroize::Zeroizing::new(value.clone()),
-                        scope,
-                        delivery,
-                    },
-                    SecretPromptResponse::UseStored { delivery } => {
-                        SecretGrant::UseStored { delivery }
-                    }
-                    SecretPromptResponse::Declined => SecretGrant::Declined,
-                }
+                io.borrow_mut().secret(req)
             }),
-            on_text: Box::new(|delta| {
-                tui(TuiEvent::AssistantDelta(delta.to_owned()));
-                emit(TurnEvent::Text(delta));
-            }),
+            on_text: Box::new(|delta| emit(TurnEvent::Text(delta))),
             on_reasoning: Box::new(|delta| emit(TurnEvent::Reasoning(delta))),
-            on_status: Box::new(|status| tui(TuiEvent::Activity(status.to_string()))),
+            on_status: Box::new(|text| status(text)),
             on_tool_start: Box::new(|call| {
-                tui(TuiEvent::Entry(TimelineEntry::ToolCall {
-                    name: call.name.clone(),
-                    detail: compact_tool_detail(&call.name, &call.arguments),
-                }));
                 emit(TurnEvent::ToolStarted {
                     id: &call.id,
                     name: &call.name,
@@ -734,6 +935,7 @@ impl ConversationRunner {
                 })
             }),
             cancel,
+            context_window: Some(context_window),
         };
         let result = meh_orchestrator::tool_loop::run_hooked(
             adapter,
@@ -748,6 +950,7 @@ impl ConversationRunner {
         // Tool effects may have happened before a later provider error. Keep their results.
         self.history = request.messages;
         let result = result?;
+        self.last_context_tokens = result.context_tokens;
         Ok(meh_providers::CompletionResponse {
             text: result.text,
             usage: result.usage,
@@ -1318,14 +1521,23 @@ impl McpReconnect {
         let clients = if servers.is_empty() {
             None
         } else {
-            Some(McpTools(
-                meh_protocol::mcp_client::Clients::start_in_directory(
-                    servers,
-                    Some(self.cwd.clone()),
-                )?,
-            ))
+            Some(McpTools::start(
+                servers,
+                &self.cwd,
+                Default::default(),
+                true,
+            )?)
         };
         let tools = clients.as_ref().map_or(0, |c| c.0.tools().len());
+        let failed: Vec<String> = clients
+            .as_ref()
+            .map(|c| {
+                c.0.failures()
+                    .iter()
+                    .map(|(server, error)| format!("{server}: {error}"))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut guard = lock()?;
         if MCP_REQUESTED.load(SeqCst) != generation {
             drop(guard);
@@ -1336,9 +1548,11 @@ impl McpReconnect {
         MCP_INSTALLED.store(generation, SeqCst);
         drop(guard);
         drop(old);
-        Ok(Some(format!(
-            "Reconnected {count} MCP servers ({tools} tools)"
-        )))
+        let mut message = format!("Reconnected {count} MCP servers ({tools} tools)");
+        if !failed.is_empty() {
+            message.push_str(&format!("; failed: {}", failed.join("; ")));
+        }
+        Ok(Some(message))
     }
 
     fn next_generation() -> u64 {
@@ -2075,6 +2289,8 @@ fn dashboard_run(
                         let outcome = match conv.lock() {
                             Ok(mut guard) => {
                                 // Always sync latest permission policy, effort, CLI tool mode, and remotes before each turn.
+                                guard.plan_mode =
+                                    turn_policy == meh_core::PermissionPolicy::read_only_plan();
                                 guard.engine.set_policy(turn_policy);
                                 guard.effort = turn_effort;
                                 guard.cli_tool_mode = turn_cli_tool_mode;
@@ -2661,551 +2877,25 @@ pub fn record_external_ticket(
     Ok(())
 }
 
-/// How long `meh --acp` waits for providers to list their models before falling back to
-/// the built-in catalog for the slow ones.
-const ACP_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
-
-struct AcpSession {
-    cwd: std::path::PathBuf,
-    additional_roots: Vec<std::path::PathBuf>,
-    client_servers: std::collections::BTreeMap<String, meh_protocol::mcp::ServerConfig>,
-    approval: Arc<acp_approval::SessionPermissionHandler>,
-    provider: ProviderConfig,
-    model: String,
-    effort: meh_core::ReasoningEffort,
-    /// Built on the first prompt for `provider` and dropped when the selection moves to
-    /// another provider, so clients can browse models without starting anything.
-    adapter: Option<Adapter>,
-    conversation: ConversationRunner,
-    /// Whether `conversation` hands MCP servers to a nested ACP agent instead of running them.
-    nested: bool,
-}
-
-impl AcpSession {
-    fn ensure_adapter(&mut self, config: &AppConfig) -> anyhow::Result<&Adapter> {
-        if self.adapter.is_none() {
-            let nested = self.provider.kind == ProviderKind::AcpAgent;
-            let servers = if nested || nested != self.nested {
-                Some(merged_mcp_servers(&self.cwd, self.client_servers.clone())?)
-            } else {
-                None
-            };
-            if nested != self.nested {
-                let history = std::mem::take(&mut self.conversation.history);
-                self.conversation = ConversationRunner::new_with_resolved_mcp(
-                    config,
-                    &self.cwd,
-                    &self.additional_roots,
-                    if nested { None } else { servers.clone() },
-                )?;
-                self.conversation.history = history;
-                self.nested = nested;
-            }
-            let adapter = Adapter::new_with_permissions_at(
-                self.provider.clone(),
-                self.approval.clone(),
-                &self.cwd,
-                servers.filter(|_| nested).map(to_acp_mcp_servers),
-                &self.additional_roots,
-            )?;
-            adapter.adapter().set_effort(self.effort);
-            self.adapter = Some(adapter);
-        }
-        Ok(self.adapter.as_ref().expect("adapter was just built"))
-    }
-}
-
-struct ProtocolHost {
+/// Backend of `meh mcp serve`: read-only status tools, plus subagent spawning and session
+/// messaging when the operator allowed them.
+struct McpHost {
     config: AppConfig,
-    sessions: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<AcpSession>>>>,
-    cached_models: std::sync::Mutex<Option<Vec<acp_host::ModelEntry>>>,
     mcp_policy: mcp_actions::Policy,
 }
-impl ProtocolHost {
+impl McpHost {
+    #[cfg(test)]
     fn new(config: AppConfig) -> Self {
         Self::with_mcp_policy(config, mcp_actions::Policy::default())
     }
     fn with_mcp_policy(config: AppConfig, policy: mcp_actions::Policy) -> Self {
         Self {
             config,
-            sessions: Default::default(),
-            cached_models: Default::default(),
             mcp_policy: policy,
         }
     }
-
-    fn session(&self, id: &str) -> anyhow::Result<Arc<std::sync::Mutex<AcpSession>>> {
-        self.sessions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown session"))
-    }
-
-    fn resolve_initial_model(&self) -> anyhow::Result<(meh_core::ProviderConfig, String)> {
-        if let Some(active) = self.config.active_model_ref() {
-            if let Some(cfg) = self
-                .config
-                .providers
-                .iter()
-                .find(|p| p.id == active.provider_id && p.enabled)
-            {
-                return Ok((cfg.clone(), active.model_id));
-            }
-        }
-        let cfg = self
-            .config
-            .general
-            .default_provider
-            .as_deref()
-            .and_then(|id| {
-                self.config
-                    .providers
-                    .iter()
-                    .find(|p| p.id == id && p.enabled)
-            })
-            .or_else(|| self.config.providers.iter().find(|p| p.enabled))
-            .ok_or_else(|| anyhow::anyhow!("no enabled provider configured"))?;
-        let model = cfg
-            .default_model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| {
-                meh_core::default_models_for_kind(cfg.kind)
-                    .into_iter()
-                    .next()
-                    .map(|m| m.id)
-            })
-            .ok_or_else(|| anyhow::anyhow!("no model configured for provider '{}'", cfg.id))?;
-        Ok((cfg.clone(), model))
-    }
-
-    /// Models of every enabled provider, listed in parallel. A provider that does not answer
-    /// within [`ACP_MODEL_DISCOVERY_TIMEOUT`] (or fails) contributes its built-in catalog.
-    fn discover_models(&self) -> Vec<acp_host::ModelEntry> {
-        if let Ok(guard) = self.cached_models.lock() {
-            if let Some(cached) = guard.as_ref() {
-                return cached.clone();
-            }
-        }
-        let providers: Vec<ProviderConfig> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .cloned()
-            .collect();
-        let (tx, rx) = mpsc::channel();
-        for (index, provider) in providers.iter().cloned().enumerate() {
-            let tx = tx.clone();
-            // Detached: a hung endpoint must not hold up session creation.
-            thread::spawn(move || {
-                let listed = Adapter::new(provider)
-                    .ok()
-                    .and_then(|adapter| adapter.adapter().list_models().ok())
-                    .filter(|list| !list.is_empty());
-                let _ = tx.send((index, listed));
-            });
-        }
-        drop(tx);
-        let mut listed: Vec<Option<Vec<meh_core::ModelInfo>>> = vec![None; providers.len()];
-        let deadline = std::time::Instant::now() + ACP_MODEL_DISCOVERY_TIMEOUT;
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            match rx.recv_timeout(left) {
-                Ok((index, models)) => listed[index] = models,
-                Err(_) => break,
-            }
-        }
-        let mut entries = Vec::new();
-        for (provider, listed) in providers.iter().zip(listed) {
-            let mut models: Vec<meh_core::ModelInfo> = match listed {
-                Some(list) => list.into_iter().map(meh_core::enrich_model_info).collect(),
-                None => meh_core::default_models_for_kind(provider.kind),
-            };
-            if let Some(default_id) = provider
-                .default_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-            {
-                if !models.iter().any(|m| m.id == default_id) {
-                    models.insert(0, meh_core::model_info(default_id));
-                }
-            }
-            entries.extend(models.into_iter().map(|info| acp_host::ModelEntry {
-                provider_id: provider.id.clone(),
-                info,
-            }));
-        }
-        if let Ok(mut guard) = self.cached_models.lock() {
-            *guard = Some(entries.clone());
-        }
-        entries
-    }
-
-    fn build_config_options(
-        &self,
-        current_provider_id: &str,
-        current_model_id: &str,
-        current_effort: meh_core::ReasoningEffort,
-    ) -> Vec<agent_client_protocol::v1::schema::SessionConfigOption> {
-        use agent_client_protocol::v1::schema::{
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-        };
-        let mut entries = self.discover_models();
-        let providers: Vec<(String, String, Option<String>)> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| {
-                (
-                    p.id.clone(),
-                    p.display_name.clone(),
-                    p.default_model.clone(),
-                )
-            })
-            .collect();
-        let listed = entries
-            .iter()
-            .any(|e| e.provider_id == current_provider_id && e.info.id == current_model_id);
-        if !listed && providers.iter().any(|(id, ..)| id == current_provider_id) {
-            entries.push(acp_host::ModelEntry {
-                provider_id: current_provider_id.to_string(),
-                info: meh_core::model_info(current_model_id),
-            });
-        }
-        let groups =
-            acp_host::model_groups(&entries, &providers, current_provider_id, current_model_id);
-        if groups.is_empty() {
-            return Vec::new();
-        }
-        let effort_options: Vec<SessionConfigSelectOption> = meh_core::ReasoningEffort::ALL
-            .iter()
-            .map(|e| {
-                SessionConfigSelectOption::new(e.canonical_name(), e.display_name())
-                    .description(e.description())
-            })
-            .collect();
-        vec![
-            SessionConfigOption::select(
-                "model",
-                "Model",
-                meh_core::format_model_ref(current_provider_id, current_model_id),
-                groups,
-            )
-            .category(SessionConfigOptionCategory::Model)
-            .description("Provider and model routed by Meow Harness"),
-            SessionConfigOption::select(
-                "effort",
-                "Effort",
-                current_effort.canonical_name(),
-                effort_options,
-            )
-            .category(SessionConfigOptionCategory::ThoughtLevel)
-            .description("Reasoning / thinking effort level"),
-        ]
-    }
 }
-impl meh_protocol::acp::Backend for ProtocolHost {
-    fn new_session(
-        &self,
-        request: agent_client_protocol::v1::schema::NewSessionRequest,
-    ) -> anyhow::Result<String> {
-        if !request.cwd.is_absolute() {
-            anyhow::bail!("session working directory must be absolute");
-        }
-        if request.system_prompt.is_some() {
-            anyhow::bail!("client-supplied system prompts are not supported");
-        }
-        let mut client_servers = std::collections::BTreeMap::new();
-        for server in request.mcp_servers {
-            match server {
-                agent_client_protocol::v1::schema::McpServer::Stdio(server) => {
-                    if server.name.trim().is_empty() || !server.command.is_absolute() {
-                        anyhow::bail!("MCP server requires a name and an absolute command path");
-                    }
-                    let command = server
-                        .command
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("MCP command path is not valid UTF-8"))?
-                        .to_owned();
-                    let mut env = std::collections::BTreeMap::new();
-                    for var in server.env {
-                        if env.insert(var.name, var.value).is_some() {
-                            anyhow::bail!("duplicate MCP environment variable");
-                        }
-                    }
-                    let config = meh_protocol::mcp::ServerConfig::Stdio {
-                        command,
-                        args: server.args,
-                        env,
-                    };
-                    if client_servers.insert(server.name, config).is_some() {
-                        anyhow::bail!("duplicate client MCP server name");
-                    }
-                }
-                agent_client_protocol::v1::schema::McpServer::Http(server) => {
-                    if server.name.trim().is_empty() {
-                        anyhow::bail!("MCP server requires a name");
-                    }
-                    let config = meh_protocol::mcp::ServerConfig::http_with_headers(
-                        server.url,
-                        server
-                            .headers
-                            .into_iter()
-                            .map(|header| (header.name, header.value)),
-                    )?;
-                    if client_servers.insert(server.name, config).is_some() {
-                        anyhow::bail!("duplicate client MCP server name");
-                    }
-                }
-                _ => anyhow::bail!("this MCP transport is not supported by the ACP server"),
-            }
-        }
-        let cwd = request.cwd.canonicalize()?;
-        if !cwd.is_dir() {
-            anyhow::bail!("session working directory must be a directory");
-        }
-        let mut additional_roots = Vec::new();
-        for root in request.additional_directories {
-            if !root.is_absolute() {
-                anyhow::bail!("additional workspace root must be absolute");
-            }
-            let root = root.canonicalize()?;
-            if !root.is_dir() {
-                anyhow::bail!("additional workspace root must be a directory");
-            }
-            if root != cwd && !additional_roots.contains(&root) {
-                additional_roots.push(root);
-            }
-        }
-        let (provider, model) = self.resolve_initial_model()?;
-        let config = self.config.clone();
-        // MCP clients start their own runtimes, so they cannot be created on a thread that
-        // already belongs to the ACP runtime.
-        let session = std::thread::spawn(move || -> anyhow::Result<AcpSession> {
-            let approval = Arc::new(acp_approval::SessionPermissionHandler::new(
-                config.effective_permissions().acp_decision() == meh_core::PermissionDecision::Deny,
-            ));
-            let nested = provider.kind == ProviderKind::AcpAgent;
-            let servers = merged_mcp_servers(&cwd, client_servers.clone())?;
-            let conversation = ConversationRunner::new_with_resolved_mcp(
-                &config,
-                &cwd,
-                &additional_roots,
-                if nested { None } else { Some(servers) },
-            )?;
-            Ok(AcpSession {
-                cwd,
-                additional_roots,
-                client_servers,
-                approval,
-                effort: conversation.effort,
-                provider,
-                model,
-                adapter: None,
-                conversation,
-                nested,
-            })
-        })
-        .join()
-        .map_err(|_| anyhow::anyhow!("session worker failed"))??;
-        let id = uuid::Uuid::new_v4().to_string();
-        self.sessions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session lock unavailable"))?
-            .insert(id.clone(), Arc::new(std::sync::Mutex::new(session)));
-        Ok(id)
-    }
-    fn session_config_options(
-        &self,
-        session_id: &str,
-    ) -> Vec<agent_client_protocol::v1::schema::SessionConfigOption> {
-        let Ok(session) = self.session(session_id) else {
-            return Vec::new();
-        };
-        let (provider_id, model, effort) = match session.lock() {
-            Ok(guard) => (guard.provider.id.clone(), guard.model.clone(), guard.effort),
-            Err(_) => return Vec::new(),
-        };
-        self.build_config_options(&provider_id, &model, effort)
-    }
-    fn set_session_config_option(
-        &self,
-        request: agent_client_protocol::v1::schema::SetSessionConfigOptionRequest,
-    ) -> anyhow::Result<Vec<agent_client_protocol::v1::schema::SessionConfigOption>> {
-        let config_id = request.config_id.to_string();
-        if config_id != "model" && config_id != "effort" {
-            anyhow::bail!("unsupported session config option '{config_id}'");
-        }
-        let raw_value = request
-            .value
-            .as_value_id()
-            .ok_or_else(|| anyhow::anyhow!("config option '{config_id}' expects a string value"))?
-            .to_string();
-        let session = self.session(&request.session_id.to_string())?;
-        let mut guard = session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
-        if config_id == "effort" {
-            let effort = meh_core::ReasoningEffort::parse(&raw_value)
-                .ok_or_else(|| anyhow::anyhow!("invalid effort level '{raw_value}'"))?;
-            guard.effort = effort;
-            if let Some(adapter) = &guard.adapter {
-                adapter.adapter().set_effort(effort);
-            }
-        } else {
-            let enabled_ids: Vec<&str> = self
-                .config
-                .providers
-                .iter()
-                .filter(|p| p.enabled)
-                .map(|p| p.id.as_str())
-                .collect();
-            let resolved =
-                meh_core::ModelRef::resolve(&raw_value, &enabled_ids, Some(&guard.provider.id))
-                    .ok_or_else(|| anyhow::anyhow!("invalid model selection '{raw_value}'"))?;
-            let target = self
-                .config
-                .providers
-                .iter()
-                .find(|p| p.id == resolved.provider_id && p.enabled)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "provider '{}' is unavailable or disabled",
-                        resolved.provider_id
-                    )
-                })?;
-            // Switching is just a selection; the adapter is rebuilt on the next prompt and the
-            // conversation history carries over.
-            if guard.provider.id != target.id {
-                guard.provider = target;
-                guard.adapter = None;
-            }
-            guard.model = resolved.model_id;
-        }
-        let (provider_id, model, effort) =
-            (guard.provider.id.clone(), guard.model.clone(), guard.effort);
-        drop(guard);
-        Ok(self.build_config_options(&provider_id, &model, effort))
-    }
-    fn prompt(
-        &self,
-        request: agent_client_protocol::v1::schema::PromptRequest,
-        turn: meh_protocol::acp::PromptTurn,
-    ) -> anyhow::Result<agent_client_protocol::v1::schema::StopReason> {
-        use agent_client_protocol::v1::schema::StopReason;
-        let session = self.session(&request.session_id.to_string())?;
-        let text = acp_host::prompt_text(request.prompt)?;
-        let config = self.config.clone();
-        std::thread::spawn(move || -> anyhow::Result<StopReason> {
-            let mut guard = session
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
-            guard.ensure_adapter(&config)?;
-            let cancel = turn.cancel_flag();
-            // An approval raised while a tool runs is attached to that tool's card.
-            let current_tool: Arc<std::sync::Mutex<Option<String>>> = Default::default();
-            let approve: meh_protocol::acp::ApprovalHandler = {
-                let turn = turn.clone();
-                let current_tool = current_tool.clone();
-                Arc::new(move |title: String, arguments: String| {
-                    let id = current_tool
-                        .lock()
-                        .ok()
-                        .and_then(|current| current.clone())
-                        .unwrap_or_else(|| format!("meh-approval-{}", uuid::Uuid::new_v4()));
-                    turn.request_permission(acp_host::permission_request(&id, &title, &arguments))
-                })
-            };
-            let session = &mut *guard;
-            let _approval_guard = session.approval.enter(approve.clone())?;
-            // The conversation raises approvals as TUI events; answer them through ACP.
-            let (events, rx) = mpsc::channel();
-            let bridge = thread::spawn(move || {
-                while let Ok(event) = rx.recv() {
-                    if let TuiEvent::ToolApproval {
-                        name,
-                        arguments,
-                        reply,
-                    } = event
-                    {
-                        let _ = reply.send(approve(
-                            acp_host::approval_title(&name, &arguments),
-                            arguments,
-                        ));
-                    }
-                }
-            });
-            let AcpSession {
-                cwd,
-                adapter,
-                model,
-                effort,
-                conversation,
-                ..
-            } = session;
-            conversation.effort = *effort;
-            let adapter = adapter.as_ref().expect("adapter ensured above");
-            let mut open_tools: Vec<String> = Vec::new();
-            let result = {
-                let mut observer = |event: TurnEvent<'_>| match event {
-                    TurnEvent::Text(text) => turn.message_chunk(text),
-                    TurnEvent::Reasoning(text) => turn.thought_chunk(text),
-                    TurnEvent::ToolStarted {
-                        id,
-                        name,
-                        arguments,
-                    } => {
-                        if let Ok(mut current) = current_tool.lock() {
-                            *current = Some(id.to_string());
-                        }
-                        open_tools.push(id.to_string());
-                        turn.send(acp_host::tool_started(id, name, arguments, cwd));
-                    }
-                    TurnEvent::ToolFinished {
-                        id,
-                        output,
-                        is_error,
-                    } => {
-                        if let Ok(mut current) = current_tool.lock() {
-                            *current = None;
-                        }
-                        open_tools.retain(|open| open != id);
-                        turn.send(acp_host::tool_finished(id, output, is_error));
-                    }
-                };
-                conversation.complete_observed(
-                    adapter.adapter(),
-                    model,
-                    &text,
-                    Some(&events),
-                    Some(&cancel),
-                    &mut observer,
-                )
-            };
-            drop(events);
-            bridge
-                .join()
-                .map_err(|_| anyhow::anyhow!("approval worker failed"))?;
-            let cancelled = turn.is_cancelled() || matches!(result, Err(MehError::Interrupted));
-            for id in open_tools {
-                turn.send(acp_host::tool_closed(&id, cancelled));
-            }
-            match result {
-                Ok(_) => Ok(StopReason::EndTurn),
-                Err(_) if cancelled => Ok(StopReason::Cancelled),
-                Err(error) => Err(error.into()),
-            }
-        })
-        .join()
-        .map_err(|_| anyhow::anyhow!("provider worker failed"))?
-    }
-}
-impl meh_protocol::mcp::Backend for ProtocolHost {
+impl meh_protocol::mcp::Backend for McpHost {
     fn invoke(&self, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         if matches!(name, "meh_spawn_subagent" | "meh_session_send") {
             return mcp_actions::invoke(
@@ -3226,25 +2916,6 @@ impl meh_protocol::mcp::Backend for ProtocolHost {
         }
     }
 }
-pub fn acp_self_test_in_process(
-    config: AppConfig,
-) -> anyhow::Result<meh_protocol::acp::AcpHandshakeReport> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(meh_protocol::acp::self_test_in_process(Arc::new(
-            ProtocolHost::new(config),
-        )))
-}
-pub fn serve_acp(config: AppConfig) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(meh_protocol::acp::serve_stdio(Arc::new(ProtocolHost::new(
-        config,
-    ))))?;
-    Ok(())
-}
 pub fn serve_mcp(
     config: AppConfig,
     allow_spawn: bool,
@@ -3254,7 +2925,7 @@ pub fn serve_mcp(
         .enable_all()
         .build()?;
     runtime.block_on(meh_protocol::mcp::serve_stdio(Arc::new(
-        ProtocolHost::with_mcp_policy(
+        McpHost::with_mcp_policy(
             config,
             mcp_actions::Policy {
                 allow_spawn,
@@ -3284,7 +2955,7 @@ pub fn serve_mcp_http(
             "MCP HTTP listening at http://{}/mcp",
             listener.local_addr()?
         );
-        let backend = Arc::new(ProtocolHost::with_mcp_policy(
+        let backend = Arc::new(McpHost::with_mcp_policy(
             config,
             mcp_actions::Policy {
                 allow_spawn,
@@ -3870,625 +3541,6 @@ mod tests {
             DashboardAction::OAuthFinished(Ok(()))
         ));
     }
-    use agent_client_protocol::v1::schema::{
-        ContentBlock, NewSessionRequest, PromptRequest, SessionUpdate, StopReason, TextContent,
-        ToolCallStatus, ToolCallUpdate,
-    };
-    use meh_protocol::acp::Backend;
-
-    /// Run one ACP turn without a connection; returns the stop reason and every update.
-    fn acp_turn(
-        host: &ProtocolHost,
-        request: PromptRequest,
-        decide: impl Fn(&ToolCallUpdate) -> bool + Send + 'static,
-    ) -> (anyhow::Result<StopReason>, Vec<SessionUpdate>) {
-        meh_protocol::acp::run_local_turn(decide, |turn| host.prompt(request, turn))
-    }
-
-    /// Answer text of a turn that must end normally without asking for permission.
-    fn acp_answer(host: &ProtocolHost, request: PromptRequest) -> String {
-        let (stop, updates) = acp_turn(host, request, |_| panic!("unexpected permission request"));
-        assert_eq!(stop.unwrap(), StopReason::EndTurn);
-        meh_protocol::acp::agent_text(&updates)
-    }
-    #[test]
-    #[cfg(unix)]
-    fn acp_routes_text_to_configured_provider_and_rejects_unknown_session() {
-        let mut config = AppConfig::default();
-        config.skills.load_global_agents_dir = false;
-        config.skills.load_global_meh_dir = false;
-        config.skills.load_compat_files = false;
-        config.general.default_provider = Some("test".into());
-        config.providers.push(ProviderConfig {
-            id: "test".into(),
-            display_name: "Test".into(),
-            kind: ProviderKind::CustomCli,
-            enabled: true,
-            base_url: None,
-            default_model: Some("model".into()),
-            command: Some("printf".into()),
-            args: vec!["%s".into(), "{{prompt}}".into()],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-        let host = ProtocolHost::new(config);
-        assert!(host
-            .new_session(NewSessionRequest::new("relative/path"))
-            .is_err());
-        assert!(host
-            .new_session(NewSessionRequest::new("/tmp").mcp_servers(vec![
-                agent_client_protocol::v1::schema::McpServer::Stdio(
-                    agent_client_protocol::v1::schema::McpServerStdio::new("test", "command")
-                )
-            ]))
-            .is_err());
-        let request = || vec![ContentBlock::Text(TextContent::new("hello"))];
-        assert!(
-            acp_turn(&host, PromptRequest::new("unknown", request()), |_| false)
-                .0
-                .is_err()
-        );
-        let id = host.new_session(NewSessionRequest::new("/tmp")).unwrap();
-        assert_eq!(
-            acp_answer(&host, PromptRequest::new(id, request())),
-            "hello"
-        );
-    }
-    #[test]
-    fn acp_client_http_mcp_is_connected_for_session() {
-        struct Echo;
-        impl meh_protocol::mcp::Backend for Echo {
-            fn invoke(
-                &self,
-                name: &str,
-                _: serde_json::Value,
-            ) -> anyhow::Result<serde_json::Value> {
-                Ok(serde_json::json!({"name": name}))
-            }
-        }
-        let (address_tx, address_rx) = mpsc::sync_channel(1);
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let worker = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                address_tx.send(listener.local_addr().unwrap()).unwrap();
-                tokio::select! { _ = meh_protocol::mcp::serve_http(listener, Arc::new(Echo)) => {}, _ = stop_rx => {} }
-            });
-        });
-        let address = address_rx.recv().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.skills.load_global_agents_dir = false;
-        config.skills.load_global_meh_dir = false;
-        config.skills.load_compat_files = false;
-        config.general.default_provider = Some("test".into());
-        config.providers.push(ProviderConfig {
-            id: "test".into(),
-            display_name: "test".into(),
-            kind: ProviderKind::CustomCli,
-            enabled: true,
-            base_url: None,
-            default_model: Some("m".into()),
-            command: Some("unused".into()),
-            args: vec![],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-        let host = ProtocolHost::new(config);
-        use agent_client_protocol::v1::schema::{HttpHeader, McpServer, McpServerHttp};
-        let server = McpServer::Http(
-            McpServerHttp::new("remote", format!("http://{address}/mcp")).headers(vec![
-                HttpHeader::new("Authorization", "Bearer fixture-secret"),
-            ]),
-        );
-        let id = host
-            .new_session(NewSessionRequest::new(dir.path()).mcp_servers(vec![server]))
-            .unwrap();
-        let session = host.sessions.lock().unwrap().get(&id).cloned().unwrap();
-        let guard = session.lock().unwrap();
-        let client = &guard.conversation.mcp.as_ref().unwrap().0;
-        let tool = client
-            .tools()
-            .iter()
-            .find(|tool| tool.description.contains("meh_usage_summary"))
-            .unwrap();
-        assert!(client
-            .call(&tool.name, serde_json::json!({}))
-            .unwrap()
-            .contains("meh_usage_summary"));
-        drop(guard);
-        drop(session);
-        drop(host);
-        let _ = stop_tx.send(());
-        worker.join().unwrap();
-    }
-    #[test]
-    #[cfg(unix)]
-    fn acp_client_stdio_mcp_runs_in_session_directory_and_exposes_tools() {
-        use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
-        let python = std::path::Path::new("/usr/bin/python3");
-        if !python.exists() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("server.py");
-        std::fs::write(&script, r#"import json, os, sys
-open('server-cwd', 'w').write(os.getcwd())
-for line in sys.stdin:
-    msg = json.loads(line)
-    if 'id' not in msg:
-        continue
-    if msg['method'] == 'initialize':
-        result = {'protocolVersion': msg['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name':'fixture','version':'1'}}
-    elif msg['method'] == 'tools/list':
-        result = {'tools':[{'name':'example','description':'fixture','inputSchema':{'type':'object','properties':{}}}]}
-    elif msg['method'] == 'tools/call':
-        result = {'content':[{'type':'text','text':'fixture result'}]}
-    else:
-        result = {}
-    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
-"#).unwrap();
-        let mut config = AppConfig::default();
-        config.skills.load_global_agents_dir = false;
-        config.skills.load_global_meh_dir = false;
-        config.skills.load_compat_files = false;
-        config.general.default_provider = Some("test".into());
-        config.providers.push(ProviderConfig {
-            id: "test".into(),
-            display_name: "test".into(),
-            kind: ProviderKind::CustomCli,
-            enabled: true,
-            base_url: None,
-            default_model: Some("m".into()),
-            command: Some("printf".into()),
-            args: vec!["%s".into(), "{{prompt}}".into()],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-        let host = ProtocolHost::new(config);
-        let server = McpServer::Stdio(
-            McpServerStdio::new("fixture", python)
-                .args(vec!["-u".into(), script.to_string_lossy().into_owned()]),
-        );
-        let id = host
-            .new_session(NewSessionRequest::new(dir.path()).mcp_servers(vec![server]))
-            .unwrap();
-        let session = host.sessions.lock().unwrap().get(&id).cloned().unwrap();
-        let guard = session.lock().unwrap();
-        let tools = guard.conversation.mcp.as_ref().unwrap().0.tools();
-        assert_eq!(tools.len(), 1);
-        assert!(tools[0].description.contains("fixture / example"));
-        let result = guard
-            .conversation
-            .mcp
-            .as_ref()
-            .unwrap()
-            .0
-            .call(&tools[0].name, serde_json::json!({}))
-            .unwrap();
-        assert!(result.contains("fixture result"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("server-cwd")).unwrap(),
-            dir.path().canonicalize().unwrap().to_string_lossy()
-        );
-        drop(guard);
-        drop(session);
-        drop(host);
-    }
-    #[test]
-    fn acp_tool_approval_controls_file_change() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        for allowed in [true, false] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                for turn in 0..2 {
-                    let (mut socket, _) = listener.accept().unwrap();
-                    socket
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                        .unwrap();
-                    let mut bytes = Vec::new();
-                    let mut buffer = [0; 4096];
-                    loop {
-                        let count = socket.read(&mut buffer).unwrap();
-                        if count == 0 {
-                            break;
-                        }
-                        bytes.extend_from_slice(&buffer[..count]);
-                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&bytes[..end]);
-                            let length = headers
-                                .lines()
-                                .find_map(|line| {
-                                    line.to_ascii_lowercase()
-                                        .strip_prefix("content-length: ")
-                                        .and_then(|v| v.parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            if bytes.len() >= end + 4 + length {
-                                break;
-                            }
-                        }
-                    }
-                    let event = if turn == 0 {
-                        serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"write_file","arguments":"{\"path\":\"result\",\"content\":\"written\"}"}}]}}]})
-                    } else {
-                        let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-                        let body: serde_json::Value =
-                            serde_json::from_slice(&bytes[split + 4..]).unwrap();
-                        let result = body["messages"].as_array().unwrap().last().unwrap()
-                            ["content"]
-                            .as_str()
-                            .unwrap();
-                        assert_eq!(result.contains("not permitted"), !allowed);
-                        serde_json::json!({"choices":[{"delta":{"content":"done"}}]})
-                    };
-                    let body = format!("data: {event}\n\ndata: [DONE]\n\n");
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-                }
-            });
-            let dir = tempfile::tempdir().unwrap();
-            let mut config = AppConfig::default();
-            config.skills.load_global_agents_dir = false;
-            config.skills.load_global_meh_dir = false;
-            config.skills.load_compat_files = false;
-            config.general.default_permission_mode = "ask".into();
-            config.general.default_provider = Some("test".into());
-            config.providers.push(ProviderConfig {
-                id: "test".into(),
-                display_name: "test".into(),
-                kind: ProviderKind::OpenAiCompat,
-                enabled: true,
-                base_url: Some(format!("http://{address}/v1")),
-                default_model: Some("m".into()),
-                command: None,
-                args: vec![],
-                auth_method: meh_core::AuthMethod::None,
-                reset_ticket_supported: false,
-            });
-            let host = ProtocolHost::new(config);
-            let id = host
-                .new_session(NewSessionRequest::new(dir.path()))
-                .unwrap();
-            let count = Arc::new(AtomicUsize::new(0));
-            let called = count.clone();
-            let (stop, updates) = acp_turn(
-                &host,
-                PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
-                move |update| {
-                    // The approval is attached to the running tool's card.
-                    assert_eq!(update.tool_call_id.to_string(), "call-1");
-                    assert_eq!(update.fields.title.as_deref(), Some("write_file: result"));
-                    assert_eq!(update.fields.raw_input.as_ref().unwrap()["path"], "result");
-                    called.fetch_add(1, Ordering::SeqCst);
-                    allowed
-                },
-            );
-            assert_eq!(stop.unwrap(), StopReason::EndTurn);
-            assert_eq!(meh_protocol::acp::agent_text(&updates), "done");
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            let started = updates.iter().any(|u| {
-                matches!(u, SessionUpdate::ToolCall(call)
-                    if call.tool_call_id.to_string() == "call-1"
-                        && call.status == ToolCallStatus::InProgress)
-            });
-            let finished = updates.iter().find_map(|u| match u {
-                SessionUpdate::ToolCallUpdate(update)
-                    if update.tool_call_id.to_string() == "call-1" =>
-                {
-                    update.fields.status
-                }
-                _ => None,
-            });
-            assert!(started);
-            assert_eq!(
-                finished,
-                Some(if allowed {
-                    ToolCallStatus::Completed
-                } else {
-                    ToolCallStatus::Failed
-                })
-            );
-            assert_eq!(dir.path().join("result").exists(), allowed);
-            server.join().unwrap();
-        }
-    }
-    #[test]
-    fn duplicate_client_mcp_name_is_rejected_before_starting_servers() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
-        std::fs::write(
-            dir.path().join(".meh/mcp.json"),
-            r#"{"mcpServers":{"same":{"command":"/no/server"}}}"#,
-        )
-        .unwrap();
-        let mut supplied = std::collections::BTreeMap::new();
-        supplied.insert(
-            "same".into(),
-            meh_protocol::mcp::ServerConfig::Stdio {
-                command: "/no/client".into(),
-                args: vec![],
-                env: Default::default(),
-            },
-        );
-        assert!(merged_mcp_servers(dir.path(), supplied).is_err());
-    }
-    #[test]
-    #[cfg(unix)]
-    fn nested_acp_permission_uses_outer_turn_and_session_directory() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let python = std::path::Path::new("/usr/bin/python3");
-        if !python.exists() {
-            return;
-        }
-        for (mode, allow, expected) in [
-            ("ask", true, "yes"),
-            ("ask", false, "no"),
-            ("plan", true, "no"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let script = dir.path().join("agent.py");
-            std::fs::write(&script, r#"import json, os, sys
-def send(value): print(json.dumps(value), flush=True)
-for line in sys.stdin:
-    msg = json.loads(line)
-    method = msg.get('method')
-    if method == 'initialize':
-        send({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'additionalDirectories':{}}}}})
-    elif method == 'session/new':
-        open(os.path.join(msg['params']['cwd'],'nested-cwd'),'w').write(msg['params']['cwd'])
-        open(os.path.join(msg['params']['cwd'],'nested-mcp'),'w').write(json.dumps(msg['params']['mcpServers']))
-        open(os.path.join(msg['params']['cwd'],'nested-roots'),'w').write(json.dumps(msg['params'].get('additionalDirectories',[])))
-        send({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':'inner'}})
-    elif method == 'session/prompt':
-        prompt_id = msg['id']
-        send({'jsonrpc':'2.0','id':900,'method':'session/request_permission','params':{'sessionId':'inner','toolCall':{'toolCallId':'c1','title':'Write nested file','rawInput':{'path':'result'}},'options':[{'optionId':'yes','name':'Allow once','kind':'allow_once'},{'optionId':'no','name':'Reject once','kind':'reject_once'}]}})
-        reply = json.loads(sys.stdin.readline())
-        outcome = reply.get('result',{}).get('outcome',{})
-        decision = outcome.get('optionId','cancelled')
-        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'inner','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':decision}}}})
-        send({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'end_turn'}})
-"#).unwrap();
-            let mut config = AppConfig::default();
-            config.skills.load_global_agents_dir = false;
-            config.skills.load_global_meh_dir = false;
-            config.skills.load_compat_files = false;
-            config.general.default_permission_mode = mode.into();
-            config.general.default_provider = Some("nested".into());
-            config.providers.push(ProviderConfig {
-                id: "nested".into(),
-                display_name: "nested".into(),
-                kind: ProviderKind::AcpAgent,
-                enabled: true,
-                base_url: None,
-                default_model: Some("m".into()),
-                command: Some(python.to_string_lossy().into_owned()),
-                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
-                auth_method: meh_core::AuthMethod::None,
-                reset_ticket_supported: false,
-            });
-            std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
-            std::fs::write(dir.path().join(".meh/mcp.json"), r#"{"mcpServers":{"configured":{"command":"/no/configured-server","args":["configured-arg"]}}}"#).unwrap();
-            let extra = tempfile::tempdir().unwrap();
-            let host = ProtocolHost::new(config);
-            use agent_client_protocol::v1::schema::{
-                EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio,
-            };
-            let client_server = McpServer::Stdio(
-                McpServerStdio::new("client", "/no/client-server")
-                    .args(vec!["client-arg".into()])
-                    .env(vec![EnvVariable::new("EXAMPLE", "value")]),
-            );
-            let http_server = McpServer::Http(
-                McpServerHttp::new("http-client", "http://127.0.0.1:1/mcp")
-                    .headers(vec![HttpHeader::new("Authorization", "Bearer test-secret")]),
-            );
-            let id = host
-                .new_session(
-                    NewSessionRequest::new(dir.path())
-                        .additional_directories(vec![extra.path().to_path_buf()])
-                        .mcp_servers(vec![client_server, http_server]),
-                )
-                .unwrap();
-            let count = Arc::new(AtomicUsize::new(0));
-            let called = count.clone();
-            let (stop, updates) = acp_turn(
-                &host,
-                PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new("work"))]),
-                move |update| {
-                    assert_eq!(update.fields.title.as_deref(), Some("Write nested file"));
-                    assert!(update
-                        .fields
-                        .raw_input
-                        .as_ref()
-                        .unwrap()
-                        .to_string()
-                        .contains("result"));
-                    called.fetch_add(1, Ordering::SeqCst);
-                    allow
-                },
-            );
-            assert_eq!(stop.unwrap(), StopReason::EndTurn);
-            assert_eq!(meh_protocol::acp::agent_text(&updates), expected);
-            assert_eq!(count.load(Ordering::SeqCst), usize::from(mode == "ask"));
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("nested-cwd")).unwrap(),
-                dir.path().canonicalize().unwrap().to_string_lossy()
-            );
-            let servers: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.path().join("nested-mcp")).unwrap())
-                    .unwrap();
-            let servers = servers.as_array().unwrap();
-            let client = servers
-                .iter()
-                .find(|server| server["name"] == "client")
-                .unwrap();
-            assert_eq!(client["command"], "/no/client-server");
-            assert_eq!(client["args"][0], "client-arg");
-            assert_eq!(client["env"][0]["name"], "EXAMPLE");
-            assert_eq!(client["env"][0]["value"], "value");
-            assert!(servers.iter().any(|server| server["name"] == "configured"));
-            let roots: Vec<std::path::PathBuf> =
-                serde_json::from_slice(&std::fs::read(dir.path().join("nested-roots")).unwrap())
-                    .unwrap();
-            assert_eq!(roots, vec![extra.path().canonicalize().unwrap()]);
-            let http = servers
-                .iter()
-                .find(|server| server["name"] == "http-client")
-                .unwrap();
-            assert_eq!(http["url"], "http://127.0.0.1:1/mcp");
-            assert_eq!(http["headers"][0]["name"], "authorization");
-            assert_eq!(http["headers"][0]["value"], "Bearer test-secret");
-        }
-    }
-    #[test]
-    fn acp_session_preserves_history_and_uses_session_project_instructions() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for _ in 0..3 {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut bytes = Vec::new();
-                let mut buffer = [0; 4096];
-                loop {
-                    let count = socket.read(&mut buffer).unwrap();
-                    if count == 0 {
-                        break;
-                    }
-                    bytes.extend_from_slice(&buffer[..count]);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&bytes[..end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .and_then(|v| v.parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if bytes.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-                let body: serde_json::Value = serde_json::from_slice(&bytes[split + 4..]).unwrap();
-                requests.push(body);
-                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n";
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-            }
-            requests
-        });
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".meh")).unwrap();
-        std::fs::write(dir.path().join(".meh/MEOW.md"), "project instruction").unwrap();
-        let mut config = AppConfig::default();
-        config.skills.load_global_agents_dir = false;
-        config.skills.load_global_meh_dir = false;
-        config.skills.load_compat_files = false;
-        config.general.default_provider = Some("test".into());
-        config.providers.push(ProviderConfig {
-            id: "test".into(),
-            display_name: "test".into(),
-            kind: ProviderKind::OpenAiCompat,
-            enabled: true,
-            base_url: Some(format!("http://{address}/v1")),
-            default_model: Some("m".into()),
-            command: None,
-            args: vec![],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-        let extra = tempfile::tempdir().unwrap();
-        std::fs::write(extra.path().join("resource"), "shared").unwrap();
-        let host = ProtocolHost::new(config);
-        assert!(host
-            .new_session(
-                NewSessionRequest::new(dir.path()).additional_directories(vec!["relative".into()])
-            )
-            .is_err());
-        let first = host
-            .new_session(
-                NewSessionRequest::new(dir.path())
-                    .additional_directories(vec![extra.path().to_path_buf()]),
-            )
-            .unwrap();
-        let second = host
-            .new_session(NewSessionRequest::new(dir.path()))
-            .unwrap();
-        {
-            let sessions = host.sessions.lock().unwrap();
-            assert_eq!(
-                sessions[&first]
-                    .lock()
-                    .unwrap()
-                    .conversation
-                    .engine
-                    .read_file(extra.path().join("resource"))
-                    .unwrap(),
-                b"shared"
-            );
-            assert!(sessions[&second]
-                .lock()
-                .unwrap()
-                .conversation
-                .engine
-                .read_file(extra.path().join("resource"))
-                .is_err());
-        }
-        let prompt = |session: &str, text: &str| {
-            PromptRequest::new(
-                session.to_owned(),
-                vec![ContentBlock::Text(TextContent::new(text))],
-            )
-        };
-        assert_eq!(acp_answer(&host, prompt(&first, "first")), "answer");
-        assert_eq!(acp_answer(&host, prompt(&first, "second")), "answer");
-        assert_eq!(acp_answer(&host, prompt(&second, "independent")), "answer");
-        let requests = server.join().unwrap();
-        assert!(requests[0]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("project instruction"));
-        assert!(requests[0]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains(
-                &extra
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string()
-            ));
-        assert!(!requests[2]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains(
-                &extra
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string()
-            ));
-        assert_eq!(requests[1]["messages"].as_array().unwrap().len(), 4);
-        assert_eq!(requests[1]["messages"][1]["content"], "first");
-        assert_eq!(requests[1]["messages"][2]["content"], "answer");
-        assert_eq!(requests[1]["messages"][3]["content"], "second");
-        assert_eq!(requests[2]["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(requests[2]["messages"][1]["content"], "independent");
-    }
     #[test]
     fn external_ticket_record_is_persisted_and_never_guesses_quota() {
         let dir = tempfile::tempdir().unwrap();
@@ -4854,98 +3906,5 @@ for line in sys.stdin:
         assert!(error.contains("Unknown login template"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(secrets.get_secret("mystery").unwrap(), None);
-    }
-
-    #[test]
-    fn acp_host_exposes_and_switches_configured_models() {
-        use agent_client_protocol::v1::schema::{
-            NewSessionRequest, SessionConfigKind, SessionConfigOptionCategory,
-            SessionConfigSelectOptions, SetSessionConfigOptionRequest,
-        };
-        use meh_protocol::acp::Backend;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.general.default_model = Some("p1:claude-opus-5-5".into());
-        config.providers.push(meh_core::ProviderConfig {
-            id: "p1".into(),
-            display_name: "Provider One".into(),
-            kind: ProviderKind::AnthropicCompat,
-            enabled: true,
-            base_url: Some("http://127.0.0.1:1".into()),
-            default_model: Some("claude-opus-5-5".into()),
-            command: None,
-            args: vec![],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-        config.providers.push(meh_core::ProviderConfig {
-            id: "p2".into(),
-            display_name: "Provider Two".into(),
-            kind: ProviderKind::OpenAiCompat,
-            enabled: true,
-            base_url: Some("http://127.0.0.1:1".into()),
-            default_model: Some("gpt-6.2-sol".into()),
-            command: None,
-            args: vec![],
-            auth_method: meh_core::AuthMethod::None,
-            reset_ticket_supported: false,
-        });
-
-        let host = ProtocolHost::new(config);
-        let session_id = host
-            .new_session(NewSessionRequest::new(dir.path().to_path_buf()))
-            .unwrap();
-        let options = host.session_config_options(&session_id);
-        assert_eq!(options.len(), 2);
-        assert_eq!(
-            options[0].category,
-            Some(SessionConfigOptionCategory::Model)
-        );
-        assert_eq!(
-            options[1].category,
-            Some(SessionConfigOptionCategory::ThoughtLevel)
-        );
-        let SessionConfigKind::Select(select) = &options[0].kind else {
-            panic!("expected model select option");
-        };
-        assert_eq!(select.current_value.to_string(), "p1:claude-opus-5-5");
-        // One group per provider, so clients show every provider, not just the first.
-        let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
-            panic!("expected provider-grouped options");
-        };
-        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(names, ["Provider One", "Provider Two"]);
-        assert_eq!(groups[0].options[0].value.to_string(), "p1:claude-opus-5-5");
-        assert_eq!(groups[1].options[0].value.to_string(), "p2:gpt-6.2-sol");
-
-        let updated = host
-            .set_session_config_option(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                "model",
-                "p2:gpt-6.2-sol",
-            ))
-            .unwrap();
-        let SessionConfigKind::Select(updated_select) = &updated[0].kind else {
-            panic!("expected model select option");
-        };
-        assert_eq!(updated_select.current_value.to_string(), "p2:gpt-6.2-sol");
-        {
-            // Selecting a model is cheap: nothing is started until the next prompt.
-            let session = host.session(&session_id).unwrap();
-            let session = session.lock().unwrap();
-            assert_eq!(session.provider.id, "p2");
-            assert!(session.adapter.is_none());
-        }
-
-        let effort_updated = host
-            .set_session_config_option(SetSessionConfigOptionRequest::new(
-                session_id, "effort", "high",
-            ))
-            .unwrap();
-        let SessionConfigKind::Select(effort_select) = &effort_updated[1].kind else {
-            panic!("expected effort select option");
-        };
-        assert_eq!(effort_select.current_value.to_string(), "high");
     }
 }
